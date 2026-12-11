@@ -10,7 +10,7 @@ use azure_blob_core::{
     accounts::{new_account_id, Account, AccountStore, AuthConfig},
     list_container_names,
     secrets::{self, SecretKind},
-    service_client_from_conn_string, service_client_from_entra, AzureError, AzureErrorKind, BlobServiceClient,
+    client_from_conn_string, client_from_entra, AccountClient, AzureError, AzureErrorKind, ListPage,
     ConnectionString, EntraConfig, EntraCredential,
 };
 use serde::Serialize;
@@ -19,7 +19,7 @@ use tauri::State;
 pub struct AppState {
     store: Mutex<AccountStore>,
     /// Connected clients by account id. Dropped on remove / re-sign-in.
-    clients: tauri::async_runtime::Mutex<HashMap<String, Arc<BlobServiceClient>>>,
+    clients: tauri::async_runtime::Mutex<HashMap<String, Arc<AccountClient>>>,
 }
 
 impl AppState {
@@ -117,13 +117,13 @@ async fn interactive_sign_in(tenant_id: &str, client_id: &str) -> Result<EntraCr
     .map_err(|e| CommandError::sign_in(e.to_string()))
 }
 
-fn entra_client(endpoint: &str, cred: EntraCredential) -> Result<Arc<BlobServiceClient>, CommandError> {
+fn entra_client(endpoint: &str, cred: EntraCredential) -> Result<Arc<AccountClient>, CommandError> {
     let url = url::Url::parse(endpoint).map_err(CommandError::internal)?;
-    service_client_from_entra(url, Arc::new(cred)).map(Arc::new).map_err(CommandError::storage)
+    client_from_entra(url, Arc::new(cred)).map(Arc::new).map_err(CommandError::storage)
 }
 
 /// Cached client, or build one from stored secrets.
-async fn client_for(state: &AppState, account: &Account) -> Result<Arc<BlobServiceClient>, CommandError> {
+async fn client_for(state: &AppState, account: &Account) -> Result<Arc<AccountClient>, CommandError> {
     let mut clients = state.clients.lock().await;
     if let Some(c) = clients.get(&account.id) {
         return Ok(c.clone());
@@ -134,7 +134,7 @@ async fn client_for(state: &AppState, account: &Account) -> Result<Arc<BlobServi
                 .map_err(CommandError::internal)?
                 .ok_or_else(|| CommandError::internal("connection string missing from keychain; remove and re-add the account"))?;
             let cs = ConnectionString::parse(&secret).map_err(CommandError::internal)?;
-            Arc::new(service_client_from_conn_string(&cs).map_err(CommandError::storage)?)
+            Arc::new(client_from_conn_string(&cs).map_err(CommandError::storage)?)
         }
         AuthConfig::Entra { tenant_id, client_id } => {
             let rt = secrets::get(&account.id, SecretKind::RefreshToken)
@@ -179,7 +179,7 @@ pub async fn add_connection_string_account(
         return Err(CommandError::invalid("display name is required"));
     }
     let cs = ConnectionString::parse(&connection_string).map_err(|e| CommandError::invalid(e.to_string()))?;
-    let client = Arc::new(service_client_from_conn_string(&cs).map_err(CommandError::storage)?);
+    let client = Arc::new(client_from_conn_string(&cs).map_err(CommandError::storage)?);
     // Prove the credentials work before saving anything.
     list_container_names(&client).await.map_err(CommandError::storage)?;
 
@@ -264,14 +264,36 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
 pub async fn list_containers(state: State<'_, AppState>, account_id: String) -> Result<Vec<String>, CommandError> {
     let account = state.account(&account_id)?;
     let client = client_for(&state, &account).await?;
-    match list_container_names(&client).await {
-        Ok(names) => Ok(names),
+    let result = list_container_names(&client).await;
+    storage_result(&state, &account_id, result).await
+}
+
+/// Map a storage result; on auth failure drop the cached client so the next
+/// call (after sign-in) rebuilds it.
+async fn storage_result<T>(state: &AppState, account_id: &str, result: Result<T, AzureError>) -> Result<T, CommandError> {
+    match result {
+        Ok(v) => Ok(v),
         Err(e) => {
             let err = CommandError::storage(e);
             if err.code == "sign_in_required" {
-                state.clients.lock().await.remove(&account_id); // force rebuild after sign-in
+                state.clients.lock().await.remove(account_id);
             }
             Err(err)
         }
     }
+}
+
+/// One page of a virtual folder (`prefix` empty = container root).
+#[tauri::command]
+pub async fn list_folder(
+    state: State<'_, AppState>,
+    account_id: String,
+    container: String,
+    prefix: String,
+    marker: Option<String>,
+) -> Result<ListPage, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    let result = azure_blob_core::list_folder(&client, &container, &prefix, marker.as_deref(), 500).await;
+    storage_result(&state, &account_id, result).await
 }

@@ -78,6 +78,7 @@ pub fn run() {
             state::sign_in,
             state::remove_account,
             state::list_containers,
+            state::list_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

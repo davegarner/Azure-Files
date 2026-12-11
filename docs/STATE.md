@@ -1,10 +1,10 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M2 complete. Next milestone M3 (browser: virtual folders, paging, breadcrumbs).
+M3 complete. Next milestone M4 (transfers).
 ## Next
-1. M3: list blobs with "/" delimiter (virtual folders), paging, breadcrumbs, size/modified/type columns; core fn in crates/core/src/client.rs; Tauri command in app/src-tauri/src/state.rs.
-2. M4..M6 per docs/PLAN.md section 4.
+1. M4: upload (file picker + drag-drop, block upload 8 MiB blocks), download (single/multi/folder), transfer queue with progress/cancel/retry. Test SharedKeyPolicy PUT-with-body signing here (open item).
+2. M5..M6 per docs/PLAN.md section 4.
 ## Constraints
 (none stated yet)
 ## Decisions
@@ -19,6 +19,7 @@ DECISION: Account key auth = custom SharedKeyPolicy in ClientOptions.per_try_pol
 DECISION: Keychain via keyring-core 1.1 + windows-native-keyring-store 1.1 / apple-native-keyring-store 1.0 (keychain feature) — keyring 4.x split into core + per-platform stores.
 DECISION: Secrets chunked (1000 chars/entry, count entry written last) — Windows CRED_MAX_CREDENTIAL_BLOB_SIZE 2560 bytes UTF-16.
 DECISION: Accounts saved only after a successful container listing — never persist unusable credentials.
+DECISION: Hierarchical listing via own List Blobs REST call (delimiter=/) on an azure_core Pipeline with same auth policies, inside AccountClient (crates/core/src/client.rs) — azure_storage_blob 1.1.0-beta.2 removed list_blobs_hierarchical; flat listing too slow for big containers. x-ms-version pinned to SDK's 2026-04-06.
 DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user approved Svelte.
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
@@ -43,6 +44,7 @@ Core crate — RESULT: commit 6a08661; `cargo test -p azure-blob-core` -> 15 pas
 M0 app shell — RESULT: Tauri 2.13 + SvelteKit (svelte-ts, adapter-static) in app/; svelte-check 0 errors; `cargo build --workspace` clean; user confirmed tray show/hide, conn-string list, Entra sign-in list, tray Quit all work (2026-12-11).
 M1 — RESULT: commit 6072a58. Single instance verified (2nd launch exit=0 after 1s, 1 process remains). `npm run tauri build` -> MSI 3.66 MiB + NSIS setup.exe 2.66 MiB in target/release/bundle/.
 M2 — RESULT: accounts.json (no secrets) at %APPDATA%\com.azureblobclient.desktop\accounts.json; secrets in Credential Manager targets "<id>:<kind>[#n].AzureBlobClient", chunked at 1000 chars (Entra refresh token needed 2 chunks); core tests 22 passed + real keychain test 1 passed; user confirmed both account types add, persist across restart, Entra lists without re-sign-in (2026-12-11).
+M3 — RESULT: hierarchical listing via own REST call (crates/core/src/listing.rs list_folder, quick-xml) through AccountClient's azure_core Pipeline; live: jupiter-files root -> 5 folders; core tests 27 passed; user confirmed browsing works (2026-12-11).
 ## Open items
 - Entra app registration needed (public client, redirect http://localhost, scope https://storage.azure.com/user_impersonation) — SDK confirmed lacking interactive credential.
 - SharedKeyPolicy untested for PUT with body (Content-Length/Content-Type signing) — test in M4 upload.

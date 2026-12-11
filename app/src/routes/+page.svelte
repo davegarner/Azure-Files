@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { api, toError, type Account, type CommandError } from "$lib/api";
   import AddAccountDialog from "$lib/AddAccountDialog.svelte";
+  import BlobBrowser from "$lib/BlobBrowser.svelte";
 
   let accounts = $state<Account[]>([]);
   let selectedId = $state<string | null>(null);
@@ -13,6 +14,8 @@
   let listError = $state<CommandError | null>(null);
   let signingIn = $state(false);
   let confirmRemove = $state(false);
+  let openContainer = $state<string | null>(null);
+  let browser = $state<ReturnType<typeof BlobBrowser> | null>(null);
 
   const selected = $derived(accounts.find((a) => a.id === selectedId) ?? null);
 
@@ -28,6 +31,7 @@
   async function select(id: string) {
     selectedId = id;
     confirmRemove = false;
+    openContainer = null;
     await refresh();
   }
 
@@ -115,7 +119,8 @@
             {selected.authType === "entra" ? "Microsoft Entra ID" : "Account key / connection string"}</span>
         </div>
         <div class="tools">
-          <button class="secondary" onclick={refresh} disabled={listing}>Refresh</button>
+          <button class="secondary" onclick={() => (openContainer && browser ? browser.refresh() : refresh())}
+            disabled={listing}>Refresh</button>
           {#if confirmRemove}
             <span class="confirm">Remove this account?</span>
             <button class="danger" onclick={remove}>Remove</button>
@@ -136,10 +141,23 @@
           </div>
         {:else if listError}
           <p class="error">{listError.message}</p>
+        {:else if openContainer}
+          <BlobBrowser
+            bind:this={browser}
+            accountId={selected.id}
+            container={openContainer}
+            onback={() => (openContainer = null)}
+            onerror={(e) => {
+              openContainer = null;
+              listError = e;
+            }}
+          />
         {:else if containers}
           <h2>{containers.length} container{containers.length === 1 ? "" : "s"}</h2>
           <ul class="list">
-            {#each containers as c}<li>📁 {c}</li>{/each}
+            {#each containers as c}
+              <li><button class="row-link" onclick={() => (openContainer = c)}>🗄️ {c}</button></li>
+            {/each}
           </ul>
         {/if}
       </section>
@@ -319,6 +337,21 @@
   }
   .list li:last-child {
     border-bottom: none;
+  }
+  .list li {
+    padding: 0;
+  }
+  .row-link {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: none;
+    color: var(--text);
+    padding: 8px 12px;
+    border-radius: 0;
+  }
+  .row-link:hover {
+    background: var(--bg);
   }
   .notice {
     margin-top: 16px;

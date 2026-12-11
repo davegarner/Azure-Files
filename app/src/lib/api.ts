@@ -19,6 +19,22 @@ export interface CommandError {
   message: string;
 }
 
+export interface BlobEntry {
+  /** Full blob name, e.g. "photos/2024/a.jpg". */
+  name: string;
+  size: number;
+  lastModifiedMs: number | null;
+  contentType: string | null;
+  accessTier: string | null;
+}
+
+export interface ListPage {
+  /** Full prefixes ending in "/", e.g. "photos/2024/". */
+  folders: string[];
+  blobs: BlobEntry[];
+  nextMarker: string | null;
+}
+
 /** Normalise anything thrown by invoke() into a CommandError. */
 export function toError(e: unknown): CommandError {
   if (e && typeof e === "object" && "code" in e && "message" in e) {
@@ -36,4 +52,6 @@ export const api = {
   signIn: (accountId: string) => invoke<void>("sign_in", { accountId }),
   removeAccount: (accountId: string) => invoke<void>("remove_account", { accountId }),
   listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),
+  listFolder: (accountId: string, container: string, prefix: string, marker: string | null) =>
+    invoke<ListPage>("list_folder", { accountId, container, prefix, marker }),
 };

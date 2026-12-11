@@ -1,10 +1,10 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M1 complete (commit 6072a58), except macOS verification (parked). Next milestone M2.
+M2 complete. Next milestone M3 (browser: virtual folders, paging, breadcrumbs).
 ## Next
-1. M2: account management UI + keychain (keyring 4.2); persist Entra refresh token via EntraCredential::refresh_token().
-3. M3..M6 per docs/PLAN.md section 4.
+1. M3: list blobs with "/" delimiter (virtual folders), paging, breadcrumbs, size/modified/type columns; core fn in crates/core/src/client.rs; Tauri command in app/src-tauri/src/state.rs.
+2. M4..M6 per docs/PLAN.md section 4.
 ## Constraints
 (none stated yet)
 ## Decisions
@@ -16,6 +16,9 @@ DECISION: Tauri 2.13.x stable + official azure_storage_blob 1.1 / azure_identity
 DECISION: Secrets in OS keychain via keyring 4.2; JSON config holds no secrets — security.
 DECISION: Shared logic in crates/core with no Tauri dependency — reusable for CLI/sync later.
 DECISION: Account key auth = custom SharedKeyPolicy in ClientOptions.per_try_policies (HMAC-SHA256, x-ms-date) — azure_storage_blob 1.1 BlobServiceClient::new only accepts Option<Arc<dyn TokenCredential>>; user per-try policies run last before transport (azure_core-1.1.0/src/http/pipeline.rs:30-34).
+DECISION: Keychain via keyring-core 1.1 + windows-native-keyring-store 1.1 / apple-native-keyring-store 1.0 (keychain feature) — keyring 4.x split into core + per-platform stores.
+DECISION: Secrets chunked (1000 chars/entry, count entry written last) — Windows CRED_MAX_CREDENTIAL_BLOB_SIZE 2560 bytes UTF-16.
+DECISION: Accounts saved only after a successful container listing — never persist unusable credentials.
 DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user approved Svelte.
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
@@ -24,6 +27,8 @@ Repo: d:\Repositories\Azure-Files, branch main.
 Test account: jupiterfiles (container: jupiter-files). Connection string kept OUTSIDE repo in session scratchpad secrets/conn.txt (temporary; scratchpad may be cleared) — never commit it.
 Entra app registration: client ID 99d8f16a-d866-4a02-9243-7e3a3224f9cb, tenant ID 2147b90d-3a6a-4790-a6dc-35668c9eb255 (public client, redirect http://localhost).
 Spike code (not in repo): session scratchpad spike/src/main.rs; run with CONN_FILE=<path to conn string file> cargo run.
+Git Bash gotcha: Windows tools need doubled slashes for switches (cmdkey //list), else MSYS rewrites /list as a path.
+Real keychain test: cargo test -p azure-blob-core --test real_keychain -- --ignored.
 Run app (dev): cd app && npm run tauri dev. Core tests: cargo test -p azure-blob-core. Live smoke: CONN_FILE=<file> cargo run -p azure-blob-core --example list_containers.
 Product name "Azure Blob Client", identifier com.azureblobclient.desktop, crates: azure-blob-core (crates/core), azure-blob-client (app/src-tauri). Tauri 2.13.0, tauri-plugin-opener 2.7.3.
 Crate versions in use: azure_storage_blob 1.1.0, azure_core 1.1.0, azure_identity 1.0.0, hmac 0.13, sha2 0.11, base64 0.23, httpdate 1.0.
@@ -37,6 +42,7 @@ Entra PKCE spike — RESULT: run 07:52:00Z 2026-12-11, redirect params [code, st
 Core crate — RESULT: commit 6a08661; `cargo test -p azure-blob-core` -> 15 passed; example list_containers -> "OK: 1 containers".
 M0 app shell — RESULT: Tauri 2.13 + SvelteKit (svelte-ts, adapter-static) in app/; svelte-check 0 errors; `cargo build --workspace` clean; user confirmed tray show/hide, conn-string list, Entra sign-in list, tray Quit all work (2026-12-11).
 M1 — RESULT: commit 6072a58. Single instance verified (2nd launch exit=0 after 1s, 1 process remains). `npm run tauri build` -> MSI 3.66 MiB + NSIS setup.exe 2.66 MiB in target/release/bundle/.
+M2 — RESULT: accounts.json (no secrets) at %APPDATA%\com.azureblobclient.desktop\accounts.json; secrets in Credential Manager targets "<id>:<kind>[#n].AzureBlobClient", chunked at 1000 chars (Entra refresh token needed 2 chunks); core tests 22 passed + real keychain test 1 passed; user confirmed both account types add, persist across restart, Entra lists without re-sign-in (2026-12-11).
 ## Open items
 - Entra app registration needed (public client, redirect http://localhost, scope https://storage.azure.com/user_impersonation) — SDK confirmed lacking interactive credential.
 - SharedKeyPolicy untested for PUT with body (Content-Length/Content-Type signing) — test in M4 upload.

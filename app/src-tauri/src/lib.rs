@@ -1,11 +1,7 @@
 //! Tauri shell: tray icon + main window; all Azure logic lives in azure-blob-core.
 
-use std::sync::Arc;
+mod state;
 
-use azure_blob_core::{
-    list_container_names, service_client_from_conn_string, service_client_from_entra, ConnectionString,
-    EntraConfig, EntraCredential,
-};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -13,28 +9,6 @@ use tauri::{
 };
 
 const MAIN_WINDOW: &str = "main";
-
-/// M0 smoke command: list containers for a connection string.
-#[tauri::command]
-async fn list_containers_conn(connection_string: String) -> Result<Vec<String>, String> {
-    let cs = ConnectionString::parse(&connection_string).map_err(|e| e.to_string())?;
-    let client = service_client_from_conn_string(&cs).map_err(|e| e.to_string())?;
-    list_container_names(&client).await.map_err(|e| e.to_string())
-}
-
-/// M0 smoke command: Entra browser sign-in, then list containers.
-#[tauri::command]
-async fn list_containers_entra(tenant_id: String, client_id: String, account: String) -> Result<Vec<String>, String> {
-    let cfg = EntraConfig { tenant_id, client_id };
-    let cred = EntraCredential::sign_in_interactive(cfg, |url| {
-        tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(std::io::Error::other)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let endpoint = url::Url::parse(&format!("https://{account}.blob.core.windows.net/")).map_err(|e| e.to_string())?;
-    let client = service_client_from_entra(endpoint, Arc::new(cred)).map_err(|e| e.to_string())?;
-    list_container_names(&client).await.map_err(|e| e.to_string())
-}
 
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
@@ -51,6 +25,10 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            azure_blob_core::secrets::init_platform_store()?;
+            let accounts_file = app.path().app_config_dir()?.join("accounts.json");
+            app.manage(state::AppState::load(accounts_file)?);
+
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -93,7 +71,14 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![list_containers_conn, list_containers_entra])
+        .invoke_handler(tauri::generate_handler![
+            state::list_accounts,
+            state::add_connection_string_account,
+            state::add_entra_account,
+            state::sign_in,
+            state::remove_account,
+            state::list_containers,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

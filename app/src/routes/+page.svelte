@@ -1,156 +1,338 @@
 <script lang="ts">
-  // M0 smoke-test page: prove both auth paths work end to end.
-  // Replaced by the real account/browser UI in M2/M3.
-  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
+  import { api, toError, type Account, type CommandError } from "$lib/api";
+  import AddAccountDialog from "$lib/AddAccountDialog.svelte";
 
-  let connectionString = $state("");
-  let tenantId = $state("");
-  let clientId = $state("");
-  let account = $state("");
+  let accounts = $state<Account[]>([]);
+  let selectedId = $state<string | null>(null);
+  let showAdd = $state(false);
+  let loadError = $state("");
 
-  let busy = $state(false);
   let containers = $state<string[] | null>(null);
-  let error = $state("");
+  let listing = $state(false);
+  let listError = $state<CommandError | null>(null);
+  let signingIn = $state(false);
+  let confirmRemove = $state(false);
 
-  async function run(cmd: string, args: Record<string, string>) {
-    busy = true;
-    error = "";
+  const selected = $derived(accounts.find((a) => a.id === selectedId) ?? null);
+
+  onMount(async () => {
+    try {
+      accounts = await api.listAccounts();
+      if (accounts.length > 0) select(accounts[0].id);
+    } catch (e) {
+      loadError = toError(e).message;
+    }
+  });
+
+  async function select(id: string) {
+    selectedId = id;
+    confirmRemove = false;
+    await refresh();
+  }
+
+  async function refresh() {
+    if (!selectedId) return;
+    const id = selectedId;
+    listing = true;
+    listError = null;
     containers = null;
     try {
-      containers = await invoke<string[]>(cmd, args);
+      const names = await api.listContainers(id);
+      if (selectedId === id) containers = names; // ignore stale responses
     } catch (e) {
-      error = String(e);
+      if (selectedId === id) listError = toError(e);
     } finally {
-      busy = false;
+      if (selectedId === id) listing = false;
     }
   }
 
-  function viaKey(event: Event) {
-    event.preventDefault();
-    run("list_containers_conn", { connectionString });
+  async function signIn() {
+    if (!selectedId) return;
+    signingIn = true;
+    try {
+      await api.signIn(selectedId);
+      await refresh();
+    } catch (e) {
+      listError = toError(e);
+    } finally {
+      signingIn = false;
+    }
   }
 
-  function viaEntra(event: Event) {
-    event.preventDefault();
-    run("list_containers_entra", { tenantId, clientId, account });
+  async function remove() {
+    if (!selectedId) return;
+    const id = selectedId;
+    try {
+      await api.removeAccount(id);
+      accounts = accounts.filter((a) => a.id !== id);
+      selectedId = null;
+      containers = null;
+      listError = null;
+      confirmRemove = false;
+      if (accounts.length > 0) select(accounts[0].id);
+    } catch (e) {
+      listError = toError(e);
+    }
+  }
+
+  function added(a: Account) {
+    showAdd = false;
+    accounts = [...accounts, a];
+    select(a.id);
   }
 </script>
 
-<main>
-  <h1>Azure Blob Client</h1>
-  <p class="muted">Connection test (M0). Nothing entered here is saved.</p>
+<div class="layout">
+  <aside>
+    <header>
+      <span class="title">Accounts</span>
+      <button class="icon" title="Add account" aria-label="Add account" onclick={() => (showAdd = true)}>+</button>
+    </header>
+    {#if loadError}<p class="error small">{loadError}</p>{/if}
+    <nav>
+      {#each accounts as a (a.id)}
+        <button class="account" class:selected={a.id === selectedId} onclick={() => select(a.id)}>
+          <span class="name">{a.displayName}</span>
+          <span class="meta">{a.accountName} · {a.authType === "entra" ? "Entra ID" : "Key"}</span>
+        </button>
+      {/each}
+    </nav>
+  </aside>
 
-  <section>
-    <h2>Account key / connection string</h2>
-    <form onsubmit={viaKey}>
-      <input
-        type="password"
-        autocomplete="off"
-        placeholder="DefaultEndpointsProtocol=https;AccountName=…;AccountKey=…"
-        bind:value={connectionString}
-      />
-      <button type="submit" disabled={busy || connectionString.trim() === ""}>List containers</button>
-    </form>
-  </section>
+  <main>
+    {#if !selected}
+      <div class="empty">
+        <h1>Azure Blob Client</h1>
+        <p>Add a storage account to get started.</p>
+        <button onclick={() => (showAdd = true)}>Add account</button>
+      </div>
+    {:else}
+      <header class="toolbar">
+        <div>
+          <h1>{selected.displayName}</h1>
+          <span class="meta">{selected.accountName}.blob.core.windows.net ·
+            {selected.authType === "entra" ? "Microsoft Entra ID" : "Account key / connection string"}</span>
+        </div>
+        <div class="tools">
+          <button class="secondary" onclick={refresh} disabled={listing}>Refresh</button>
+          {#if confirmRemove}
+            <span class="confirm">Remove this account?</span>
+            <button class="danger" onclick={remove}>Remove</button>
+            <button class="secondary" onclick={() => (confirmRemove = false)}>Cancel</button>
+          {:else}
+            <button class="secondary" onclick={() => (confirmRemove = true)}>Remove…</button>
+          {/if}
+        </div>
+      </header>
 
-  <section>
-    <h2>Microsoft Entra ID</h2>
-    <form onsubmit={viaEntra}>
-      <input placeholder="Tenant ID" bind:value={tenantId} />
-      <input placeholder="Client (application) ID" bind:value={clientId} />
-      <input placeholder="Storage account name" bind:value={account} />
-      <button type="submit" disabled={busy || !tenantId || !clientId || !account}>Sign in and list</button>
-    </form>
-  </section>
+      <section>
+        {#if listing}
+          <p class="muted">Loading containers…</p>
+        {:else if listError?.code === "sign_in_required"}
+          <div class="notice">
+            <p>Sign-in required. {listError.message}</p>
+            <button onclick={signIn} disabled={signingIn}>{signingIn ? "Waiting for sign-in…" : "Sign in"}</button>
+          </div>
+        {:else if listError}
+          <p class="error">{listError.message}</p>
+        {:else if containers}
+          <h2>{containers.length} container{containers.length === 1 ? "" : "s"}</h2>
+          <ul class="list">
+            {#each containers as c}<li>📁 {c}</li>{/each}
+          </ul>
+        {/if}
+      </section>
+    {/if}
+  </main>
+</div>
 
-  {#if busy}<p>Working… (Entra opens your browser)</p>{/if}
-  {#if error}<p class="error">{error}</p>{/if}
-  {#if containers}
-    <h3>{containers.length} container{containers.length === 1 ? "" : "s"}</h3>
-    <ul>
-      {#each containers as c}<li>{c}</li>{/each}
-    </ul>
-  {/if}
-</main>
+{#if showAdd}
+  <AddAccountDialog onadded={added} oncancel={() => (showAdd = false)} />
+{/if}
 
 <style>
-  :root {
+  :global(:root) {
+    --bg: #f7f7f8;
+    --panel: #ffffff;
+    --sidebar: #efeff2;
+    --border: #e2e2e6;
+    --text: #1b1b1f;
+    --muted: #66666f;
+    --accent: #0f6cbd;
+    --danger: #b3261e;
     font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-    font-size: 15px;
-    color: #1b1b1f;
-    background: #f7f7f8;
+    font-size: 14px;
+    color: var(--text);
+    background: var(--bg);
   }
-  main {
-    max-width: 720px;
-    margin: 0 auto;
-    padding: 24px;
+  @media (prefers-color-scheme: dark) {
+    :global(:root) {
+      --bg: #1e1e22;
+      --panel: #26262b;
+      --sidebar: #19191c;
+      --border: #3a3a42;
+      --text: #ececf1;
+      --muted: #9a9aa5;
+      --accent: #4ca0e8;
+      --danger: #ff8a80;
+    }
   }
-  h1 {
-    margin-bottom: 0;
+  :global(body) {
+    margin: 0;
   }
-  .muted {
-    color: #666;
-    margin-top: 4px;
-  }
-  section {
-    background: #fff;
-    border: 1px solid #e2e2e6;
-    border-radius: 8px;
-    padding: 12px 16px 16px;
-    margin: 16px 0;
-  }
-  h2 {
-    font-size: 1rem;
-    margin: 4px 0 12px;
-  }
-  form {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  input {
-    flex: 1 1 220px;
-    padding: 6px 8px;
-    border: 1px solid #c8c8d0;
-    border-radius: 6px;
+  :global(button) {
     font: inherit;
-  }
-  button {
     padding: 6px 14px;
     border-radius: 6px;
-    border: 1px solid #0b5cad;
-    background: #0f6cbd;
+    border: 1px solid var(--accent);
+    background: var(--accent);
     color: #fff;
-    font: inherit;
     cursor: pointer;
   }
-  button:disabled {
+  :global(button:disabled) {
     opacity: 0.5;
     cursor: default;
   }
+  :global(button.secondary) {
+    background: transparent;
+    color: var(--text);
+    border-color: var(--border);
+  }
+  :global(button.danger) {
+    background: var(--danger);
+    border-color: var(--danger);
+  }
+  :global(input) {
+    font: inherit;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: inherit;
+  }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    height: 100vh;
+  }
+  aside {
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  aside header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 12px 8px 16px;
+  }
+  .title {
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    font-size: 0.75rem;
+    letter-spacing: 0.05em;
+  }
+  .icon {
+    padding: 0 9px;
+    font-size: 1.1rem;
+    line-height: 1.6;
+  }
+  nav {
+    overflow-y: auto;
+    padding: 0 8px 8px;
+  }
+  .account {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text);
+    padding: 8px 10px;
+    margin-bottom: 2px;
+  }
+  .account:hover {
+    background: var(--panel);
+  }
+  .account.selected {
+    background: var(--panel);
+    border-color: var(--border);
+  }
+  .name {
+    font-weight: 500;
+  }
+  .meta,
+  .muted {
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+  main {
+    overflow-y: auto;
+    padding: 20px 24px;
+  }
+  .empty {
+    margin-top: 15vh;
+    text-align: center;
+  }
+  .toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+  }
+  h1 {
+    margin: 0 0 2px;
+    font-size: 1.3rem;
+  }
+  h2 {
+    font-size: 0.95rem;
+    margin: 16px 0 8px;
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .confirm {
+    color: var(--danger);
+  }
+  .list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel);
+  }
+  .list li {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .list li:last-child {
+    border-bottom: none;
+  }
+  .notice {
+    margin-top: 16px;
+    padding: 12px 16px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel);
+  }
   .error {
-    color: #b3261e;
+    color: var(--danger);
     white-space: pre-wrap;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      color: #ececf1;
-      background: #1e1e22;
-    }
-    section {
-      background: #26262b;
-      border-color: #3a3a42;
-    }
-    input {
-      background: #1e1e22;
-      color: inherit;
-      border-color: #4a4a52;
-    }
-    .muted {
-      color: #9a9aa5;
-    }
-    .error {
-      color: #ff8a80;
-    }
+  .small {
+    padding: 0 16px;
+    font-size: 0.85rem;
   }
 </style>

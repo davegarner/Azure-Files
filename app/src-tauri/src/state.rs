@@ -1,0 +1,277 @@
+//! App state and Tauri commands for account management and listing.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use azure_blob_core::{
+    accounts::{new_account_id, Account, AccountStore, AuthConfig},
+    list_container_names,
+    secrets::{self, SecretKind},
+    service_client_from_conn_string, service_client_from_entra, AzureError, AzureErrorKind, BlobServiceClient,
+    ConnectionString, EntraConfig, EntraCredential,
+};
+use serde::Serialize;
+use tauri::State;
+
+pub struct AppState {
+    store: Mutex<AccountStore>,
+    /// Connected clients by account id. Dropped on remove / re-sign-in.
+    clients: tauri::async_runtime::Mutex<HashMap<String, Arc<BlobServiceClient>>>,
+}
+
+impl AppState {
+    pub fn load(accounts_file: PathBuf) -> Result<Self, String> {
+        let store = AccountStore::load(accounts_file).map_err(|e| e.to_string())?;
+        Ok(Self { store: Mutex::new(store), clients: tauri::async_runtime::Mutex::new(HashMap::new()) })
+    }
+
+    fn account(&self, id: &str) -> Result<Account, CommandError> {
+        self.store
+            .lock()
+            .expect("account store lock")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| CommandError::invalid(format!("no account with id {id}")))
+    }
+}
+
+/// Error returned to the UI. `code` drives UI behaviour (e.g. show "Sign in").
+#[derive(Debug, Serialize)]
+pub struct CommandError {
+    code: &'static str,
+    message: String,
+}
+
+impl CommandError {
+    fn invalid(m: impl Into<String>) -> Self {
+        Self { code: "invalid_input", message: m.into() }
+    }
+    fn sign_in(m: impl Into<String>) -> Self {
+        Self { code: "sign_in_required", message: m.into() }
+    }
+    fn storage(e: AzureError) -> Self {
+        if *e.kind() == AzureErrorKind::Credential {
+            return Self::sign_in(e.to_string());
+        }
+        Self { code: "storage", message: e.to_string() }
+    }
+    fn internal(m: impl ToString) -> Self {
+        Self { code: "internal", message: m.to_string() }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    id: String,
+    display_name: String,
+    account_name: String,
+    auth_type: &'static str,
+    tenant_id: Option<String>,
+    client_id: Option<String>,
+}
+
+impl From<&Account> for AccountView {
+    fn from(a: &Account) -> Self {
+        let (auth_type, tenant_id, client_id) = match &a.auth {
+            AuthConfig::ConnectionString => ("connection_string", None, None),
+            AuthConfig::Entra { tenant_id, client_id } => ("entra", Some(tenant_id.clone()), Some(client_id.clone())),
+        };
+        Self {
+            id: a.id.clone(),
+            display_name: a.display_name.clone(),
+            account_name: a.account_name.clone(),
+            auth_type,
+            tenant_id,
+            client_id,
+        }
+    }
+}
+
+fn entra_endpoint(account_name: &str) -> String {
+    format!("https://{account_name}.blob.core.windows.net/")
+}
+
+fn valid_account_name(n: &str) -> bool {
+    (3..=24).contains(&n.len()) && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// Persist rotated refresh tokens; failures are logged, not fatal.
+fn refresh_saver(account_id: String) -> azure_blob_core::RefreshListener {
+    Arc::new(move |rt: &str| {
+        if let Err(e) = secrets::set(&account_id, SecretKind::RefreshToken, rt) {
+            eprintln!("warning: could not save refreshed token for {account_id}: {e}");
+        }
+    })
+}
+
+async fn interactive_sign_in(tenant_id: &str, client_id: &str) -> Result<EntraCredential, CommandError> {
+    let cfg = EntraConfig { tenant_id: tenant_id.to_string(), client_id: client_id.to_string() };
+    EntraCredential::sign_in_interactive(cfg, |url| {
+        tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(std::io::Error::other)
+    })
+    .await
+    .map_err(|e| CommandError::sign_in(e.to_string()))
+}
+
+fn entra_client(endpoint: &str, cred: EntraCredential) -> Result<Arc<BlobServiceClient>, CommandError> {
+    let url = url::Url::parse(endpoint).map_err(CommandError::internal)?;
+    service_client_from_entra(url, Arc::new(cred)).map(Arc::new).map_err(CommandError::storage)
+}
+
+/// Cached client, or build one from stored secrets.
+async fn client_for(state: &AppState, account: &Account) -> Result<Arc<BlobServiceClient>, CommandError> {
+    let mut clients = state.clients.lock().await;
+    if let Some(c) = clients.get(&account.id) {
+        return Ok(c.clone());
+    }
+    let client = match &account.auth {
+        AuthConfig::ConnectionString => {
+            let secret = secrets::get(&account.id, SecretKind::ConnectionString)
+                .map_err(CommandError::internal)?
+                .ok_or_else(|| CommandError::internal("connection string missing from keychain; remove and re-add the account"))?;
+            let cs = ConnectionString::parse(&secret).map_err(CommandError::internal)?;
+            Arc::new(service_client_from_conn_string(&cs).map_err(CommandError::storage)?)
+        }
+        AuthConfig::Entra { tenant_id, client_id } => {
+            let rt = secrets::get(&account.id, SecretKind::RefreshToken)
+                .map_err(CommandError::internal)?
+                .ok_or_else(|| CommandError::sign_in("not signed in"))?;
+            let cfg = EntraConfig { tenant_id: tenant_id.clone(), client_id: client_id.clone() };
+            let cred = EntraCredential::from_refresh_token(cfg, &rt)
+                .await
+                .map_err(|e| CommandError::sign_in(format!("session expired: {e}")))?;
+            secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await)
+                .map_err(CommandError::internal)?;
+            entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?
+        }
+    };
+    clients.insert(account.id.clone(), client.clone());
+    Ok(client)
+}
+
+/// Save account + secret; roll back the secret if the account file write fails.
+fn persist_new(state: &AppState, account: &Account, kind: SecretKind, secret: &str) -> Result<(), CommandError> {
+    secrets::set(&account.id, kind, secret).map_err(CommandError::internal)?;
+    if let Err(e) = state.store.lock().expect("account store lock").add(account.clone()) {
+        let _ = secrets::delete_all(&account.id);
+        return Err(CommandError::invalid(e.to_string()));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_accounts(state: State<'_, AppState>) -> Vec<AccountView> {
+    state.store.lock().expect("account store lock").list().iter().map(AccountView::from).collect()
+}
+
+#[tauri::command]
+pub async fn add_connection_string_account(
+    state: State<'_, AppState>,
+    display_name: String,
+    connection_string: String,
+) -> Result<AccountView, CommandError> {
+    let display_name = display_name.trim().to_string();
+    if display_name.is_empty() {
+        return Err(CommandError::invalid("display name is required"));
+    }
+    let cs = ConnectionString::parse(&connection_string).map_err(|e| CommandError::invalid(e.to_string()))?;
+    let client = Arc::new(service_client_from_conn_string(&cs).map_err(CommandError::storage)?);
+    // Prove the credentials work before saving anything.
+    list_container_names(&client).await.map_err(CommandError::storage)?;
+
+    let account = Account {
+        id: new_account_id(),
+        display_name,
+        account_name: cs.account_name.clone(),
+        blob_endpoint: cs.blob_endpoint.to_string(),
+        auth: AuthConfig::ConnectionString,
+    };
+    persist_new(&state, &account, SecretKind::ConnectionString, connection_string.trim())?;
+    state.clients.lock().await.insert(account.id.clone(), client);
+    Ok(AccountView::from(&account))
+}
+
+#[tauri::command]
+pub async fn add_entra_account(
+    state: State<'_, AppState>,
+    display_name: String,
+    account_name: String,
+    tenant_id: String,
+    client_id: String,
+) -> Result<AccountView, CommandError> {
+    let display_name = display_name.trim().to_string();
+    let account_name = account_name.trim().to_ascii_lowercase();
+    if display_name.is_empty() {
+        return Err(CommandError::invalid("display name is required"));
+    }
+    if !valid_account_name(&account_name) {
+        return Err(CommandError::invalid("storage account name must be 3-24 lowercase letters or digits"));
+    }
+    let (tenant_id, client_id) = (tenant_id.trim().to_string(), client_id.trim().to_string());
+    if tenant_id.is_empty() || client_id.is_empty() {
+        return Err(CommandError::invalid("tenant ID and client ID are required"));
+    }
+
+    let cred = interactive_sign_in(&tenant_id, &client_id).await?;
+    let refresh_token = cred.refresh_token().await;
+    let account = Account {
+        id: new_account_id(),
+        display_name,
+        account_name: account_name.clone(),
+        blob_endpoint: entra_endpoint(&account_name),
+        auth: AuthConfig::Entra { tenant_id, client_id },
+    };
+    let client = entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?;
+    // Prove access (RBAC data role) before saving anything.
+    list_container_names(&client).await.map_err(CommandError::storage)?;
+
+    persist_new(&state, &account, SecretKind::RefreshToken, &refresh_token)?;
+    state.clients.lock().await.insert(account.id.clone(), client);
+    Ok(AccountView::from(&account))
+}
+
+/// Re-run interactive sign-in for an existing Entra account.
+#[tauri::command]
+pub async fn sign_in(state: State<'_, AppState>, account_id: String) -> Result<(), CommandError> {
+    let account = state.account(&account_id)?;
+    let AuthConfig::Entra { tenant_id, client_id } = &account.auth else {
+        return Err(CommandError::invalid("account does not use Entra sign-in"));
+    };
+    let cred = interactive_sign_in(tenant_id, client_id).await?;
+    secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await).map_err(CommandError::internal)?;
+    let client = entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?;
+    state.clients.lock().await.insert(account.id.clone(), client);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> Result<(), CommandError> {
+    state
+        .store
+        .lock()
+        .expect("account store lock")
+        .remove(&account_id)
+        .map_err(|e| CommandError::invalid(e.to_string()))?;
+    state.clients.lock().await.remove(&account_id);
+    secrets::delete_all(&account_id).map_err(CommandError::internal)
+}
+
+#[tauri::command]
+pub async fn list_containers(state: State<'_, AppState>, account_id: String) -> Result<Vec<String>, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    match list_container_names(&client).await {
+        Ok(names) => Ok(names),
+        Err(e) => {
+            let err = CommandError::storage(e);
+            if err.code == "sign_in_required" {
+                state.clients.lock().await.remove(&account_id); // force rebuild after sign-in
+            }
+            Err(err)
+        }
+    }
+}

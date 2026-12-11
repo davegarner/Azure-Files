@@ -126,10 +126,14 @@ struct TokenState {
 }
 
 /// A self-refreshing Entra credential for Azure Storage.
+/// Called with the new refresh token whenever a background refresh rotates it.
+pub type RefreshListener = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct EntraCredential {
     cfg: EntraConfig,
     http: reqwest::Client,
     state: Mutex<TokenState>,
+    on_refresh: Option<RefreshListener>,
 }
 
 impl fmt::Debug for EntraCredential {
@@ -204,14 +208,21 @@ impl EntraCredential {
             ],
         )
         .await?;
-        Ok(Self { cfg, http, state: Mutex::new(tokens) })
+        Ok(Self { cfg, http, state: Mutex::new(tokens), on_refresh: None })
     }
 
     /// Restore a session from a stored refresh token (exchanges it immediately).
+    /// The stored token may now be stale: persist `refresh_token()` afterwards.
     pub async fn from_refresh_token(cfg: EntraConfig, refresh_token: &str) -> Result<Self, EntraError> {
         let http = reqwest::Client::new();
         let tokens = refresh(&http, &cfg, refresh_token).await?;
-        Ok(Self { cfg, http, state: Mutex::new(tokens) })
+        Ok(Self { cfg, http, state: Mutex::new(tokens), on_refresh: None })
+    }
+
+    /// Register a listener for refresh-token rotation during background refreshes.
+    pub fn with_refresh_listener(mut self, listener: RefreshListener) -> Self {
+        self.on_refresh = Some(listener);
+        self
     }
 
     /// Current refresh token, for persisting to the OS keychain. Entra may
@@ -274,9 +285,15 @@ impl TokenCredential for EntraCredential {
     ) -> azure_core::Result<AccessToken> {
         let mut st = self.state.lock().await;
         if OffsetDateTime::now_utc() + REFRESH_MARGIN >= st.expires_on {
+            let old_rt = st.refresh_token.clone();
             *st = refresh(&self.http, &self.cfg, &st.refresh_token)
                 .await
                 .map_err(|e| azure_core::Error::with_message(ErrorKind::Credential, e.to_string()))?;
+            if st.refresh_token != old_rt {
+                if let Some(listener) = &self.on_refresh {
+                    listener(&st.refresh_token);
+                }
+            }
         }
         Ok(AccessToken::new(st.access_token.clone(), st.expires_on))
     }

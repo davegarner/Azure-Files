@@ -1,0 +1,23 @@
+[package]
+name = "azure-blob-core"
+description = "Azure Blob Storage client core: auth, listing, transfers"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+azure_core.workspace = true
+azure_storage_blob.workspace = true
+base64.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+httpdate.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

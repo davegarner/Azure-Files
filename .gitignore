@@ -1,0 +1,11 @@
+/target/
+node_modules/
+dist/
+.svelte-kit/
+app/src-tauri/target/
+app/src-tauri/gen/schemas/
+
+# Never commit credentials
+*.env
+.env*
+conn*.txt

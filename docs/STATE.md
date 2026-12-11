@@ -42,6 +42,8 @@ M0 app shell — RESULT: Tauri 2.13 + SvelteKit (svelte-ts, adapter-static) in a
 - SharedKeyPolicy untested for PUT with body (Content-Length/Content-Type signing) — test in M4 upload.
 - User should rotate jupiterfiles account key after testing (key was pasted into chat).
 - Apple Developer ID + Windows code-signing cert for M6.
+- No macOS CI runner (user has no Mac to register, 2026-12-11): macOS job commented out in .github/workflows/ci.yml; macOS build/tray template icon UNVERIFIED until a Mac is available.
+- Gitea (28.4.0) needs a Windows act_runner registered with label windows-latest for CI to run.
 ## Failed attempts
 ATTEMPT 1 [L1]: Entra spike, prompt=select_account, code exchanged immediately after redirect (run 22:39:35-22:42:23Z, clocks in sync) -> "invalid_grant AADSTS70008: The provided authorization code or refresh token has expired due to inactivity" (Trace ID b643a79b-e2c1-4120-bede-7f2e9fba0400). Next: prompt=login + timestamp instrumentation.
 ATTEMPT 2 [L1]: prompt=login (run 07:49:42-07:50:46Z 2026-12-11) -> redirect carried "error=access_denied" with empty error_description; no code issued. Different failure from ATTEMPT 1. Next: log all redirect params (error_subcode) + ask user what the browser showed.

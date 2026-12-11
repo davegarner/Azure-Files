@@ -47,14 +47,23 @@ fn show_main_window(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Must be registered first: a second launch exits and focuses this instance.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
 
-            let mut tray = TrayIconBuilder::with_id("main-tray")
-                .tooltip("Azure Blob Client")
+            let tray = TrayIconBuilder::with_id("main-tray");
+            // macOS: black template image, recoloured by the menu bar for light/dark.
+            #[cfg(target_os = "macos")]
+            let tray = tray.icon_templated(tauri::include_image!("icons/tray-template.png"));
+            // Windows/Linux: blue glyph, readable on light and dark taskbars.
+            #[cfg(not(target_os = "macos"))]
+            let tray = tray.icon(tauri::include_image!("icons/tray.png"));
+
+            tray.tooltip("Azure Blob Client")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
@@ -71,11 +80,8 @@ pub fn run() {
                     {
                         show_main_window(tray.app_handle());
                     }
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.build(app)?;
+                })
+                .build(app)?;
             Ok(())
         })
         .on_window_event(|window, event| {

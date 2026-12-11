@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let names = list_container_names(&client).await?;
     for n in &names {
         println!("container: {n}");
-        let page = list_folder(&client, n, &prefix, None, 50).await?;
+        let page = list_folder(&client, n, &prefix, None, 50, false).await?;
         for f in &page.folders {
             println!("  [dir]  {f}");
         }

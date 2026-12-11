@@ -1,5 +1,6 @@
 //! Tauri shell: tray icon + main window; all Azure logic lives in azure-blob-core.
 
+mod ops;
 mod state;
 mod transfers;
 
@@ -89,6 +90,8 @@ pub fn run() {
             transfers::retry_transfer,
             transfers::clear_finished,
             transfers::list_transfers,
+            ops::get_delete_policy,
+            ops::bulk_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

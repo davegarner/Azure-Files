@@ -294,9 +294,18 @@ pub async fn list_folder(
     container: String,
     prefix: String,
     marker: Option<String>,
+    include_deleted: Option<bool>,
 ) -> Result<ListPage, CommandError> {
     let account = state.account(&account_id)?;
     let client = client_for(&state, &account).await?;
-    let result = azure_blob_core::list_folder(&client, &container, &prefix, marker.as_deref(), 500).await;
+    let result = azure_blob_core::list_folder(
+        &client,
+        &container,
+        &prefix,
+        marker.as_deref(),
+        500,
+        include_deleted.unwrap_or(false),
+    )
+    .await;
     storage_result(&state, &account_id, result).await
 }

@@ -21,6 +21,10 @@ pub struct BlobEntry {
     pub last_modified_ms: Option<i64>,
     pub content_type: Option<String>,
     pub access_tier: Option<String>,
+    /// Soft-deleted (only listed when `include_deleted`).
+    pub deleted: bool,
+    /// Days until a soft-deleted blob is purged by the service.
+    pub remaining_retention_days: Option<u32>,
 }
 
 /// One page of a folder listing.
@@ -82,6 +86,12 @@ impl NameXml {
 struct BlobXml {
     #[serde(rename = "Name")]
     name: NameXml,
+    #[serde(rename = "Deleted", default)]
+    deleted: Option<bool>,
+    #[serde(rename = "Snapshot", default)]
+    snapshot: Option<String>,
+    #[serde(rename = "VersionId", default)]
+    version_id: Option<String>,
     #[serde(rename = "Properties")]
     properties: PropertiesXml,
 }
@@ -96,6 +106,8 @@ struct PropertiesXml {
     content_type: Option<String>,
     #[serde(rename = "AccessTier", default)]
     access_tier: Option<String>,
+    #[serde(rename = "RemainingRetentionDays", default)]
+    remaining_retention_days: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -114,41 +126,76 @@ fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|v| !v.is_empty())
 }
 
-/// Parse a List Blobs response body.
-pub fn parse_list_blobs_xml(xml: &str) -> Result<ListPage, quick_xml::DeError> {
+/// A listed blob plus the identifiers of a snapshot or version, if it is one.
+pub(crate) struct RawBlob {
+    pub entry: BlobEntry,
+    pub snapshot: Option<String>,
+    pub version_id: Option<String>,
+}
+
+pub(crate) struct RawPage {
+    pub folders: Vec<String>,
+    pub blobs: Vec<RawBlob>,
+    pub next_marker: Option<String>,
+}
+
+fn parse_raw(xml: &str) -> Result<RawPage, quick_xml::DeError> {
     // Strip a UTF-8 BOM if present.
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let r: EnumerationResults = quick_xml::de::from_str(xml)?;
-    let mut page = ListPage { next_marker: non_empty(r.next_marker), ..Default::default() };
+    let mut page = RawPage { folders: Vec::new(), blobs: Vec::new(), next_marker: non_empty(r.next_marker) };
     for item in r.blobs.items {
         match item {
             ItemXml::BlobPrefix(p) => page.folders.push(p.name.decoded()),
-            ItemXml::Blob(b) => page.blobs.push(BlobEntry {
-                name: b.name.decoded(),
-                size: b.properties.content_length.unwrap_or(0),
-                last_modified_ms: b.properties.last_modified.as_deref().and_then(http_date_to_ms),
-                content_type: non_empty(b.properties.content_type),
-                access_tier: non_empty(b.properties.access_tier),
-            }),
+            ItemXml::Blob(b) => {
+                let deleted = b.deleted.unwrap_or(false);
+                page.blobs.push(RawBlob {
+                    entry: BlobEntry {
+                        name: b.name.decoded(),
+                        size: b.properties.content_length.unwrap_or(0),
+                        last_modified_ms: b.properties.last_modified.as_deref().and_then(http_date_to_ms),
+                        content_type: non_empty(b.properties.content_type),
+                        access_tier: non_empty(b.properties.access_tier),
+                        deleted,
+                        remaining_retention_days: if deleted { b.properties.remaining_retention_days } else { None },
+                    },
+                    snapshot: non_empty(b.snapshot),
+                    version_id: non_empty(b.version_id),
+                })
+            }
         }
     }
     Ok(page)
 }
 
+/// Parse a List Blobs response body.
+pub fn parse_list_blobs_xml(xml: &str) -> Result<ListPage, quick_xml::DeError> {
+    let raw = parse_raw(xml)?;
+    Ok(ListPage {
+        folders: raw.folders,
+        blobs: raw.blobs.into_iter().map(|b| b.entry).collect(),
+        next_marker: raw.next_marker,
+    })
+}
+
 /// List one page of the "folder" `prefix` (empty = container root; otherwise
-/// should end with `/`).
+/// should end with `/`). `include_deleted` also returns soft-deleted blobs.
 pub async fn list_folder(
     client: &AccountClient,
     container: &str,
     prefix: &str,
     marker: Option<&str>,
     max_results: u32,
+    include_deleted: bool,
 ) -> azure_core::Result<ListPage> {
     let mut url = client.container_url(container);
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("restype", "container").append_pair("comp", "list").append_pair("delimiter", "/");
         q.append_pair("maxresults", &max_results.to_string());
+        if include_deleted {
+            q.append_pair("include", "deleted");
+        }
         if !prefix.is_empty() {
             q.append_pair("prefix", prefix);
         }
@@ -156,6 +203,78 @@ pub async fn list_folder(
             q.append_pair("marker", m);
         }
     }
+    let text = send_list(client, url).await?;
+    parse_list_blobs_xml(&text)
+        .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))
+}
+
+/// Every blob under `prefix` (recursive). With `include_deleted`, soft-deleted
+/// blobs are included and flagged.
+pub async fn list_flat(
+    client: &AccountClient,
+    container: &str,
+    prefix: &str,
+    include_deleted: bool,
+) -> azure_core::Result<Vec<BlobEntry>> {
+    let mut out = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let mut url = client.container_url(container);
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("restype", "container").append_pair("comp", "list");
+            if include_deleted {
+                q.append_pair("include", "deleted");
+            }
+            if !prefix.is_empty() {
+                q.append_pair("prefix", prefix);
+            }
+            if let Some(m) = &marker {
+                q.append_pair("marker", m);
+            }
+        }
+        let text = send_list(client, url).await?;
+        let page = parse_list_blobs_xml(&text)
+            .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))?;
+        out.extend(page.blobs);
+        match page.next_marker {
+            Some(m) => marker = Some(m),
+            None => return Ok(out),
+        }
+    }
+}
+
+/// Every snapshot and version (deleted or not) of exactly `blob_name`.
+pub(crate) async fn list_snapshots_and_versions(
+    client: &AccountClient,
+    container: &str,
+    blob_name: &str,
+) -> azure_core::Result<Vec<RawBlob>> {
+    let mut out = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let mut url = client.container_url(container);
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("restype", "container").append_pair("comp", "list");
+            q.append_pair("include", "deleted,snapshots,versions");
+            q.append_pair("prefix", blob_name);
+            if let Some(m) = &marker {
+                q.append_pair("marker", m);
+            }
+        }
+        let text = send_list(client, url).await?;
+        let page = parse_raw(&text)
+            .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))?;
+        out.extend(page.blobs.into_iter().filter(|b| b.entry.name == blob_name));
+        match page.next_marker {
+            Some(m) => marker = Some(m),
+            None => return Ok(out),
+        }
+    }
+}
+
+async fn send_list(client: &AccountClient, url: url::Url) -> azure_core::Result<String> {
     let mut request = Request::new(url, Method::Get);
     request.insert_header("x-ms-version", SERVICE_VERSION);
     let rsp = client
@@ -167,10 +286,9 @@ pub async fn list_folder(
         )
         .await?;
     let body = rsp.into_body();
-    let text = std::str::from_utf8(body.as_ref())
-        .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("list response not UTF-8: {e}")))?;
-    parse_list_blobs_xml(text)
-        .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))
+    std::str::from_utf8(body.as_ref())
+        .map(str::to_owned)
+        .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("list response not UTF-8: {e}")))
 }
 
 #[cfg(test)]
@@ -220,12 +338,35 @@ mod tests {
                 last_modified_ms: Some(1_704_164_645_000),
                 content_type: Some("image/jpeg".into()),
                 access_tier: Some("Hot".into()),
+                deleted: false,
+                remaining_retention_days: None,
             }
         );
         assert_eq!(p.blobs[1].name, "photos/\u{fffe}odd.txt");
         assert_eq!(p.blobs[1].size, 0);
         assert_eq!(p.blobs[1].content_type, None);
         assert_eq!(p.next_marker.as_deref(), Some("2!abc"));
+    }
+
+    #[test]
+    fn parses_deleted_snapshots_and_versions() {
+        let xml = r#"<EnumerationResults><Blobs>
+  <Blob><Name>a.txt</Name><Deleted>true</Deleted>
+    <Properties><Content-Length>5</Content-Length><DeletedTime>Tue, 02 Jan 2024 03:04:05 GMT</DeletedTime><RemainingRetentionDays>6</RemainingRetentionDays></Properties></Blob>
+  <Blob><Name>a.txt</Name><Snapshot>2024-01-01T00:00:00.0000000Z</Snapshot><Deleted>true</Deleted>
+    <Properties><Content-Length>5</Content-Length></Properties></Blob>
+  <Blob><Name>a.txt</Name><VersionId>2024-01-02T00:00:00.0000000Z</VersionId>
+    <Properties><Content-Length>5</Content-Length></Properties></Blob>
+</Blobs></EnumerationResults>"#;
+        let raw = parse_raw(xml).unwrap();
+        assert_eq!(raw.blobs.len(), 3);
+        assert!(raw.blobs[0].entry.deleted);
+        assert_eq!(raw.blobs[0].entry.remaining_retention_days, Some(6));
+        assert_eq!(raw.blobs[0].snapshot, None);
+        assert_eq!(raw.blobs[1].snapshot.as_deref(), Some("2024-01-01T00:00:00.0000000Z"));
+        assert!(!raw.blobs[2].entry.deleted);
+        assert_eq!(raw.blobs[2].entry.remaining_retention_days, None);
+        assert_eq!(raw.blobs[2].version_id.as_deref(), Some("2024-01-02T00:00:00.0000000Z"));
     }
 
     #[test]

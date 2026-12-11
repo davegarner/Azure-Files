@@ -1,20 +1,23 @@
 <script lang="ts">
   // Folder-style browser for one container, with upload/download. Folders
   // are virtual: blob-name prefixes split on "/".
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open } from "@tauri-apps/plugin-dialog";
   import {
     api,
     toError,
     type BlobEntry,
+    type BulkActionKind,
     type CommandError,
+    type DeletePolicy,
     type ConflictChoice,
     type TransferInfo,
     type TransferItem,
     type TransferKind,
   } from "./api";
   import ConflictDialog from "./ConflictDialog.svelte";
+  import DeleteDialog from "./DeleteDialog.svelte";
 
   let {
     accountId,
@@ -48,6 +51,20 @@
 
   let planning = $state(false);
   let dragging = $state(false);
+
+  // Soft-delete support.
+  let showDeleted = $state(false);
+  let policy = $state<DeletePolicy | null>(null);
+  let confirmMode = $state<"delete" | "purge" | null>(null);
+  let working = $state(false);
+  const selDeletedFiles = $derived(blobs.filter((b) => b.deleted && selFiles.has(b.name)).length);
+  const purgeBlockedReason = $derived(
+    !policy?.known
+      ? "Couldn't read this account's soft-delete setting."
+      : !policy.allowPermanentDelete
+        ? "This account doesn't allow permanent delete; Azure removes soft-deleted blobs when retention ends."
+        : "",
+  );
   let conflict = $state<{
     name: string;
     kind: TransferKind;
@@ -87,7 +104,7 @@
     loading = true;
     error = "";
     try {
-      const page = await api.listFolder(accountId, container, newPrefix, append ? nextMarker : null);
+      const page = await api.listFolder(accountId, container, newPrefix, append ? nextMarker : null, showDeleted);
       if (seq !== requestSeq) return;
       if (!append || newPrefix !== prefix) {
         selFiles = new Set();
@@ -125,8 +142,64 @@
   $effect(() => {
     accountId;
     container;
-    load("", false);
+    // Only account/container are dependencies; load() reads other state.
+    untrack(() => {
+      showDeleted = false;
+      load("", false);
+    });
   });
+
+  // Delete policy is per account.
+  $effect(() => {
+    const id = accountId;
+    policy = null;
+    api.getDeletePolicy(id).then(
+      (p) => {
+        if (id === accountId) policy = p;
+      },
+      () => {},
+    );
+  });
+
+  function toggleDeleted() {
+    showDeleted = !showDeleted;
+    load(prefix, false);
+  }
+
+  // ---------- delete / restore / purge ----------
+
+  async function runBulk(action: BulkActionKind) {
+    confirmMode = null;
+    working = true;
+    error = "";
+    notice = "";
+    const files = [...selFiles].filter((n) => action === "delete" || blobs.find((b) => b.name === n)?.deleted);
+    const dirs = [...selFolders];
+    try {
+      const r = await api.bulkAction(accountId, container, action, files, dirs);
+      const verb = action === "delete" ? "Deleted" : action === "restore" ? "Restored" : "Processed";
+      const parts = [`${verb} ${r.succeeded} item${r.succeeded === 1 ? "" : "s"}`];
+      if (action === "purge") {
+        parts.push(`${r.purged} version/snapshot${r.purged === 1 ? "" : "s"} purged`);
+        if (r.notPurgeable.length) parts.push(`${r.notPurgeable.length} kept by Azure until retention ends`);
+      }
+      if (r.failed.length) {
+        parts.push(`${r.failed.length} failed`);
+        error = r.failed
+          .slice(0, 5)
+          .map((f) => `${f.name}: ${f.error}`)
+          .join("\n");
+      }
+      notice = parts.join(", ") + ".";
+      refresh();
+    } catch (e) {
+      const err = toError(e);
+      if (err.code === "sign_in_required") onerror(err);
+      else error = err.message;
+    } finally {
+      working = false;
+    }
+  }
 
   function toggle(set: Set<string>, key: string): Set<string> {
     const s = new Set(set);
@@ -263,14 +336,34 @@
 </nav>
 
 <div class="actions">
-  <button onclick={pickFiles} disabled={planning}>Upload files</button>
-  <button class="secondary" onclick={pickFolder} disabled={planning}>Upload folder</button>
-  <button class="secondary" onclick={downloadSelected} disabled={planning || selCount === 0}>
-    Download{selCount > 0 ? ` (${selCount})` : ""}
-  </button>
-  {#if planning}<span class="muted">Preparing…</span>{/if}
-  {#if notice}<span class="muted">{notice}</span>{/if}
+  {#if !showDeleted}
+    <button onclick={pickFiles} disabled={planning || working}>Upload files</button>
+    <button class="secondary" onclick={pickFolder} disabled={planning || working}>Upload folder</button>
+    <button class="secondary" onclick={downloadSelected} disabled={planning || working || selCount === 0}>
+      Download{selCount > 0 ? ` (${selCount})` : ""}
+    </button>
+    <button class="secondary danger-text" onclick={() => (confirmMode = "delete")} disabled={working || selCount === 0}>
+      Delete{selCount > 0 ? ` (${selCount})` : ""}
+    </button>
+  {:else}
+    <button onclick={() => runBulk("restore")} disabled={working || selDeletedFiles + selFolders.size === 0}>
+      Restore{selDeletedFiles + selFolders.size > 0 ? ` (${selDeletedFiles + selFolders.size})` : ""}
+    </button>
+    <button class="secondary danger-text" onclick={() => (confirmMode = "purge")}
+      disabled={working || !!purgeBlockedReason || selDeletedFiles + selFolders.size === 0}
+      title={purgeBlockedReason}>
+      Delete permanently
+    </button>
+    {#if purgeBlockedReason}<span class="muted small">{purgeBlockedReason}</span>{/if}
+  {/if}
+  <span class="spacer"></span>
+  <label class="toggle-deleted" title={policy?.known && !policy.softDeleteEnabled ? "Soft delete is off for this account" : ""}>
+    <input type="checkbox" checked={showDeleted} onchange={toggleDeleted} disabled={working} /> Show deleted
+  </label>
 </div>
+{#if planning || working || notice}
+  <p class="status muted">{planning ? "Preparing…" : working ? "Working…" : notice}</p>
+{/if}
 
 {#if error}
   <p class="error">{error}</p>
@@ -315,15 +408,22 @@
           <td></td>
         </tr>
       {/each}
-      {#each blobs as b (b.name)}
-        <tr class="row" class:selected={selFiles.has(b.name)}>
+      {#each blobs as b (b.name + (b.deleted ? "#deleted" : ""))}
+        <tr class="row" class:selected={selFiles.has(b.name)} class:deleted={b.deleted}>
           <td class="check">
             <input type="checkbox" aria-label={`Select ${leaf(b.name)}`} checked={selFiles.has(b.name)}
+              disabled={showDeleted && !b.deleted}
               onchange={() => (selFiles = toggle(selFiles, b.name))} />
           </td>
-          <td class="name" title={b.name}>📄 {leaf(b.name)}</td>
+          <td class="name" title={b.name}>📄 <span class="fname">{leaf(b.name)}</span></td>
           <td class="num">{formatSize(b.size)}</td>
-          <td>{b.lastModifiedMs != null ? dateFmt.format(new Date(b.lastModifiedMs)) : ""}</td>
+          <td>
+            {#if b.deleted}
+              <span class="deleted-tag">Deleted{b.remainingRetentionDays != null ? ` · ${b.remainingRetentionDays} day${b.remainingRetentionDays === 1 ? "" : "s"} left` : ""}</span>
+            {:else}
+              {b.lastModifiedMs != null ? dateFmt.format(new Date(b.lastModifiedMs)) : ""}
+            {/if}
+          </td>
           <td class="muted">{b.contentType ?? ""}</td>
           <td class="muted">{b.accessTier ?? ""}</td>
         </tr>
@@ -345,6 +445,17 @@
     {/if}
   {/if}
 </div>
+
+{#if confirmMode}
+  <DeleteDialog
+    mode={confirmMode}
+    files={confirmMode === "purge" ? selDeletedFiles : selFiles.size}
+    folders={selFolders.size}
+    {policy}
+    onconfirm={() => runBulk(confirmMode === "purge" ? "purge" : "delete")}
+    oncancel={() => (confirmMode = null)}
+  />
+{/if}
 
 {#if conflict}
   <ConflictDialog
@@ -385,6 +496,33 @@
     align-items: center;
     gap: 8px;
     margin-bottom: 10px;
+  }
+  .spacer {
+    flex: 1;
+  }
+  .toggle-deleted {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+  }
+  .status {
+    margin: -4px 0 8px;
+    white-space: pre-wrap;
+  }
+  .small {
+    font-size: 0.8rem;
+  }
+  :global(button.danger-text) {
+    color: var(--danger);
+  }
+  .row.deleted .fname {
+    text-decoration: line-through;
+    color: var(--muted);
+  }
+  .deleted-tag {
+    color: var(--danger);
+    font-size: 0.85rem;
   }
   .drop {
     position: relative;

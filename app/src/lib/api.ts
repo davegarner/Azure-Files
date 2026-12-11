@@ -27,6 +27,26 @@ export interface BlobEntry {
   lastModifiedMs: number | null;
   contentType: string | null;
   accessTier: string | null;
+  /** Soft-deleted (only returned when listing with includeDeleted). */
+  deleted: boolean;
+  remainingRetentionDays: number | null;
+}
+
+export interface DeletePolicy {
+  /** False when the setting could not be read. */
+  known: boolean;
+  softDeleteEnabled: boolean;
+  retentionDays: number | null;
+  allowPermanentDelete: boolean;
+}
+
+export type BulkActionKind = "delete" | "restore" | "purge";
+
+export interface BulkResult {
+  succeeded: number;
+  failed: { name: string; error: string }[];
+  purged: number;
+  notPurgeable: string[];
 }
 
 export interface ListPage {
@@ -78,8 +98,11 @@ export const api = {
   signIn: (accountId: string) => invoke<void>("sign_in", { accountId }),
   removeAccount: (accountId: string) => invoke<void>("remove_account", { accountId }),
   listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),
-  listFolder: (accountId: string, container: string, prefix: string, marker: string | null) =>
-    invoke<ListPage>("list_folder", { accountId, container, prefix, marker }),
+  listFolder: (accountId: string, container: string, prefix: string, marker: string | null, includeDeleted = false) =>
+    invoke<ListPage>("list_folder", { accountId, container, prefix, marker, includeDeleted }),
+  getDeletePolicy: (accountId: string) => invoke<DeletePolicy>("get_delete_policy", { accountId }),
+  bulkAction: (accountId: string, container: string, action: BulkActionKind, blobs: string[], folders: string[]) =>
+    invoke<BulkResult>("bulk_action", { accountId, container, action, blobs, folders }),
 
   planUpload: (accountId: string, container: string, prefix: string, paths: string[]) =>
     invoke<TransferItem[]>("plan_upload", { accountId, container, prefix, paths }),

@@ -1,9 +1,9 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M4 complete. Next milestone M5 (file ops).
+M5a complete (delete/soft-delete/restore/purge). Next: M5b.
 ## Next
-1. M5: delete (files/folders, confirm), rename (copy + delete), new folder (virtual: empty placeholder blob), container create/delete; integration tests vs Azurite.
+1. M5b: rename (copy + delete; folders = per-blob), new folder (placeholder blob "<prefix><name>/.keep", matching existing jupiter-files convention), container create/delete (confirm by typing name); integration tests vs Azurite (npx azurite).
 2. M6 per docs/PLAN.md section 4.
 ## Constraints
 - Transfer name conflicts: "yes, please ask and give the option to apply to all" (2026-12-11) — prompt Overwrite/Skip per conflict with "Apply to all".
@@ -22,6 +22,7 @@ DECISION: Accounts saved only after a successful container listing — never per
 DECISION: Hierarchical listing via own List Blobs REST call (delimiter=/) on an azure_core Pipeline with same auth policies, inside AccountClient (crates/core/src/client.rs) — azure_storage_blob 1.1.0-beta.2 removed list_blobs_hierarchical; flat listing too slow for big containers. x-ms-version pinned to SDK's 2026-04-06.
 DECISION: Own transfer loop (stage_block/commit_block_list; SDK download consumed as stream) — SDK upload/download are whole-buffer with no progress callback.
 DECISION: Conflicts resolved in UI before queueing (plan_* commands report exists) — per user constraint.
+DECISION: Delete = account soft-delete setting + "Show deleted"/Restore view; "Delete permanently" only where Azure allows (AllowPermanentDelete; purges soft-deleted versions/snapshots), otherwise disabled with reason — user chose (2026-12-11) after Azure doc showed base soft-deleted blobs cannot be purged before retention ends.
 DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user approved Svelte.
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
@@ -49,6 +50,7 @@ M1 — RESULT: commit 6072a58. Single instance verified (2nd launch exit=0 after
 M2 — RESULT: accounts.json (no secrets) at %APPDATA%\com.azureblobclient.desktop\accounts.json; secrets in Credential Manager targets "<id>:<kind>[#n].AzureBlobClient", chunked at 1000 chars (Entra refresh token needed 2 chunks); core tests 22 passed + real keychain test 1 passed; user confirmed both account types add, persist across restart, Entra lists without re-sign-in (2026-12-11).
 M3 — RESULT: hierarchical listing via own REST call (crates/core/src/listing.rs list_folder, quick-xml) through AccountClient's azure_core Pipeline; live: jupiter-files root -> 5 folders; core tests 27 passed; user confirmed browsing works (2026-12-11).
 M4 — RESULT: core/transfers.rs (block upload 8 MiB x4, streamed download via .part, path confinement + Windows device-name guard); live roundtrip 20 MB + 12 KB "ROUNDTRIP OK" sha256 match (closes SharedKey PUT open item); app TransferManager (4 concurrent, transfer-update events); conflict prompt Overwrite/Skip/Apply-to-all; user confirmed all 6 checks (2026-12-11).
+M5a — RESULT: core/ops.rs (delete_policy, delete/undelete/purge, bulk x8), list include=deleted; live probe on jupiterfiles: soft delete ON 7 days, allow_permanent_delete false; delete->listed deleted (6 days left)->restore->live OK; user confirmed UI (2026-12-11). Probe leaves soft-deleted test blobs in jupiter-files/_selftest/ (auto-purged after 7 days).
 ## Open items
 - Entra app registration needed (public client, redirect http://localhost, scope https://storage.azure.com/user_impersonation) — SDK confirmed lacking interactive credential.
 - User should rotate jupiterfiles account key after testing (key was pasted into chat).

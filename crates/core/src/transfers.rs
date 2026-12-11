@@ -235,6 +235,8 @@ pub async fn list_all_under(client: &AccountClient, container: &str, prefix: &st
             last_modified_ms: None,
             content_type: props.and_then(|p| p.content_type),
             access_tier: None,
+            deleted: false,
+            remaining_retention_days: None,
         });
     }
     Ok(out)

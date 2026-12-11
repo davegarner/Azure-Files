@@ -1,9 +1,9 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M5 complete (M5a delete/restore, M5b rename/folders/containers + HNS). Next: M6 packaging. Push blocked: Gitea auth failed 2026-12-11 (user to re-auth).
+M5 complete (M5a delete/restore, M5b rename/folders/containers + HNS). Next: M6 packaging.
 ## Next
-1. Push 6b1572d + M5b once user fixes Gitea credentials.
+1. (done) pushed 6b1572d + 342aee9 to origin.
 2. M6 per docs/PLAN.md section 4: app icon, version, signing, Windows runner for CI.
 ## Constraints
 - Transfer name conflicts: "yes, please ask and give the option to apply to all" (2026-12-11) — prompt Overwrite/Skip per conflict with "Apply to all".

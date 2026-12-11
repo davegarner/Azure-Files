@@ -236,27 +236,87 @@ pub async fn list_flat(
     let mut out = Vec::new();
     let mut marker: Option<String> = None;
     loop {
-        let mut url = client.container_url(container);
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair("restype", "container").append_pair("comp", "list");
-            q.append_pair("include", if include_deleted { "deleted,metadata" } else { "metadata" });
-            if !prefix.is_empty() {
-                q.append_pair("prefix", prefix);
-            }
-            if let Some(m) = &marker {
-                q.append_pair("marker", m);
-            }
-        }
-        let text = send_list(client, url).await?;
-        let page = parse_list_blobs_xml(&text)
-            .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))?;
+        let page = flat_page(client, container, prefix, include_deleted, marker.as_deref()).await?;
         out.extend(page.blobs);
         match page.next_marker {
             Some(m) => marker = Some(m),
             None => return Ok(out),
         }
     }
+}
+
+/// One page (up to 5000 blobs) of a recursive listing under `prefix`, with metadata.
+async fn flat_page(
+    client: &AccountClient,
+    container: &str,
+    prefix: &str,
+    include_deleted: bool,
+    marker: Option<&str>,
+) -> azure_core::Result<ListPage> {
+    let mut url = client.container_url(container);
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("restype", "container").append_pair("comp", "list");
+        q.append_pair("include", if include_deleted { "deleted,metadata" } else { "metadata" });
+        if !prefix.is_empty() {
+            q.append_pair("prefix", prefix);
+        }
+        if let Some(m) = marker {
+            q.append_pair("marker", m);
+        }
+    }
+    let text = send_list(client, url).await?;
+    parse_list_blobs_xml(&text)
+        .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))
+}
+
+/// Totals for everything under a folder prefix (recursive).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderStats {
+    /// Files (not counting hierarchical-namespace directory entries).
+    pub files: u64,
+    /// Sum of file sizes in bytes.
+    pub bytes: u64,
+    /// Newest file modification, milliseconds since Unix epoch.
+    pub last_modified_ms: Option<i64>,
+    /// Counting stopped at the limit; `files` and `bytes` are lower bounds.
+    pub truncated: bool,
+}
+
+impl FolderStats {
+    fn add(&mut self, b: &BlobEntry) {
+        if b.is_directory || b.deleted {
+            return;
+        }
+        self.files += 1;
+        self.bytes = self.bytes.saturating_add(b.size);
+        if let Some(t) = b.last_modified_ms {
+            self.last_modified_ms = Some(self.last_modified_ms.map_or(t, |cur| cur.max(t)));
+        }
+    }
+}
+
+/// Count files and bytes under `prefix`, reading at most `max_pages` pages of
+/// 5000 blobs; beyond that the result is flagged `truncated`.
+pub async fn folder_stats(
+    client: &AccountClient,
+    container: &str,
+    prefix: &str,
+    max_pages: u32,
+) -> azure_core::Result<FolderStats> {
+    let mut stats = FolderStats::default();
+    let mut marker: Option<String> = None;
+    for _ in 0..max_pages {
+        let page = flat_page(client, container, prefix, false, marker.as_deref()).await?;
+        page.blobs.iter().for_each(|b| stats.add(b));
+        match page.next_marker {
+            Some(m) => marker = Some(m),
+            None => return Ok(stats),
+        }
+    }
+    stats.truncated = true;
+    Ok(stats)
 }
 
 /// Every snapshot and version (deleted or not) of exactly `blob_name`.
@@ -389,6 +449,27 @@ mod tests {
     fn empty_container_and_empty_marker() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults ContainerName="c"><Blobs /><NextMarker /></EnumerationResults>"#;
         assert_eq!(parse_list_blobs_xml(xml).unwrap(), ListPage::default());
+    }
+
+    #[test]
+    fn folder_stats_skips_directories_and_deleted() {
+        let entry = |name: &str, size: u64, ms: Option<i64>, dir: bool, deleted: bool| BlobEntry {
+            name: name.into(),
+            size,
+            last_modified_ms: ms,
+            content_type: None,
+            access_tier: None,
+            deleted,
+            remaining_retention_days: None,
+            is_directory: dir,
+        };
+        let mut s = FolderStats::default();
+        s.add(&entry("a/sub", 0, Some(9_000), true, false));
+        s.add(&entry("a/x.txt", 100, Some(2_000), false, false));
+        s.add(&entry("a/y.txt", 50, Some(5_000), false, false));
+        s.add(&entry("a/z.txt", 0, None, false, false));
+        s.add(&entry("a/gone.txt", 999, Some(8_000), false, true));
+        assert_eq!(s, FolderStats { files: 3, bytes: 150, last_modified_ms: Some(5_000), truncated: false });
     }
 
     #[test]

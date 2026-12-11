@@ -83,6 +83,7 @@ pub fn run() {
             state::remove_account,
             state::list_containers,
             state::list_folder,
+            state::folder_stats,
             transfers::plan_upload,
             transfers::plan_download,
             transfers::start_transfers,

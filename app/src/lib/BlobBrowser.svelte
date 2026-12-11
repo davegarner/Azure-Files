@@ -12,6 +12,7 @@
     type CommandError,
     type DeletePolicy,
     type ConflictChoice,
+    type FolderStats,
     type TransferInfo,
     type TransferItem,
     type TransferKind,
@@ -41,6 +42,13 @@
   let notice = $state("");
   // Guards against out-of-order responses when navigating quickly.
   let requestSeq = 0;
+
+  // Per-folder totals, filled in after the listing; missing key = still counting.
+  let folderStats = $state<Record<string, FolderStats | "error">>({});
+  // Bumped on every fresh listing so stale stats requests are dropped.
+  let statsGen = 0;
+  const STATS_CONCURRENCY = 4;
+  const filesBytes = $derived(blobs.reduce((sum, b) => (b.isDirectory || b.deleted ? sum : sum + b.size), 0));
 
   // Selection: full names (blobs) and full prefixes (folders).
   let selFiles = $state<Set<string>>(new Set());
@@ -116,6 +124,11 @@
       folders = append ? [...folders, ...page.folders] : page.folders;
       blobs = append ? [...blobs, ...page.blobs] : page.blobs;
       nextMarker = page.nextMarker;
+      if (!append) {
+        statsGen++;
+        folderStats = {};
+      }
+      fetchStats(page.folders, statsGen);
     } catch (e) {
       if (seq !== requestSeq) return;
       const err = toError(e);
@@ -124,6 +137,31 @@
     } finally {
       if (seq === requestSeq) loading = false;
     }
+  }
+
+  /** Count files/bytes for each folder, a few at a time; results from an older listing are dropped. */
+  async function fetchStats(list: string[], gen: number) {
+    const queue = [...list];
+    const acct = accountId;
+    const cont = container;
+    const worker = async () => {
+      for (let f = queue.shift(); f !== undefined; f = queue.shift()) {
+        if (gen !== statsGen) return;
+        let r: FolderStats | "error";
+        try {
+          r = await api.folderStats(acct, cont, f);
+        } catch {
+          r = "error";
+        }
+        if (gen !== statsGen) return;
+        folderStats[f] = r;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(STATS_CONCURRENCY, queue.length) }, worker));
+  }
+
+  function plural(n: number, word: string): string {
+    return `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
   }
 
   export function refresh() {
@@ -428,6 +466,16 @@
   <p class="error">{error}</p>
 {/if}
 
+<div class="summary muted">
+  {#if loading}
+    Loading…
+  {:else}
+    {plural(folders.length, "folder")} · {plural(blobs.length, "file")}{blobs.length > 0 ? ` · ${formatSize(filesBytes)}` : ""}{nextMarker
+      ? " · more available"
+      : ""}
+  {/if}
+</div>
+
 <div class="drop" class:dragging>
   {#if dragging}
     <div class="drop-hint">Drop to upload to <strong>{container}/{prefix}</strong></div>
@@ -461,9 +509,21 @@
               onchange={() => (selFolders = toggle(selFolders, f))} />
           </td>
           <td class="name"><button class="link" onclick={() => load(f, false)}>📁 {leaf(f)}</button></td>
-          <td></td>
-          <td></td>
-          <td class="muted">Folder</td>
+          {#if folderStats[f] === undefined}
+            <td class="num muted">…</td>
+            <td></td>
+            <td class="muted">Folder</td>
+          {:else if folderStats[f] === "error"}
+            <td class="num muted" title="Couldn't read this folder's size">—</td>
+            <td></td>
+            <td class="muted">Folder</td>
+          {:else}
+            {@const s = folderStats[f] as FolderStats}
+            {@const more = s.truncated ? "≥ " : ""}
+            <td class="num" title={s.truncated ? "Stopped counting at 100,000 files" : ""}>{more}{formatSize(s.bytes)}</td>
+            <td>{s.lastModifiedMs != null ? dateFmt.format(new Date(s.lastModifiedMs)) : ""}</td>
+            <td class="muted">Folder · {more}{plural(s.files, "file")}</td>
+          {/if}
           <td></td>
         </tr>
       {/each}
@@ -494,16 +554,11 @@
   </table>
 </div>
 
-<div class="footer">
-  {#if loading}
-    <span class="muted">Loading…</span>
-  {:else}
-    <span class="muted">{folders.length} folder{folders.length === 1 ? "" : "s"}, {blobs.length} file{blobs.length === 1 ? "" : "s"}{nextMarker ? " (more available)" : ""}</span>
-    {#if nextMarker}
-      <button class="secondary" onclick={() => load(prefix, true)}>Load more</button>
-    {/if}
-  {/if}
-</div>
+{#if nextMarker && !loading}
+  <div class="footer">
+    <button class="secondary" onclick={() => load(prefix, true)}>Load more</button>
+  </div>
+{/if}
 
 {#if prompt === "rename" && renameTarget}
   <PromptDialog
@@ -669,9 +724,13 @@
     text-align: center;
     padding: 24px;
   }
+  .summary {
+    margin: 0 0 6px;
+    font-size: 0.85rem;
+  }
   .footer {
     display: flex;
-    justify-content: space-between;
+    justify-content: center;
     align-items: center;
     margin-top: 8px;
   }

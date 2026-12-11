@@ -10,7 +10,7 @@ use azure_blob_core::{
     accounts::{new_account_id, Account, AccountStore, AuthConfig},
     list_container_names,
     secrets::{self, SecretKind},
-    client_from_conn_string, client_from_entra, AccountClient, AzureError, AzureErrorKind, ListPage,
+    client_from_conn_string, client_from_entra, AccountClient, AzureError, AzureErrorKind, FolderStats, ListPage,
     ConnectionString, EntraConfig, EntraCredential,
 };
 use serde::Serialize;
@@ -307,5 +307,25 @@ pub async fn list_folder(
         include_deleted.unwrap_or(false),
     )
     .await;
+    storage_result(&state, &account_id, result).await
+}
+
+/// Pages of 5000 read per folder before giving up (100,000 files).
+const FOLDER_STATS_MAX_PAGES: u32 = 20;
+
+/// File count, total size and newest change under a folder prefix.
+#[tauri::command]
+pub async fn folder_stats(
+    state: State<'_, AppState>,
+    account_id: String,
+    container: String,
+    prefix: String,
+) -> Result<FolderStats, CommandError> {
+    if prefix.is_empty() || !prefix.ends_with('/') {
+        return Err(CommandError::invalid("Folder prefix must end with '/'."));
+    }
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    let result = azure_blob_core::folder_stats(&client, &container, &prefix, FOLDER_STATS_MAX_PAGES).await;
     storage_result(&state, &account_id, result).await
 }

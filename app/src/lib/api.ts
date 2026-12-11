@@ -65,6 +65,15 @@ export interface ListPage {
   nextMarker: string | null;
 }
 
+/** Totals for everything under a folder (recursive). */
+export interface FolderStats {
+  files: number;
+  bytes: number;
+  lastModifiedMs: number | null;
+  /** Counting stopped at the limit; files/bytes are lower bounds. */
+  truncated: boolean;
+}
+
 export type TransferKind = "upload" | "download";
 export type ConflictChoice = "overwrite" | "skip" | "cancel";
 export type TransferStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -109,6 +118,8 @@ export const api = {
   listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),
   listFolder: (accountId: string, container: string, prefix: string, marker: string | null, includeDeleted = false) =>
     invoke<ListPage>("list_folder", { accountId, container, prefix, marker, includeDeleted }),
+  folderStats: (accountId: string, container: string, prefix: string) =>
+    invoke<FolderStats>("folder_stats", { accountId, container, prefix }),
   getDeletePolicy: (accountId: string) => invoke<DeletePolicy>("get_delete_policy", { accountId }),
   bulkAction: (accountId: string, container: string, action: BulkActionKind, blobs: string[], folders: string[]) =>
     invoke<BulkResult>("bulk_action", { accountId, container, action, blobs, folders }),

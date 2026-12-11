@@ -1,10 +1,10 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M0-M6 complete on Windows (v0.1.0). macOS local build configured and launching (2026-12-11); needs user UI check. Remaining: Mac CI runner, optional auto-update, code signing (deferred).
+v0.1.0 released on Gitea (Mac dmg + Windows msi/setup.exe). v0.1.1 = folder size/count/latest-modified + summary line at top of listing (user confirmed UI 2026-12-11). Remaining: Mac CI runner, optional auto-update, code signing (deferred).
 ## Next
 1. User: register Gitea Windows runner per docs/CI-RUNNER.md (label windows-latest:host).
-2. User: check macOS build by hand (tray icon in menu bar, Dock reopen, add account, browse, transfer).
+2. v0.1.1: Mac build (on the Mac) + Gitea release if user wants one.
 3. Later: Mac CI runner; code signing when a cert exists; optional auto-update.
 ## Constraints
 - Transfer name conflicts: "yes, please ask and give the option to apply to all" (2026-12-11) — prompt Overwrite/Skip per conflict with "Apply to all".
@@ -47,6 +47,8 @@ Crate versions in use: azure_storage_blob 1.1.0, azure_core 1.1.0, azure_identit
 Node v26.14.0 / npm 12.2.2 installed. MSVC: VS 2022 Community (C:\Program Files\Microsoft Visual Studio\2022\Community).
 Rust: rustc 1.100.1 / cargo 1.100.1 via rustup, in C:\Users\ukdavid\.cargo\bin. Git Bash needs: export PATH="/c/Users/ukdavid/.cargo/bin:$PATH" until shell restart.
 ## Done
+v0.1.1 folder stats — RESULT: core folder_stats (recursive flat list, max 20 pages x 5000, truncated flag) + Tauri folder_stats command; UI fills folder Size/Modified/'Folder · N files' 4 at a time, summary line moved above table; core tests 38 passed; svelte-check 0/0; user confirmed (2026-12-11).
+v0.1.0 Gitea release — RESULT: release id 243 assets dmg + x64-setup.exe + x64_en-US.msi, notes updated with SHA-256 (2026-12-11). Gitea API needs a token (basic auth refused: WebAuthn enrolled).
 macOS build — RESULT: rustup 1.100.1 + aarch64/x86_64-apple-darwin targets on the Mac (arm64, macOS 27.2.1); core tests 37 passed; real_keychain test passed (apple-native-keyring-store); svelte-check 0 errors; `npm run tauri build -- --target universal-apple-darwin` -> .app 18.56 MiB + universal .dmg 8.34 MiB (lipo: x86_64 arm64, ad-hoc signed); app launched and stayed running. Added RunEvent::Reopen handler so a Dock click shows the hidden window.
 docs/PLAN.md written — RESULT: scope, stack, architecture, milestones M0-M6, testing, build. Committed bb37c25.
 Rust install — RESULT: `rustc --version` -> rustc 1.100.1 (20ddd0171 2026-11-25).

@@ -28,7 +28,7 @@ impl AppState {
         Ok(Self { store: Mutex::new(store), clients: tauri::async_runtime::Mutex::new(HashMap::new()) })
     }
 
-    fn account(&self, id: &str) -> Result<Account, CommandError> {
+    pub(crate) fn account(&self, id: &str) -> Result<Account, CommandError> {
         self.store
             .lock()
             .expect("account store lock")
@@ -46,19 +46,22 @@ pub struct CommandError {
 }
 
 impl CommandError {
-    fn invalid(m: impl Into<String>) -> Self {
+    pub(crate) fn invalid(m: impl Into<String>) -> Self {
         Self { code: "invalid_input", message: m.into() }
     }
-    fn sign_in(m: impl Into<String>) -> Self {
+    pub(crate) fn sign_in(m: impl Into<String>) -> Self {
         Self { code: "sign_in_required", message: m.into() }
     }
-    fn storage(e: AzureError) -> Self {
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+    pub(crate) fn storage(e: AzureError) -> Self {
         if *e.kind() == AzureErrorKind::Credential {
             return Self::sign_in(e.to_string());
         }
         Self { code: "storage", message: e.to_string() }
     }
-    fn internal(m: impl ToString) -> Self {
+    pub(crate) fn internal(m: impl ToString) -> Self {
         Self { code: "internal", message: m.to_string() }
     }
 }
@@ -123,7 +126,7 @@ fn entra_client(endpoint: &str, cred: EntraCredential) -> Result<Arc<AccountClie
 }
 
 /// Cached client, or build one from stored secrets.
-async fn client_for(state: &AppState, account: &Account) -> Result<Arc<AccountClient>, CommandError> {
+pub(crate) async fn client_for(state: &AppState, account: &Account) -> Result<Arc<AccountClient>, CommandError> {
     let mut clients = state.clients.lock().await;
     if let Some(c) = clients.get(&account.id) {
         return Ok(c.clone());

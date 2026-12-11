@@ -1,12 +1,12 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M3 complete. Next milestone M4 (transfers).
+M4 complete. Next milestone M5 (file ops).
 ## Next
-1. M4: upload (file picker + drag-drop, block upload 8 MiB blocks), download (single/multi/folder), transfer queue with progress/cancel/retry. Test SharedKeyPolicy PUT-with-body signing here (open item).
-2. M5..M6 per docs/PLAN.md section 4.
+1. M5: delete (files/folders, confirm), rename (copy + delete), new folder (virtual: empty placeholder blob), container create/delete; integration tests vs Azurite.
+2. M6 per docs/PLAN.md section 4.
 ## Constraints
-(none stated yet)
+- Transfer name conflicts: "yes, please ask and give the option to apply to all" (2026-12-11) — prompt Overwrite/Skip per conflict with "Apply to all".
 ## Decisions
 DECISION: Explorer-style app (option A), no folder sync — user choice.
 DECISION: Blob containers only, not Azure Files shares — user choice.
@@ -20,6 +20,8 @@ DECISION: Keychain via keyring-core 1.1 + windows-native-keyring-store 1.1 / app
 DECISION: Secrets chunked (1000 chars/entry, count entry written last) — Windows CRED_MAX_CREDENTIAL_BLOB_SIZE 2560 bytes UTF-16.
 DECISION: Accounts saved only after a successful container listing — never persist unusable credentials.
 DECISION: Hierarchical listing via own List Blobs REST call (delimiter=/) on an azure_core Pipeline with same auth policies, inside AccountClient (crates/core/src/client.rs) — azure_storage_blob 1.1.0-beta.2 removed list_blobs_hierarchical; flat listing too slow for big containers. x-ms-version pinned to SDK's 2026-04-06.
+DECISION: Own transfer loop (stage_block/commit_block_list; SDK download consumed as stream) — SDK upload/download are whole-buffer with no progress callback.
+DECISION: Conflicts resolved in UI before queueing (plan_* commands report exists) — per user constraint.
 DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user approved Svelte.
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
@@ -30,6 +32,7 @@ Entra app registration: client ID 99d8f16a-d866-4a02-9243-7e3a3224f9cb, tenant I
 Spike code (not in repo): session scratchpad spike/src/main.rs; run with CONN_FILE=<path to conn string file> cargo run.
 Git Bash gotcha: Windows tools need doubled slashes for switches (cmdkey //list), else MSYS rewrites /list as a path.
 Real keychain test: cargo test -p azure-blob-core --test real_keychain -- --ignored.
+Dev-run gotcha: a previous `npm run tauri dev` can leave Vite on port 1420 + old app (single-instance blocks new one). Before relaunch: netstat -ano | grep ':1420 ' and tasklist | grep azure-blob-client; stop only processes this session started.
 Run app (dev): cd app && npm run tauri dev. Core tests: cargo test -p azure-blob-core. Live smoke: CONN_FILE=<file> cargo run -p azure-blob-core --example list_containers.
 Product name "Azure Blob Client", identifier com.azureblobclient.desktop, crates: azure-blob-core (crates/core), azure-blob-client (app/src-tauri). Tauri 2.13.0, tauri-plugin-opener 2.7.3.
 Crate versions in use: azure_storage_blob 1.1.0, azure_core 1.1.0, azure_identity 1.0.0, hmac 0.13, sha2 0.11, base64 0.23, httpdate 1.0.
@@ -45,9 +48,9 @@ M0 app shell — RESULT: Tauri 2.13 + SvelteKit (svelte-ts, adapter-static) in a
 M1 — RESULT: commit 6072a58. Single instance verified (2nd launch exit=0 after 1s, 1 process remains). `npm run tauri build` -> MSI 3.66 MiB + NSIS setup.exe 2.66 MiB in target/release/bundle/.
 M2 — RESULT: accounts.json (no secrets) at %APPDATA%\com.azureblobclient.desktop\accounts.json; secrets in Credential Manager targets "<id>:<kind>[#n].AzureBlobClient", chunked at 1000 chars (Entra refresh token needed 2 chunks); core tests 22 passed + real keychain test 1 passed; user confirmed both account types add, persist across restart, Entra lists without re-sign-in (2026-12-11).
 M3 — RESULT: hierarchical listing via own REST call (crates/core/src/listing.rs list_folder, quick-xml) through AccountClient's azure_core Pipeline; live: jupiter-files root -> 5 folders; core tests 27 passed; user confirmed browsing works (2026-12-11).
+M4 — RESULT: core/transfers.rs (block upload 8 MiB x4, streamed download via .part, path confinement + Windows device-name guard); live roundtrip 20 MB + 12 KB "ROUNDTRIP OK" sha256 match (closes SharedKey PUT open item); app TransferManager (4 concurrent, transfer-update events); conflict prompt Overwrite/Skip/Apply-to-all; user confirmed all 6 checks (2026-12-11).
 ## Open items
 - Entra app registration needed (public client, redirect http://localhost, scope https://storage.azure.com/user_impersonation) — SDK confirmed lacking interactive credential.
-- SharedKeyPolicy untested for PUT with body (Content-Length/Content-Type signing) — test in M4 upload.
 - User should rotate jupiterfiles account key after testing (key was pasted into chat).
 - Apple Developer ID + Windows code-signing cert for M6.
 - PARKED (user decision 2026-12-11): Mac runner. User has a Mac (used as RDP client). Setup steps when resumed: xcode-select --install; rustup + targets aarch64/x86_64-apple-darwin; Node LTS; gitea-runner v6.2.0 (renamed from act_runner; https://gitea.com/gitea/runner/releases) `register --no-interactive --instance https://gitea.uk.local:3001 --token "<repo runner token>" --name mac-runner --labels macos-latest:host` then `daemon`; then uncomment macOS job in .github/workflows/ci.yml. macOS build/tray template icon UNVERIFIED until then.

@@ -8,6 +8,7 @@ pub mod auth;
 pub mod client;
 pub mod listing;
 pub mod secrets;
+pub mod transfers;
 
 pub use auth::conn_string::{ConnStringError, ConnectionString};
 pub use auth::entra::{EntraConfig, EntraCredential, EntraError, RefreshListener};

@@ -1,6 +1,7 @@
 //! Tauri shell: tray icon + main window; all Azure logic lives in azure-blob-core.
 
 mod state;
+mod transfers;
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -24,10 +25,12 @@ pub fn run() {
         // Must be registered first: a second launch exits and focuses this instance.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             azure_blob_core::secrets::init_platform_store()?;
             let accounts_file = app.path().app_config_dir()?.join("accounts.json");
             app.manage(state::AppState::load(accounts_file)?);
+            app.manage(transfers::TransferManager::default());
 
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -79,6 +82,13 @@ pub fn run() {
             state::remove_account,
             state::list_containers,
             state::list_folder,
+            transfers::plan_upload,
+            transfers::plan_download,
+            transfers::start_transfers,
+            transfers::cancel_transfer,
+            transfers::retry_transfer,
+            transfers::clear_finished,
+            transfers::list_transfers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -3,6 +3,7 @@
   import { api, toError, type Account, type CommandError } from "$lib/api";
   import AddAccountDialog from "$lib/AddAccountDialog.svelte";
   import BlobBrowser from "$lib/BlobBrowser.svelte";
+  import TransferPanel from "$lib/TransferPanel.svelte";
 
   let accounts = $state<Account[]>([]);
   let selectedId = $state<string | null>(null);
@@ -163,6 +164,9 @@
       </section>
     {/if}
   </main>
+  <div class="transfers">
+    <TransferPanel oncompleted={(t) => browser?.transferCompleted(t)} />
+  </div>
 </div>
 
 {#if showAdd}
@@ -233,9 +237,15 @@
   .layout {
     display: grid;
     grid-template-columns: 240px 1fr;
+    grid-template-rows: 1fr auto;
     height: 100vh;
   }
+  .transfers {
+    grid-column: 2;
+    min-width: 0;
+  }
   aside {
+    grid-row: 1 / span 2;
     background: var(--sidebar);
     border-right: 1px solid var(--border);
     display: flex;
@@ -293,6 +303,7 @@
   }
   main {
     overflow-y: auto;
+    min-height: 0;
     padding: 20px 24px;
   }
   .empty {

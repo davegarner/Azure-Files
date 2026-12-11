@@ -1,5 +1,6 @@
 // Typed wrappers around the Rust commands in src-tauri/src/state.rs.
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type AuthType = "connection_string" | "entra";
 
@@ -35,6 +36,31 @@ export interface ListPage {
   nextMarker: string | null;
 }
 
+export type TransferKind = "upload" | "download";
+export type ConflictChoice = "overwrite" | "skip" | "cancel";
+export type TransferStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+/** One planned file transfer. `exists` = destination already present. */
+export interface TransferItem {
+  blobName: string;
+  localPath: string;
+  size: number;
+  exists: boolean;
+}
+
+export interface TransferInfo {
+  id: number;
+  kind: TransferKind;
+  accountId: string;
+  container: string;
+  blobName: string;
+  localPath: string;
+  total: number;
+  done: number;
+  status: TransferStatus;
+  error: string | null;
+}
+
 /** Normalise anything thrown by invoke() into a CommandError. */
 export function toError(e: unknown): CommandError {
   if (e && typeof e === "object" && "code" in e && "message" in e) {
@@ -54,4 +80,32 @@ export const api = {
   listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),
   listFolder: (accountId: string, container: string, prefix: string, marker: string | null) =>
     invoke<ListPage>("list_folder", { accountId, container, prefix, marker }),
+
+  planUpload: (accountId: string, container: string, prefix: string, paths: string[]) =>
+    invoke<TransferItem[]>("plan_upload", { accountId, container, prefix, paths }),
+  planDownload: (
+    accountId: string,
+    container: string,
+    currentPrefix: string,
+    blobs: { name: string; size: number }[],
+    folders: string[],
+    destDir: string,
+  ) =>
+    invoke<TransferItem[]>("plan_download", {
+      accountId,
+      container,
+      currentPrefix,
+      blobNames: blobs.map((b) => b.name),
+      blobSizes: blobs.map((b) => b.size),
+      folders,
+      destDir,
+    }),
+  startTransfers: (kind: TransferKind, accountId: string, container: string, items: TransferItem[]) =>
+    invoke<number[]>("start_transfers", { kind, accountId, container, items }),
+  cancelTransfer: (id: number) => invoke<void>("cancel_transfer", { id }),
+  retryTransfer: (id: number) => invoke<void>("retry_transfer", { id }),
+  clearFinished: () => invoke<void>("clear_finished"),
+  listTransfers: () => invoke<TransferInfo[]>("list_transfers"),
+  onTransferUpdate: (cb: (t: TransferInfo) => void): Promise<UnlistenFn> =>
+    listen<TransferInfo>("transfer-update", (e) => cb(e.payload)),
 };

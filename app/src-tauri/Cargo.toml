@@ -25,3 +25,6 @@ serde_json.workspace = true
 azure-blob-core = { path = "../../crates/core" }
 url.workspace = true
 tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-dialog = "2.9.0"
+tokio = { workspace = true, features = ["sync"] }
+futures.workspace = true

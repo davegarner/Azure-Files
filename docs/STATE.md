@@ -1,10 +1,9 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M0 complete. Next milestone M1 (tray + window shell polish).
+M1 complete (commit 6072a58), except macOS verification (parked). Next milestone M2.
 ## Next
-1. M1: single-instance plugin (second launch focuses existing window); dedicated monochrome tray icon (macOS template image); remove unused template assets app/static/{svelte,tauri,vite}.svg; verify on macOS.
-2. M2: account management UI + keychain (keyring 4.2); persist Entra refresh token via EntraCredential::refresh_token().
+1. M2: account management UI + keychain (keyring 4.2); persist Entra refresh token via EntraCredential::refresh_token().
 3. M3..M6 per docs/PLAN.md section 4.
 ## Constraints
 (none stated yet)
@@ -37,12 +36,13 @@ Shared Key spike — RESULT: list_containers via SharedKeyPolicy -> "SHARED KEY 
 Entra PKCE spike — RESULT: run 07:52:00Z 2026-12-11, redirect params [code, state, session_state], "TOKEN OK: expires_in=4404s refresh_token_present=true", "ENTRA OK: 1 containers listed for account jupiterfiles". Spike: scratchpad spike/src/bin/entra.rs, prompt=login, scope "https://storage.azure.com/user_impersonation offline_access", redirect http://localhost:<ephemeral port>, listener bound 127.0.0.1:0.
 Core crate — RESULT: commit 6a08661; `cargo test -p azure-blob-core` -> 15 passed; example list_containers -> "OK: 1 containers".
 M0 app shell — RESULT: Tauri 2.13 + SvelteKit (svelte-ts, adapter-static) in app/; svelte-check 0 errors; `cargo build --workspace` clean; user confirmed tray show/hide, conn-string list, Entra sign-in list, tray Quit all work (2026-12-11).
+M1 — RESULT: commit 6072a58. Single instance verified (2nd launch exit=0 after 1s, 1 process remains). `npm run tauri build` -> MSI 3.66 MiB + NSIS setup.exe 2.66 MiB in target/release/bundle/.
 ## Open items
 - Entra app registration needed (public client, redirect http://localhost, scope https://storage.azure.com/user_impersonation) — SDK confirmed lacking interactive credential.
 - SharedKeyPolicy untested for PUT with body (Content-Length/Content-Type signing) — test in M4 upload.
 - User should rotate jupiterfiles account key after testing (key was pasted into chat).
 - Apple Developer ID + Windows code-signing cert for M6.
-- No macOS CI runner (user has no Mac to register, 2026-12-11): macOS job commented out in .github/workflows/ci.yml; macOS build/tray template icon UNVERIFIED until a Mac is available.
+- PARKED (user decision 2026-12-11): Mac runner. User has a Mac (used as RDP client). Setup steps when resumed: xcode-select --install; rustup + targets aarch64/x86_64-apple-darwin; Node LTS; gitea-runner v6.2.0 (renamed from act_runner; https://gitea.com/gitea/runner/releases) `register --no-interactive --instance https://gitea.uk.local:3001 --token "<repo runner token>" --name mac-runner --labels macos-latest:host` then `daemon`; then uncomment macOS job in .github/workflows/ci.yml. macOS build/tray template icon UNVERIFIED until then.
 - Gitea (28.4.0) needs a Windows act_runner registered with label windows-latest for CI to run.
 ## Failed attempts
 ATTEMPT 1 [L1]: Entra spike, prompt=select_account, code exchanged immediately after redirect (run 22:39:35-22:42:23Z, clocks in sync) -> "invalid_grant AADSTS70008: The provided authorization code or refresh token has expired due to inactivity" (Trace ID b643a79b-e2c1-4120-bede-7f2e9fba0400). Next: prompt=login + timestamp instrumentation.

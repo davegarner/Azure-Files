@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { getVersion } from "@tauri-apps/api/app";
   import { api, toError, type Account, type CommandError } from "$lib/api";
   import AddAccountDialog from "$lib/AddAccountDialog.svelte";
   import BlobBrowser from "$lib/BlobBrowser.svelte";
@@ -49,7 +50,10 @@
 
   const selected = $derived(accounts.find((a) => a.id === selectedId) ?? null);
 
+  let appVersion = $state("");
+
   onMount(async () => {
+    getVersion().then((v) => (appVersion = v), () => {});
     try {
       accounts = await api.listAccounts();
       if (accounts.length > 0) select(accounts[0].id);
@@ -132,6 +136,7 @@
         </button>
       {/each}
     </nav>
+    {#if appVersion}<footer class="version">Azure Blob Client v{appVersion}</footer>{/if}
   </aside>
 
   <main>
@@ -329,6 +334,13 @@
     padding: 0 9px;
     font-size: 1.1rem;
     line-height: 1.6;
+  }
+  .version {
+    margin-top: auto;
+    padding: 8px 16px 10px;
+    font-size: 0.75rem;
+    color: var(--muted);
+    border-top: 1px solid var(--border);
   }
   nav {
     overflow-y: auto;

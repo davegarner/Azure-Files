@@ -98,6 +98,14 @@ pub fn run() {
             ops::create_container,
             ops::delete_container,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, _event| {
+            // macOS: the Dock icon stays after the window hides to the menu bar;
+            // clicking it should bring the window back.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = _event {
+                show_main_window(_app);
+            }
+        });
 }

@@ -1,10 +1,11 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M0-M6 complete on Windows (v0.1.0). Remaining: macOS (parked), optional auto-update, code signing (deferred).
+M0-M6 complete on Windows (v0.1.0). macOS local build configured and launching (2026-12-11); needs user UI check. Remaining: Mac CI runner, optional auto-update, code signing (deferred).
 ## Next
 1. User: register Gitea Windows runner per docs/CI-RUNNER.md (label windows-latest:host).
-2. Later: Mac runner + macOS verification; code signing when a cert exists; optional auto-update.
+2. User: check macOS build by hand (tray icon in menu bar, Dock reopen, add account, browse, transfer).
+3. Later: Mac CI runner; code signing when a cert exists; optional auto-update.
 ## Constraints
 - Transfer name conflicts: "yes, please ask and give the option to apply to all" (2026-12-11) — prompt Overwrite/Skip per conflict with "Apply to all".
 ## Decisions
@@ -29,6 +30,7 @@ DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user app
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
 ## Facts
+Mac dev machine: repo /Users/david/Repo/Azure-Files; Rust in ~/.cargo (new shells pick it up; else `source ~/.cargo/env`); Node v24.16.0 in ~/.local/node. Dev: cd app && npm run tauri dev. Release: npm run tauri build -- --target universal-apple-darwin -> target/universal-apple-darwin/release/bundle/{macos,dmg}/. macOS config dir: ~/Library/Application Support/com.azureblobclient.desktop/. Unsigned/ad-hoc app: on other Macs, Gatekeeper blocks it on first open (right-click > Open, or `xattr -dr com.apple.quarantine`).
 Repo: d:\Repositories\Azure-Files, branch main.
 Test account: jupiterfiles (container: jupiter-files). Connection string kept OUTSIDE repo in session scratchpad secrets/conn.txt (temporary; scratchpad may be cleared) — never commit it.
 Entra app registration: client ID 99d8f16a-d866-4a02-9243-7e3a3224f9cb, tenant ID 2147b90d-3a6a-4790-a6dc-35668c9eb255 (public client, redirect http://localhost).
@@ -45,6 +47,7 @@ Crate versions in use: azure_storage_blob 1.1.0, azure_core 1.1.0, azure_identit
 Node v26.14.0 / npm 12.2.2 installed. MSVC: VS 2022 Community (C:\Program Files\Microsoft Visual Studio\2022\Community).
 Rust: rustc 1.100.1 / cargo 1.100.1 via rustup, in C:\Users\ukdavid\.cargo\bin. Git Bash needs: export PATH="/c/Users/ukdavid/.cargo/bin:$PATH" until shell restart.
 ## Done
+macOS build — RESULT: rustup 1.100.1 + aarch64/x86_64-apple-darwin targets on the Mac (arm64, macOS 27.2.1); core tests 37 passed; real_keychain test passed (apple-native-keyring-store); svelte-check 0 errors; `npm run tauri build -- --target universal-apple-darwin` -> .app 18.56 MiB + universal .dmg 8.34 MiB (lipo: x86_64 arm64, ad-hoc signed); app launched and stayed running. Added RunEvent::Reopen handler so a Dock click shows the hidden window.
 docs/PLAN.md written — RESULT: scope, stack, architecture, milestones M0-M6, testing, build. Committed bb37c25.
 Rust install — RESULT: `rustc --version` -> rustc 1.100.1 (20ddd0171 2026-11-25).
 Shared Key spike — RESULT: list_containers via SharedKeyPolicy -> "SHARED KEY OK: 1 containers listed for account jupiterfiles". Only GET (empty body) tested.
@@ -62,7 +65,7 @@ M6 — RESULT: app icon (app/app-icon.png -> `npx tauri icon`), version footer, 
 - Entra app registration needed (public client, redirect http://localhost, scope https://storage.azure.com/user_impersonation) — SDK confirmed lacking interactive credential.
 - User should rotate jupiterfiles account key after testing (key was pasted into chat).
 - Apple Developer ID + Windows code-signing cert for M6.
-- PARKED (user decision 2026-12-11): Mac runner. User has a Mac (used as RDP client). Setup steps when resumed: xcode-select --install; rustup + targets aarch64/x86_64-apple-darwin; Node LTS; gitea-runner v6.2.0 (renamed from act_runner; https://gitea.com/gitea/runner/releases) `register --no-interactive --instance https://gitea.uk.local:3001 --token "<repo runner token>" --name mac-runner --labels macos-latest:host` then `daemon`; then uncomment macOS job in .github/workflows/ci.yml. macOS build/tray template icon UNVERIFIED until then.
+- PARKED (user decision 2026-12-11): Mac runner. User has a Mac (used as RDP client). Setup steps when resumed: xcode-select --install; rustup + targets aarch64/x86_64-apple-darwin; Node LTS; gitea-runner v6.2.0 (renamed from act_runner; https://gitea.com/gitea/runner/releases) `register --no-interactive --instance https://gitea.uk.local:3001 --token "<repo runner token>" --name mac-runner --labels macos-latest:host` then `daemon`; then uncomment macOS job in .github/workflows/ci.yml. macOS local build verified 2026-12-11; tray template icon still needs a visual check by the user.
 - Gitea (28.4.0) needs a Windows act_runner registered with label windows-latest for CI to run.
 ## Failed attempts
 ATTEMPT 1 [L1]: Entra spike, prompt=select_account, code exchanged immediately after redirect (run 22:39:35-22:42:23Z, clocks in sync) -> "invalid_grant AADSTS70008: The provided authorization code or refresh token has expired due to inactivity" (Trace ID b643a79b-e2c1-4120-bede-7f2e9fba0400). Next: prompt=login + timestamp instrumentation.

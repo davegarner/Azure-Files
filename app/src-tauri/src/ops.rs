@@ -48,12 +48,77 @@ pub async fn bulk_action(
             BulkAction::Purge
         }
     };
-    let names = ops::expand_targets(&client, &container, &blobs, &folders, action != BulkAction::Delete)
-        .await
-        .map_err(CommandError::storage)?;
-    let result = ops::bulk(&client, &container, names, action).await;
+    let result = if action == BulkAction::Delete {
+        // Folder-aware: one recursive directory delete per folder on HNS accounts.
+        ops::delete_selection(&client, &container, &blobs, &folders).await.map_err(CommandError::storage)?
+    } else {
+        let names = ops::expand_targets(&client, &container, &blobs, &folders, true)
+            .await
+            .map_err(CommandError::storage)?;
+        ops::bulk(&client, &container, names, action).await
+    };
     if !result.failed.is_empty() && result.failed.iter().all(|f| f.auth) {
         return Err(CommandError::sign_in(result.failed[0].error.clone()));
     }
     Ok(result)
+}
+
+// ---------- rename / folders / containers ----------
+
+/// Plan renaming a blob or folder prefix; reports destinations that exist.
+#[tauri::command]
+pub async fn plan_rename(
+    state: State<'_, AppState>,
+    account_id: String,
+    container: String,
+    from: String,
+    new_name: String,
+) -> Result<Vec<ops::RenameItem>, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    ops::plan_rename(&client, &container, &from, &new_name).await.map_err(CommandError::invalid)
+}
+
+#[tauri::command]
+pub async fn run_renames(
+    state: State<'_, AppState>,
+    account_id: String,
+    container: String,
+    items: Vec<ops::RenameItem>,
+) -> Result<BulkResult, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    let result = ops::run_renames(&client, &container, items).await;
+    if !result.failed.is_empty() && result.failed.iter().all(|f| f.auth) {
+        return Err(CommandError::sign_in(result.failed[0].error.clone()));
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn create_folder(
+    state: State<'_, AppState>,
+    account_id: String,
+    container: String,
+    parent: String,
+    name: String,
+) -> Result<String, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    ops::create_folder(&client, &container, &parent, &name).await.map_err(CommandError::invalid)
+}
+
+#[tauri::command]
+pub async fn create_container(state: State<'_, AppState>, account_id: String, name: String) -> Result<(), CommandError> {
+    ops::validate_container_name(&name).map_err(CommandError::invalid)?;
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    ops::create_container(&client, &name).await.map_err(CommandError::storage)
+}
+
+#[tauri::command]
+pub async fn delete_container(state: State<'_, AppState>, account_id: String, name: String) -> Result<(), CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    ops::delete_container(&client, &name).await.map_err(CommandError::storage)
 }

@@ -218,28 +218,12 @@ pub async fn blob_exists(client: &AccountClient, container: &str, blob_name: &st
     Ok(client.service.blob_container_client(container).blob_client(blob_name).exists().await?)
 }
 
-/// Every blob under `prefix` (recursive, flat), for folder downloads.
+/// Every file blob under `prefix` (recursive, flat), for folder downloads.
+/// Hierarchical-namespace directory entries are skipped: they are folders,
+/// not files.
 pub async fn list_all_under(client: &AccountClient, container: &str, prefix: &str) -> Result<Vec<BlobEntry>, TransferError> {
-    let options = azure_storage_blob::models::BlobContainerClientListBlobsOptions {
-        prefix: (!prefix.is_empty()).then(|| prefix.to_string()),
-        ..Default::default()
-    };
-    let mut pager = client.service.blob_container_client(container).list_blobs(Some(options))?;
-    let mut out = Vec::new();
-    while let Some(b) = pager.try_next().await? {
-        let Some(name) = b.name else { continue };
-        let props = b.properties;
-        out.push(BlobEntry {
-            name,
-            size: props.as_ref().and_then(|p| p.content_length).unwrap_or(0),
-            last_modified_ms: None,
-            content_type: props.and_then(|p| p.content_type),
-            access_tier: None,
-            deleted: false,
-            remaining_retention_days: None,
-        });
-    }
-    Ok(out)
+    let all = crate::listing::list_flat(client, container, prefix, false).await?;
+    Ok(all.into_iter().filter(|b| !b.is_directory).collect())
 }
 
 /// A local file to upload and the blob name it maps to.

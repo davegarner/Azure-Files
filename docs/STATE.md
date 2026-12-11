@@ -1,10 +1,10 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-M5a complete (delete/soft-delete/restore/purge). Next: M5b.
+M5 complete (M5a delete/restore, M5b rename/folders/containers + HNS). Next: M6 packaging. Push blocked: Gitea auth failed 2026-12-11 (user to re-auth).
 ## Next
-1. M5b: rename (copy + delete; folders = per-blob), new folder (placeholder blob "<prefix><name>/.keep", matching existing jupiter-files convention), container create/delete (confirm by typing name); integration tests vs Azurite (npx azurite).
-2. M6 per docs/PLAN.md section 4.
+1. Push 6b1572d + M5b once user fixes Gitea credentials.
+2. M6 per docs/PLAN.md section 4: app icon, version, signing, Windows runner for CI.
 ## Constraints
 - Transfer name conflicts: "yes, please ask and give the option to apply to all" (2026-12-11) — prompt Overwrite/Skip per conflict with "Apply to all".
 ## Decisions
@@ -23,6 +23,7 @@ DECISION: Hierarchical listing via own List Blobs REST call (delimiter=/) on an 
 DECISION: Own transfer loop (stage_block/commit_block_list; SDK download consumed as stream) — SDK upload/download are whole-buffer with no progress callback.
 DECISION: Conflicts resolved in UI before queueing (plan_* commands report exists) — per user constraint.
 DECISION: Delete = account soft-delete setting + "Show deleted"/Restore view; "Delete permanently" only where Azure allows (AllowPermanentDelete; purges soft-deleted versions/snapshots), otherwise disabled with reason — user chose (2026-12-11) after Azure doc showed base soft-deleted blobs cannot be purged before retention ends.
+DECISION: Native HNS (ADLS Gen2) support — detect per account (get_account_info is_hierarchical_namespace_enabled); on HNS use DFS Path API for folder rename (atomic), recursive delete, real directory create; flat accounts keep copy+delete and .keep — user chose (2026-12-11) after folder rename left empty source dir on jupiterfiles (hns=true, dir blobs carry hdi_isfolder=true).
 DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user approved Svelte.
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
@@ -32,6 +33,9 @@ Test account: jupiterfiles (container: jupiter-files). Connection string kept OU
 Entra app registration: client ID 99d8f16a-d866-4a02-9243-7e3a3224f9cb, tenant ID 2147b90d-3a6a-4790-a6dc-35668c9eb255 (public client, redirect http://localhost).
 Spike code (not in repo): session scratchpad spike/src/main.rs; run with CONN_FILE=<path to conn string file> cargo run.
 Git Bash gotcha: Windows tools need doubled slashes for switches (cmdkey //list), else MSYS rewrites /list as a path.
+jupiterfiles is HNS (ADLS Gen2): is_hierarchical_namespace_enabled=true; directory blobs carry metadata hdi_isfolder=true; recursive DFS delete lists only the dir blob as deleted; blob undelete of it restores the tree.
+Azurite tests: tool installed in scratchpad azurite-tool/ (npm i azurite); run azurite-blob --skipApiVersionCheck --blobPort 10000, then cargo test -p azure-blob-core --test azurite -- --ignored --test-threads=1.
+Diagnostics examples: list_flat, account_info, hns_probe, delete_probe, roundtrip (all take CONN_FILE).
 Real keychain test: cargo test -p azure-blob-core --test real_keychain -- --ignored.
 Dev-run gotcha: a previous `npm run tauri dev` can leave Vite on port 1420 + old app (single-instance blocks new one). Before relaunch: netstat -ano | grep ':1420 ' and tasklist | grep azure-blob-client; stop only processes this session started.
 Run app (dev): cd app && npm run tauri dev. Core tests: cargo test -p azure-blob-core. Live smoke: CONN_FILE=<file> cargo run -p azure-blob-core --example list_containers.
@@ -51,6 +55,7 @@ M2 — RESULT: accounts.json (no secrets) at %APPDATA%\com.azureblobclient.deskt
 M3 — RESULT: hierarchical listing via own REST call (crates/core/src/listing.rs list_folder, quick-xml) through AccountClient's azure_core Pipeline; live: jupiter-files root -> 5 folders; core tests 27 passed; user confirmed browsing works (2026-12-11).
 M4 — RESULT: core/transfers.rs (block upload 8 MiB x4, streamed download via .part, path confinement + Windows device-name guard); live roundtrip 20 MB + 12 KB "ROUNDTRIP OK" sha256 match (closes SharedKey PUT open item); app TransferManager (4 concurrent, transfer-update events); conflict prompt Overwrite/Skip/Apply-to-all; user confirmed all 6 checks (2026-12-11).
 M5a — RESULT: core/ops.rs (delete_policy, delete/undelete/purge, bulk x8), list include=deleted; live probe on jupiterfiles: soft delete ON 7 days, allow_permanent_delete false; delete->listed deleted (6 days left)->restore->live OK; user confirmed UI (2026-12-11). Probe leaves soft-deleted test blobs in jupiter-files/_selftest/ (auto-purged after 7 days).
+M5b — RESULT: rename (flat: copy+wait+delete; HNS: atomic DFS rename), new folder (flat .keep; HNS real dir), container create/delete; fixed path-style endpoint double-slash (Azurite 400); Azurite tests 3 passed; HNS probe (examples/hns_probe.rs) all paths OK incl. delete->restore of whole dir tree; unit tests 37 passed; user confirmed (2026-12-11).
 ## Open items
 - Entra app registration needed (public client, redirect http://localhost, scope https://storage.azure.com/user_impersonation) — SDK confirmed lacking interactive credential.
 - User should rotate jupiterfiles account key after testing (key was pasted into chat).

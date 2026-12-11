@@ -9,7 +9,7 @@ use azure_core::{
     error::ErrorKind,
     http::{policies::auth::BearerTokenAuthorizationPolicy, policies::Policy, ClientOptions, Pipeline, Url},
 };
-use azure_storage_blob::{BlobServiceClient, BlobServiceClientOptions};
+use azure_storage_blob::{models::BlobServiceClientGetAccountInfoResultHeaders, BlobServiceClient, BlobServiceClientOptions};
 use futures::TryStreamExt;
 
 use crate::{auth::shared_key::SharedKeyPolicy, ConnectionString};
@@ -21,8 +21,11 @@ pub const SERVICE_VERSION: &str = "2026-04-06";
 pub struct AccountClient {
     pub service: BlobServiceClient,
     pipeline: Pipeline,
-    /// Blob endpoint ending in `/`; carries the SAS query when SAS auth.
+    /// Blob endpoint (see `ConnectionString::blob_endpoint`); carries the SAS
+    /// query when SAS auth.
     endpoint: Url,
+    /// Hierarchical namespace (ADLS Gen2), detected on first use.
+    hns: tokio::sync::OnceCell<bool>,
 }
 
 impl AccountClient {
@@ -46,11 +49,29 @@ impl AccountClient {
             per_try,
             None,
         );
-        Ok(Self { service, pipeline, endpoint })
+        Ok(Self { service, pipeline, endpoint, hns: tokio::sync::OnceCell::new() })
     }
 
     pub(crate) fn pipeline(&self) -> &Pipeline {
         &self.pipeline
+    }
+
+    pub fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    /// True when the account has a hierarchical namespace (folders are real
+    /// directories). Errors are not cached: a failed check returns false and
+    /// is retried next time.
+    pub async fn is_hns(&self) -> bool {
+        self.hns
+            .get_or_try_init(|| async {
+                let info = self.service.get_account_info(None).await?;
+                Ok::<_, azure_core::Error>(info.is_hierarchical_namespace_enabled()?.unwrap_or(false))
+            })
+            .await
+            .copied()
+            .unwrap_or(false)
     }
 
     /// URL of a container (keeps any SAS query from the endpoint).

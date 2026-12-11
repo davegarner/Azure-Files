@@ -25,6 +25,9 @@ pub struct BlobEntry {
     pub deleted: bool,
     /// Days until a soft-deleted blob is purged by the service.
     pub remaining_retention_days: Option<u32>,
+    /// Hierarchical-namespace directory (metadata `hdi_isfolder=true`).
+    /// Only detected when the listing requested metadata.
+    pub is_directory: bool,
 }
 
 /// One page of a folder listing.
@@ -94,6 +97,14 @@ struct BlobXml {
     version_id: Option<String>,
     #[serde(rename = "Properties")]
     properties: PropertiesXml,
+    #[serde(rename = "Metadata", default)]
+    metadata: Option<MetadataXml>,
+}
+
+#[derive(Deserialize, Default)]
+struct MetadataXml {
+    #[serde(rename = "hdi_isfolder", default)]
+    hdi_isfolder: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +169,10 @@ fn parse_raw(xml: &str) -> Result<RawPage, quick_xml::DeError> {
                         access_tier: non_empty(b.properties.access_tier),
                         deleted,
                         remaining_retention_days: if deleted { b.properties.remaining_retention_days } else { None },
+                        is_directory: b
+                            .metadata
+                            .and_then(|m| m.hdi_isfolder)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true")),
                     },
                     snapshot: non_empty(b.snapshot),
                     version_id: non_empty(b.version_id),
@@ -194,7 +209,8 @@ pub async fn list_folder(
         q.append_pair("restype", "container").append_pair("comp", "list").append_pair("delimiter", "/");
         q.append_pair("maxresults", &max_results.to_string());
         if include_deleted {
-            q.append_pair("include", "deleted");
+            // Metadata identifies deleted HNS directories (hdi_isfolder).
+            q.append_pair("include", "deleted,metadata");
         }
         if !prefix.is_empty() {
             q.append_pair("prefix", prefix);
@@ -209,7 +225,8 @@ pub async fn list_folder(
 }
 
 /// Every blob under `prefix` (recursive). With `include_deleted`, soft-deleted
-/// blobs are included and flagged.
+/// blobs are included and flagged. On hierarchical-namespace accounts the
+/// result includes directory entries, flagged `is_directory`.
 pub async fn list_flat(
     client: &AccountClient,
     container: &str,
@@ -223,9 +240,7 @@ pub async fn list_flat(
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("restype", "container").append_pair("comp", "list");
-            if include_deleted {
-                q.append_pair("include", "deleted");
-            }
+            q.append_pair("include", if include_deleted { "deleted,metadata" } else { "metadata" });
             if !prefix.is_empty() {
                 q.append_pair("prefix", prefix);
             }
@@ -340,6 +355,7 @@ mod tests {
                 access_tier: Some("Hot".into()),
                 deleted: false,
                 remaining_retention_days: None,
+                is_directory: false,
             }
         );
         assert_eq!(p.blobs[1].name, "photos/\u{fffe}odd.txt");

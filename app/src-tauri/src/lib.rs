@@ -92,6 +92,11 @@ pub fn run() {
             transfers::list_transfers,
             ops::get_delete_policy,
             ops::bulk_action,
+            ops::plan_rename,
+            ops::run_renames,
+            ops::create_folder,
+            ops::create_container,
+            ops::delete_container,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod auth;
 pub mod client;
+pub mod dfs;
 pub mod listing;
 pub mod ops;
 pub mod secrets;

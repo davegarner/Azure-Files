@@ -18,6 +18,7 @@
   } from "./api";
   import ConflictDialog from "./ConflictDialog.svelte";
   import DeleteDialog from "./DeleteDialog.svelte";
+  import PromptDialog from "./PromptDialog.svelte";
 
   let {
     accountId,
@@ -65,9 +66,10 @@
         ? "This account doesn't allow permanent delete; Azure removes soft-deleted blobs when retention ends."
         : "",
   );
+  type ConflictKind = TransferKind | "rename";
   let conflict = $state<{
     name: string;
-    kind: TransferKind;
+    kind: ConflictKind;
     remaining: number;
     resolve: (r: { choice: ConflictChoice; applyAll: boolean }) => void;
   } | null>(null);
@@ -161,6 +163,56 @@
     );
   });
 
+  // ---------- rename / new folder ----------
+
+  let prompt = $state<"rename" | "newFolder" | null>(null);
+  /** The single selected item (folder prefix or blob name), if exactly one. */
+  const renameTarget = $derived(selCount === 1 ? ([...selFolders][0] ?? [...selFiles][0] ?? null) : null);
+
+  async function doRename(newName: string): Promise<string | void> {
+    const from = renameTarget;
+    if (!from) return "Select one item to rename.";
+    let plan;
+    try {
+      plan = await api.planRename(accountId, container, from, newName);
+    } catch (e) {
+      return toError(e).message;
+    }
+    prompt = null;
+    const items = await resolveConflicts(plan, "rename", (t) => t.to);
+    if (items === null) return;
+    if (items.length === 0) {
+      notice = "Nothing renamed.";
+      return;
+    }
+    working = true;
+    error = "";
+    notice = "";
+    try {
+      const r = await api.runRenames(accountId, container, items);
+      const skipped = plan.length - items.length;
+      notice = `Renamed ${r.succeeded} item${r.succeeded === 1 ? "" : "s"}${skipped ? `, ${skipped} skipped` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
+      if (r.failed.length) error = r.failed.slice(0, 5).map((f) => `${f.name}: ${f.error}`).join("\n");
+      refresh();
+    } catch (e) {
+      const err = toError(e);
+      if (err.code === "sign_in_required") onerror(err);
+      else error = err.message;
+    } finally {
+      working = false;
+    }
+  }
+
+  async function doNewFolder(name: string): Promise<string | void> {
+    try {
+      const created = await api.createFolder(accountId, container, prefix, name);
+      prompt = null;
+      await load(created, false);
+    } catch (e) {
+      return toError(e).message;
+    }
+  }
+
   function toggleDeleted() {
     showDeleted = !showDeleted;
     load(prefix, false);
@@ -221,11 +273,15 @@
   // ---------- conflicts ----------
 
   /** Ask about each existing destination; null = user cancelled everything. */
-  async function resolveConflicts(items: TransferItem[], kind: TransferKind): Promise<TransferItem[] | null> {
+  async function resolveConflicts<T extends { exists: boolean }>(
+    items: T[],
+    kind: ConflictKind,
+    nameOf: (t: T) => string,
+  ): Promise<T[] | null> {
     const total = items.filter((i) => i.exists).length;
     let seen = 0;
     let applyAll: ConflictChoice | null = null;
-    const out: TransferItem[] = [];
+    const out: T[] = [];
     for (const it of items) {
       if (!it.exists) {
         out.push(it);
@@ -235,7 +291,7 @@
       if (!choice) {
         const r = await new Promise<{ choice: ConflictChoice; applyAll: boolean }>((resolve) => {
           conflict = {
-            name: kind === "upload" ? it.blobName : it.localPath,
+            name: nameOf(it),
             kind,
             remaining: total - seen - 1,
             resolve,
@@ -262,7 +318,7 @@
         notice = kind === "upload" ? "Nothing to upload (empty folder?)." : "Nothing to download.";
         return;
       }
-      const items = await resolveConflicts(planned, kind);
+      const items = await resolveConflicts(planned, kind, (t) => (kind === "upload" ? t.blobName : t.localPath));
       if (items === null) return;
       const skipped = planned.length - items.length;
       if (items.length > 0) await api.startTransfers(kind, accountId, container, items);
@@ -339,6 +395,9 @@
   {#if !showDeleted}
     <button onclick={pickFiles} disabled={planning || working}>Upload files</button>
     <button class="secondary" onclick={pickFolder} disabled={planning || working}>Upload folder</button>
+    <button class="secondary" onclick={() => (prompt = "newFolder")} disabled={planning || working}>New folder</button>
+    <button class="secondary" onclick={() => (prompt = "rename")} disabled={planning || working || !renameTarget}
+      title={renameTarget ? "" : "Select one file or folder to rename"}>Rename</button>
     <button class="secondary" onclick={downloadSelected} disabled={planning || working || selCount === 0}>
       Download{selCount > 0 ? ` (${selCount})` : ""}
     </button>
@@ -415,8 +474,8 @@
               disabled={showDeleted && !b.deleted}
               onchange={() => (selFiles = toggle(selFiles, b.name))} />
           </td>
-          <td class="name" title={b.name}>📄 <span class="fname">{leaf(b.name)}</span></td>
-          <td class="num">{formatSize(b.size)}</td>
+          <td class="name" title={b.name}>{b.isDirectory ? "📁" : "📄"} <span class="fname">{leaf(b.name)}</span></td>
+          <td class="num">{b.isDirectory ? "" : formatSize(b.size)}</td>
           <td>
             {#if b.deleted}
               <span class="deleted-tag">Deleted{b.remainingRetentionDays != null ? ` · ${b.remainingRetentionDays} day${b.remainingRetentionDays === 1 ? "" : "s"} left` : ""}</span>
@@ -445,6 +504,30 @@
     {/if}
   {/if}
 </div>
+
+{#if prompt === "rename" && renameTarget}
+  <PromptDialog
+    title={renameTarget.endsWith("/") ? "Rename folder" : "Rename file"}
+    label="New name"
+    initial={leaf(renameTarget)}
+    confirmText="Rename"
+    hint={renameTarget.endsWith("/")
+      ? "Accounts with a hierarchical namespace rename the folder instantly. Other accounts copy every file inside to the new name, then delete the originals."
+      : "Accounts with a hierarchical namespace rename instantly. Other accounts copy the file to the new name, then delete the original."}
+    onsubmit={doRename}
+    oncancel={() => (prompt = null)}
+  />
+{:else if prompt === "newFolder"}
+  <PromptDialog
+    title="New folder"
+    label="Folder name"
+    placeholder="e.g. Reports"
+    confirmText="Create"
+    hint={`Created in ${container}/${prefix}. Accounts without a hierarchical namespace store it as an empty .keep placeholder, because their folders only exist while they contain a blob.`}
+    onsubmit={doNewFolder}
+    oncancel={() => (prompt = null)}
+  />
+{/if}
 
 {#if confirmMode}
   <DeleteDialog

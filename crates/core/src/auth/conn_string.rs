@@ -32,7 +32,8 @@ pub struct ConnectionString {
     pub account_key: Option<String>,
     /// SAS token (without leading `?`), if SAS auth.
     pub sas: Option<String>,
-    /// Blob service endpoint, always ending in `/`.
+    /// Blob service endpoint: `https://acct.blob.core.windows.net/` (root
+    /// path) or path-style without a trailing slash (Azurite).
     pub blob_endpoint: Url,
 }
 
@@ -47,11 +48,13 @@ impl fmt::Debug for ConnectionString {
     }
 }
 
-fn with_trailing_slash(mut url: Url) -> Url {
-    if !url.path().ends_with('/') {
-        let p = format!("{}/", url.path());
-        url.set_path(&p);
-    }
+/// Root endpoints keep "/"; path-style endpoints (Azurite, custom domains
+/// with a path) lose any trailing slash. The SDK appends container/blob
+/// names as path segments, so `…/devstoreaccount1/` would become
+/// `…/devstoreaccount1//container`, which the service rejects.
+fn normalize_endpoint(mut url: Url) -> Url {
+    let trimmed = url.path().trim_end_matches('/').to_string();
+    url.set_path(if trimmed.is_empty() { "/" } else { &trimmed });
     url
 }
 
@@ -92,7 +95,7 @@ impl ConnectionString {
                 account_name: DEV_ACCOUNT.into(),
                 account_key: Some(DEV_KEY.into()),
                 sas: None,
-                blob_endpoint: Url::parse(&format!("{DEV_BLOB_ENDPOINT}/")).expect("static url"),
+                blob_endpoint: Url::parse(DEV_BLOB_ENDPOINT).expect("static url"),
             });
         }
 
@@ -119,7 +122,7 @@ impl ConnectionString {
             return Err(ConnStringError::MissingCredential);
         }
 
-        Ok(Self { account_name, account_key, sas, blob_endpoint: with_trailing_slash(endpoint) })
+        Ok(Self { account_name, account_key, sas, blob_endpoint: normalize_endpoint(endpoint) })
     }
 }
 
@@ -164,7 +167,7 @@ mod tests {
     fn dev_storage_maps_to_azurite() {
         let cs = ConnectionString::parse("UseDevelopmentStorage=true").unwrap();
         assert_eq!(cs.account_name, "devstoreaccount1");
-        assert_eq!(cs.blob_endpoint.as_str(), "http://127.0.0.1:10000/devstoreaccount1/");
+        assert_eq!(cs.blob_endpoint.as_str(), "http://127.0.0.1:10000/devstoreaccount1");
         assert!(cs.account_key.is_some());
     }
 

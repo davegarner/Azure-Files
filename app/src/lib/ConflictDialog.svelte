@@ -10,7 +10,7 @@
   }: {
     /** File or blob name that already exists. */
     name: string;
-    kind: "upload" | "download";
+    kind: "upload" | "download" | "rename";
     /** Conflicts still to resolve after this one. */
     remaining: number;
     onchoose: (choice: ConflictChoice, applyToAll: boolean) => void;
@@ -21,9 +21,9 @@
 
 <div class="backdrop" role="presentation">
   <div class="dialog" role="alertdialog" aria-labelledby="conflict-title" aria-describedby="conflict-desc">
-    <h2 id="conflict-title">{kind === "upload" ? "Blob already exists" : "File already exists"}</h2>
+    <h2 id="conflict-title">{kind === "download" ? "File already exists" : "Blob already exists"}</h2>
     <p id="conflict-desc">
-      <strong class="name">{name}</strong> already exists {kind === "upload" ? "in this container" : "in the download folder"}.
+      <strong class="name">{name}</strong> already exists {kind === "download" ? "in the download folder" : "in this container"}.
     </p>
     {#if remaining > 0}
       <label class="all">

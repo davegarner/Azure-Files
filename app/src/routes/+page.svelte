@@ -4,6 +4,7 @@
   import AddAccountDialog from "$lib/AddAccountDialog.svelte";
   import BlobBrowser from "$lib/BlobBrowser.svelte";
   import TransferPanel from "$lib/TransferPanel.svelte";
+  import PromptDialog from "$lib/PromptDialog.svelte";
 
   let accounts = $state<Account[]>([]);
   let selectedId = $state<string | null>(null);
@@ -17,6 +18,34 @@
   let confirmRemove = $state(false);
   let openContainer = $state<string | null>(null);
   let browser = $state<ReturnType<typeof BlobBrowser> | null>(null);
+
+  let containerPrompt = $state<{ kind: "create" } | { kind: "delete"; name: string } | null>(null);
+  let containerNotice = $state("");
+
+  async function createContainer(name: string): Promise<string | void> {
+    if (!selectedId) return;
+    try {
+      await api.createContainer(selectedId, name);
+    } catch (e) {
+      return toError(e).message;
+    }
+    containerPrompt = null;
+    containerNotice = `Created container ${name}.`;
+    await refresh();
+  }
+
+  async function deleteContainer(): Promise<string | void> {
+    if (!selectedId || containerPrompt?.kind !== "delete") return;
+    const name = containerPrompt.name;
+    try {
+      await api.deleteContainer(selectedId, name);
+    } catch (e) {
+      return toError(e).message;
+    }
+    containerPrompt = null;
+    containerNotice = `Deleted container ${name}.`;
+    await refresh();
+  }
 
   const selected = $derived(accounts.find((a) => a.id === selectedId) ?? null);
 
@@ -154,10 +183,18 @@
             }}
           />
         {:else if containers}
-          <h2>{containers.length} container{containers.length === 1 ? "" : "s"}</h2>
+          <div class="list-head">
+            <h2>{containers.length} container{containers.length === 1 ? "" : "s"}</h2>
+            <button class="secondary" onclick={() => (containerPrompt = { kind: "create" })}>New container</button>
+          </div>
+          {#if containerNotice}<p class="muted">{containerNotice}</p>{/if}
           <ul class="list">
             {#each containers as c}
-              <li><button class="row-link" onclick={() => (openContainer = c)}>🗄️ {c}</button></li>
+              <li class="container-row">
+                <button class="row-link" onclick={() => (openContainer = c)}>🗄️ {c}</button>
+                <button class="icon-btn" title={`Delete container ${c}`} aria-label={`Delete container ${c}`}
+                  onclick={() => (containerPrompt = { kind: "delete", name: c })}>🗑</button>
+              </li>
             {/each}
           </ul>
         {/if}
@@ -171,6 +208,29 @@
 
 {#if showAdd}
   <AddAccountDialog onadded={added} oncancel={() => (showAdd = false)} />
+{/if}
+
+{#if containerPrompt?.kind === "create"}
+  <PromptDialog
+    title="New container"
+    label="Container name"
+    placeholder="e.g. backups-2026"
+    confirmText="Create"
+    hint="3–63 characters: lowercase letters, digits and single hyphens; must start and end with a letter or digit."
+    onsubmit={createContainer}
+    oncancel={() => (containerPrompt = null)}
+  />
+{:else if containerPrompt?.kind === "delete"}
+  <PromptDialog
+    title={`Delete container ${containerPrompt.name}?`}
+    label={`Type ${containerPrompt.name} to confirm`}
+    confirmText="Delete container"
+    danger
+    mustEqual={containerPrompt.name}
+    hint="Deletes the container and every blob in it. Containers are not covered by blob soft delete unless container soft delete is enabled on the account."
+    onsubmit={deleteContainer}
+    oncancel={() => (containerPrompt = null)}
+  />
 {/if}
 
 <style>
@@ -360,6 +420,24 @@
     color: var(--text);
     padding: 8px 12px;
     border-radius: 0;
+  }
+  .list-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .container-row {
+    display: flex;
+    align-items: center;
+  }
+  .icon-btn {
+    background: none;
+    border: none;
+    color: var(--muted);
+    padding: 4px 12px;
+  }
+  .icon-btn:hover {
+    color: var(--danger);
   }
   .row-link:hover {
     background: var(--bg);

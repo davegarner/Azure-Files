@@ -30,6 +30,8 @@ export interface BlobEntry {
   /** Soft-deleted (only returned when listing with includeDeleted). */
   deleted: boolean;
   remainingRetentionDays: number | null;
+  /** Hierarchical-namespace directory (shown for deleted folders). */
+  isDirectory: boolean;
 }
 
 export interface DeletePolicy {
@@ -41,6 +43,13 @@ export interface DeletePolicy {
 }
 
 export type BulkActionKind = "delete" | "restore" | "purge";
+
+/** One blob to move by a rename; `exists` = destination already present. */
+export interface RenameItem {
+  from: string;
+  to: string;
+  exists: boolean;
+}
 
 export interface BulkResult {
   succeeded: number;
@@ -103,6 +112,14 @@ export const api = {
   getDeletePolicy: (accountId: string) => invoke<DeletePolicy>("get_delete_policy", { accountId }),
   bulkAction: (accountId: string, container: string, action: BulkActionKind, blobs: string[], folders: string[]) =>
     invoke<BulkResult>("bulk_action", { accountId, container, action, blobs, folders }),
+  planRename: (accountId: string, container: string, from: string, newName: string) =>
+    invoke<RenameItem[]>("plan_rename", { accountId, container, from, newName }),
+  runRenames: (accountId: string, container: string, items: RenameItem[]) =>
+    invoke<BulkResult>("run_renames", { accountId, container, items }),
+  createFolder: (accountId: string, container: string, parent: string, name: string) =>
+    invoke<string>("create_folder", { accountId, container, parent, name }),
+  createContainer: (accountId: string, name: string) => invoke<void>("create_container", { accountId, name }),
+  deleteContainer: (accountId: string, name: string) => invoke<void>("delete_container", { accountId, name }),
 
   planUpload: (accountId: string, container: string, prefix: string, paths: string[]) =>
     invoke<TransferItem[]>("plan_upload", { accountId, container, prefix, paths }),

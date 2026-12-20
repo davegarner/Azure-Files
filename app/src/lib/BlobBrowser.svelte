@@ -218,9 +218,14 @@
   // Reload from the root whenever the account or container changes (the
   // first load opens the restored folder).
   let firstLoad = true;
+  // Props may be getters over a bigger object (the pane's state, which also
+  // holds the folder); deriveds only change when the value does, so
+  // navigating doesn't re-run these effects.
+  const accountKey = $derived(accountId);
+  const containerKey = $derived(container);
   $effect(() => {
-    accountId;
-    container;
+    accountKey;
+    containerKey;
     // Only account/container are dependencies; load() reads other state.
     untrack(() => {
       showDeleted = false;
@@ -242,7 +247,7 @@
 
   // Delete policy is per account.
   $effect(() => {
-    const id = accountId;
+    const id = accountKey;
     policy = null;
     api.getDeletePolicy(id).then(
       (p) => {

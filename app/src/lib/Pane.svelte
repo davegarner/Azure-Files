@@ -50,9 +50,13 @@
     if (!account && accounts.length > 0) onchange({ accountId: accounts[0].id, container: null, prefix: "" });
   });
 
+  // Props come from the page's pane object, so reading `accountId` directly
+  // would also re-run on folder changes; a derived only changes with the value.
+  const accountKey = $derived(accountId);
+
   // List containers whenever the account changes.
   $effect(() => {
-    accountId;
+    accountKey;
     untrack(() => {
       confirmRemove = false;
       containerNotice = "";

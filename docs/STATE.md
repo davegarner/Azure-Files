@@ -43,6 +43,7 @@ Repo: d:\Repositories\Azure-Files, branch main.
 Test account: jupiterfiles (container: jupiter-files). Connection string kept OUTSIDE repo in session scratchpad secrets/conn.txt (temporary; scratchpad may be cleared) — never commit it.
 Entra app registration: client ID 99d8f16a-d866-4a02-9243-7e3a3224f9cb, tenant ID 2147b90d-3a6a-4790-a6dc-35668c9eb255 (public client, redirect http://localhost).
 Spike code (not in repo): session scratchpad spike/src/main.rs; run with CONN_FILE=<path to conn string file> cargo run.
+Svelte 5 gotcha: a prop passed as `x={obj.field}` compiles to a getter over `obj`, so an $effect reading the prop re-runs whenever `obj` is replaced even if `field` is unchanged; read a `$derived(prop)` in effects instead (M8 folder-open bug, proven in scratchpad harness/ jsdom test).
 Git Bash gotcha: Windows tools need doubled slashes for switches (cmdkey //list), else MSYS rewrites /list as a path.
 jupiterfiles is HNS (ADLS Gen2): is_hierarchical_namespace_enabled=true; directory blobs carry metadata hdi_isfolder=true; recursive DFS delete lists only the dir blob as deleted; blob undelete of it restores the tree.
 Azurite tests: tool installed in scratchpad azurite-tool/ (npm i azurite); run azurite-blob --skipApiVersionCheck --blobPort 10000, then cargo test -p azure-blob-core --test azurite -- --ignored --test-threads=1.

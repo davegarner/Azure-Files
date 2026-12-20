@@ -3,9 +3,11 @@
   // are virtual: blob-name prefixes split on "/".
   import { onDestroy, onMount, untrack } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { Menu, type MenuItemOptions, type PredefinedMenuItemOptions } from "@tauri-apps/api/menu";
   import { open } from "@tauri-apps/plugin-dialog";
   import {
     api,
+    formatSize,
     toError,
     type BlobEntry,
     type BulkActionKind,
@@ -20,6 +22,7 @@
   import ConflictDialog from "./ConflictDialog.svelte";
   import DeleteDialog from "./DeleteDialog.svelte";
   import PromptDialog from "./PromptDialog.svelte";
+  import PropertiesDialog from "./PropertiesDialog.svelte";
 
   let {
     accountId,
@@ -58,6 +61,21 @@
     folders.length + blobs.length > 0 && selFolders.size === folders.length && selFiles.size === blobs.length,
   );
 
+  // Finder-style selection: click, Cmd/Ctrl-click to toggle, Shift-click or
+  // Shift-arrow for a range from `anchor`; `cursor` is the row arrows move from.
+  const isMac = navigator.userAgent.includes("Mac");
+  type Item = { kind: "folder"; key: string } | { kind: "file"; key: string; blob: BlobEntry };
+  const items = $derived<Item[]>([
+    ...folders.map((f): Item => ({ kind: "folder", key: f })),
+    ...blobs.map((b): Item => ({ kind: "file", key: b.name, blob: b })),
+  ]);
+  let anchor = $state<string | null>(null);
+  let cursor = $state<string | null>(null);
+  /** Live blobs can't be selected in the "Show deleted" view. */
+  const selectable = (it: Item) => !(showDeleted && it.kind === "file" && !it.blob.deleted);
+  const isSel = (it: Item) => (it.kind === "folder" ? selFolders.has(it.key) : selFiles.has(it.key));
+  const selectedBlobs = $derived(blobs.filter((b) => selFiles.has(b.name) && !b.deleted));
+
   let planning = $state(false);
   let dragging = $state(false);
 
@@ -95,18 +113,6 @@
     return trimmed.slice(trimmed.lastIndexOf("/") + 1);
   }
 
-  function formatSize(n: number): string {
-    if (n < 1024) return `${n} B`;
-    const units = ["KB", "MB", "GB", "TB"];
-    let v = n / 1024;
-    let i = 0;
-    while (v >= 1024 && i < units.length - 1) {
-      v /= 1024;
-      i++;
-    }
-    return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
-  }
-
   const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
   async function load(newPrefix: string, append: boolean) {
@@ -119,6 +125,8 @@
       if (!append || newPrefix !== prefix) {
         selFiles = new Set();
         selFolders = new Set();
+        anchor = null;
+        cursor = null;
       }
       prefix = newPrefix;
       folders = append ? [...folders, ...page.folders] : page.folders;
@@ -399,6 +407,244 @@
     run("download", () => api.planDownload(accountId, container, current, files, dirs, dest));
   }
 
+  // ---------- click selection ----------
+
+  function setSelection(list: Item[]) {
+    selFolders = new Set(list.filter((i) => i.kind === "folder").map((i) => i.key));
+    selFiles = new Set(list.filter((i) => i.kind === "file").map((i) => i.key));
+  }
+
+  function selectOnly(it: Item) {
+    setSelection([it]);
+    anchor = cursor = it.key;
+  }
+
+  function toggleItem(it: Item) {
+    if (it.kind === "folder") selFolders = toggle(selFolders, it.key);
+    else selFiles = toggle(selFiles, it.key);
+    anchor = cursor = it.key;
+  }
+
+  /** Select everything between `anchor` and `it` (inclusive). */
+  function rangeTo(it: Item) {
+    const to = items.findIndex((i) => i.key === it.key);
+    let from = items.findIndex((i) => i.key === anchor);
+    if (from < 0) from = to;
+    const [a, b] = from <= to ? [from, to] : [to, from];
+    setSelection(items.slice(a, b + 1).filter(selectable));
+    cursor = it.key;
+    if (anchor === null) anchor = it.key;
+  }
+
+  function rowClick(e: MouseEvent, it: Item) {
+    if ((e.target as HTMLElement).closest("input, button")) return; // checkbox / link
+    if (!selectable(it)) return;
+    if (e.shiftKey) rangeTo(it);
+    else if (isMac ? e.metaKey : e.ctrlKey) toggleItem(it);
+    else selectOnly(it);
+  }
+
+  function rowDblClick(e: MouseEvent, it: Item) {
+    if ((e.target as HTMLElement).closest("input, button")) return;
+    if (it.kind === "folder") load(it.key, false);
+    else if (!it.blob.deleted) openFiles([it.blob]);
+  }
+
+  function moveCursor(delta: number, extend: boolean) {
+    const list = items.filter(selectable);
+    if (list.length === 0) return;
+    const idx = list.findIndex((i) => i.key === cursor);
+    const next = idx < 0 ? (delta > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, idx + delta));
+    if (extend) rangeTo(list[next]);
+    else selectOnly(list[next]);
+    document.querySelector(`tr[data-key="${CSS.escape(list[next].key)}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function selectAll() {
+    setSelection(items.filter(selectable));
+  }
+
+  function clearSelection() {
+    setSelection([]);
+    anchor = cursor = null;
+  }
+
+  // ---------- open ----------
+
+  /** Open is a single folder (navigate) or one or more live files. */
+  const canOpen = $derived(
+    !showDeleted &&
+      ((selFolders.size === 1 && selFiles.size === 0) ||
+        (selFolders.size === 0 && selectedBlobs.length > 0 && selectedBlobs.length === selFiles.size)),
+  );
+
+  function openSelection() {
+    if (!canOpen) return;
+    if (selFolders.size === 1) load([...selFolders][0], false);
+    else openFiles(selectedBlobs);
+  }
+
+  /** Download each blob to the cache (unless current) and open it. */
+  async function openFiles(list: BlobEntry[], withApp: string | null = null) {
+    error = "";
+    notice = "";
+    let downloading = 0;
+    const failures: string[] = [];
+    for (const b of list) {
+      try {
+        const r = await api.openBlob(accountId, container, b, withApp);
+        if (r.downloading) downloading++;
+      } catch (e) {
+        const err = toError(e);
+        if (err.code === "sign_in_required") return onerror(err);
+        failures.push(`${leaf(b.name)}: ${err.message}`);
+      }
+    }
+    if (failures.length) error = failures.slice(0, 5).join("\n");
+    const ok = list.length - failures.length;
+    if (downloading > 0) {
+      notice = `Downloading ${plural(downloading, "file")}; ${downloading === 1 ? "it opens" : "they open"} when the download finishes.`;
+    } else if (ok > 0) {
+      notice = ok === 1 ? `Opened ${leaf(list[0].name)}.` : `Opened ${plural(ok, "file")}.`;
+    }
+  }
+
+  async function openWith() {
+    const b = selectedBlobs[0];
+    if (!b || selectedBlobs.length !== 1) return;
+    const app = await open({
+      title: `Open ${leaf(b.name)} with`,
+      multiple: false,
+      directory: false,
+      defaultPath: isMac ? "/Applications" : undefined,
+      filters: isMac ? undefined : [{ name: "Programs", extensions: ["exe"] }],
+    });
+    if (!app || Array.isArray(app)) return;
+    openFiles([b], app);
+  }
+
+  // ---------- properties ----------
+
+  /** Key of the item whose Properties are shown (prefix for folders). */
+  let propsKey = $state<string | null>(null);
+  const propsTarget = $derived(
+    propsKey === null
+      ? null
+      : propsKey.endsWith("/")
+        ? { kind: "folder" as const, prefix: propsKey, stats: folderStats[propsKey] }
+        : { kind: "file" as const, name: propsKey },
+  );
+  /** Soft-deleted blobs have no readable properties, so only in the live view. */
+  const canShowProperties = $derived(!showDeleted && renameTarget !== null);
+
+  function showProperties() {
+    if (canShowProperties) propsKey = renameTarget;
+  }
+
+  // ---------- context menu ----------
+
+  type MenuEntry = MenuItemOptions | PredefinedMenuItemOptions;
+  const SEP: PredefinedMenuItemOptions = { item: "Separator" };
+  // Shortcut hints shown in the menu; the keys themselves are handled in onKeydown.
+  const keys = isMac
+    ? { open: "Cmd+O", rename: "Enter", props: "Cmd+I", del: "Cmd+Backspace" }
+    : { open: "Enter", rename: "F2", props: "Alt+Enter", del: "Delete" };
+  let lastMenu: Menu | null = null;
+
+  async function popup(entries: MenuEntry[]) {
+    const old = lastMenu;
+    lastMenu = await Menu.new({ items: entries });
+    old?.close().catch(() => {});
+    await lastMenu.popup();
+  }
+
+  const busy = $derived(planning || working);
+  const n = (count: number) => (count > 1 ? ` (${count})` : "");
+
+  function selectionMenu(): MenuEntry[] {
+    if (showDeleted) {
+      const restorable = selDeletedFiles + selFolders.size;
+      return [
+        { text: `Restore${n(restorable)}`, enabled: !working && restorable > 0, action: () => runBulk("restore") },
+        {
+          text: "Delete Permanently…",
+          enabled: !working && !purgeBlockedReason && restorable > 0,
+          action: () => (confirmMode = "purge"),
+        },
+      ];
+    }
+    const single = selectedBlobs.length === 1 && selCount === 1;
+    return [
+      { text: "Open", enabled: canOpen, accelerator: keys.open, action: openSelection },
+      { text: "Open With…", enabled: single, action: openWith },
+      SEP,
+      { text: `Download${n(selCount)}…`, enabled: !busy && selCount > 0, action: downloadSelected },
+      { text: "Rename…", enabled: !busy && renameTarget !== null, accelerator: keys.rename, action: () => (prompt = "rename") },
+      SEP,
+      { text: "Properties", enabled: canShowProperties, accelerator: keys.props, action: showProperties },
+      SEP,
+      { text: `Delete${n(selCount)}…`, enabled: !working && selCount > 0, accelerator: keys.del, action: () => (confirmMode = "delete") },
+    ];
+  }
+
+  function backgroundMenu(): MenuEntry[] {
+    const refreshItem: MenuEntry = { text: "Refresh", action: refresh };
+    if (showDeleted) return [refreshItem];
+    return [
+      { text: "New Folder…", enabled: !busy, action: () => (prompt = "newFolder") },
+      SEP,
+      { text: "Upload Files…", enabled: !busy, action: pickFiles },
+      { text: "Upload Folder…", enabled: !busy, action: pickFolder },
+      SEP,
+      refreshItem,
+      { text: "Select All", enabled: items.length > 0, accelerator: "CmdOrCtrl+A", action: selectAll },
+    ];
+  }
+
+  function rowContextMenu(e: MouseEvent, it: Item) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selectable(it)) return;
+    // Like Finder/Explorer: right-clicking outside the selection selects that row.
+    if (!isSel(it)) selectOnly(it);
+    popup(selectionMenu());
+  }
+
+  function backgroundContextMenu(e: MouseEvent) {
+    e.preventDefault();
+    clearSelection();
+    popup(backgroundMenu());
+  }
+
+  // ---------- keyboard ----------
+
+  function onKeydown(e: KeyboardEvent) {
+    // Leave keys alone while a dialog is open or a text field has focus.
+    if (document.querySelector(".backdrop")) return;
+    const t = e.target as HTMLElement;
+    if (t.isContentEditable || (t.tagName === "INPUT" && (t as HTMLInputElement).type !== "checkbox") || t.tagName === "TEXTAREA" || t.tagName === "SELECT") return;
+
+    const mod = isMac ? e.metaKey : e.ctrlKey;
+    const k = e.key;
+    let handled = true;
+    if (mod && k.toLowerCase() === "a") selectAll();
+    else if (k === "Escape") clearSelection();
+    else if (isMac && mod && k === "ArrowUp") prefix && load(parentPrefix, false);
+    else if (isMac && mod && (k === "ArrowDown" || k.toLowerCase() === "o")) openSelection();
+    else if (!isMac && e.altKey && k === "ArrowUp") prefix && load(parentPrefix, false);
+    else if (!isMac && !e.altKey && !mod && k === "Backspace") prefix && load(parentPrefix, false);
+    else if (k === "ArrowDown" && !mod && !e.altKey) moveCursor(1, e.shiftKey);
+    else if (k === "ArrowUp" && !mod && !e.altKey) moveCursor(-1, e.shiftKey);
+    else if (isMac ? mod && k.toLowerCase() === "i" : e.altKey && k === "Enter") showProperties();
+    else if (!isMac && k === "Enter" && !e.altKey && !mod) openSelection();
+    else if (isMac ? k === "Enter" && !mod : k === "F2") {
+      if (!showDeleted && !busy && renameTarget) prompt = "rename";
+    } else if (isMac ? (mod && k === "Backspace") || k === "Delete" : k === "Delete") {
+      if (!showDeleted && !working && selCount > 0) confirmMode = "delete";
+    } else handled = false;
+    if (handled) e.preventDefault();
+  }
+
   // ---------- drag and drop ----------
 
   let unlistenDrop: (() => void) | null = null;
@@ -416,8 +662,11 @@
   onDestroy(() => {
     unlistenDrop?.();
     if (refreshTimer) clearTimeout(refreshTimer);
+    lastMenu?.close().catch(() => {});
   });
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 <nav class="crumbs" aria-label="Path">
   <button class="link" onclick={onback}>Containers</button>
@@ -476,7 +725,7 @@
   {/if}
 </div>
 
-<div class="drop" class:dragging>
+<div class="drop" class:dragging role="presentation" oncontextmenu={backgroundContextMenu}>
   {#if dragging}
     <div class="drop-hint">Drop to upload to <strong>{container}/{prefix}</strong></div>
   {/if}
@@ -503,12 +752,14 @@
         </tr>
       {/if}
       {#each folders as f (f)}
-        <tr class="row folder" class:selected={selFolders.has(f)}>
+        {@const it: Item = { kind: "folder", key: f }}
+        <tr class="row folder" class:selected={selFolders.has(f)} data-key={f}
+          onclick={(e) => rowClick(e, it)} ondblclick={(e) => rowDblClick(e, it)} oncontextmenu={(e) => rowContextMenu(e, it)}>
           <td class="check">
             <input type="checkbox" aria-label={`Select folder ${leaf(f)}`} checked={selFolders.has(f)}
               onchange={() => (selFolders = toggle(selFolders, f))} />
           </td>
-          <td class="name"><button class="link" onclick={() => load(f, false)}>📁 {leaf(f)}</button></td>
+          <td class="name" title={f}>📁 <span class="fname">{leaf(f)}</span></td>
           {#if folderStats[f] === undefined}
             <td class="num muted">…</td>
             <td></td>
@@ -528,7 +779,9 @@
         </tr>
       {/each}
       {#each blobs as b (b.name + (b.deleted ? "#deleted" : ""))}
-        <tr class="row" class:selected={selFiles.has(b.name)} class:deleted={b.deleted}>
+        {@const it: Item = { kind: "file", key: b.name, blob: b }}
+        <tr class="row" class:selected={selFiles.has(b.name)} class:deleted={b.deleted} data-key={b.name}
+          onclick={(e) => rowClick(e, it)} ondblclick={(e) => rowDblClick(e, it)} oncontextmenu={(e) => rowContextMenu(e, it)}>
           <td class="check">
             <input type="checkbox" aria-label={`Select ${leaf(b.name)}`} checked={selFiles.has(b.name)}
               disabled={showDeleted && !b.deleted}
@@ -593,6 +846,10 @@
     onconfirm={() => runBulk(confirmMode === "purge" ? "purge" : "delete")}
     oncancel={() => (confirmMode = null)}
   />
+{/if}
+
+{#if propsTarget}
+  <PropertiesDialog {accountId} {container} target={propsTarget} onclose={() => (propsKey = null)} />
 {/if}
 
 {#if conflict}
@@ -710,9 +967,16 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .row:hover,
-  .row.selected {
+  .row {
+    cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .row:hover {
     background: var(--bg);
+  }
+  .row.selected {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
   .num {
     text-align: right;

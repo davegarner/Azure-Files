@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Semaphore;
 
-use crate::state::{client_for, AppState, CommandError};
+use crate::{
+    settings::SettingsState,
+    state::{client_for, AppState, CommandError},
+};
 
 const MAX_CONCURRENT: usize = 4;
 const EXISTS_CHECKS_IN_FLIGHT: usize = 8;
@@ -75,6 +78,10 @@ pub struct TransferInfo {
 struct Job {
     info: TransferInfo,
     cancel: CancelToken,
+    /// Open the downloaded file when the job completes (double-click Open).
+    open_after: bool,
+    /// App to open it with; None = system default.
+    open_with: Option<String>,
 }
 
 pub struct TransferManager {
@@ -114,7 +121,10 @@ impl TransferManager {
             status: Status::Queued,
             error: None,
         };
-        self.jobs.lock().expect("jobs lock").insert(id, Job { info: info.clone(), cancel: CancelToken::new() });
+        self.jobs
+            .lock()
+            .expect("jobs lock")
+            .insert(id, Job { info: info.clone(), cancel: CancelToken::new(), open_after: false, open_with: None });
         let _ = app.emit(EVENT, info);
         id
     }
@@ -174,11 +184,27 @@ fn spawn_job(app: AppHandle, id: u64) {
         .await;
 
         let final_done = done.load(Ordering::Relaxed);
+        // Read the flags now: Open may have been requested while downloading.
+        let open_error = match &result {
+            Ok(_) => {
+                let open = {
+                    let jobs = mgr.jobs.lock().expect("jobs lock");
+                    jobs.get(&id).filter(|j| j.open_after).map(|j| j.open_with.clone())
+                };
+                open.and_then(|with| {
+                    tauri_plugin_opener::open_path(&info.local_path, with.as_deref())
+                        .err()
+                        .map(|e| format!("Downloaded, but couldn't open it: {e}"))
+                })
+            }
+            Err(_) => None,
+        };
         mgr.update(&app, id, |i| match result {
             Ok(bytes) => {
                 i.status = Status::Completed;
                 i.done = bytes;
                 i.total = i.total.max(bytes);
+                i.error = open_error;
             }
             Err(e) if e == "__cancelled__" => {
                 i.status = Status::Cancelled;
@@ -261,6 +287,76 @@ pub async fn plan_download(
         items.push(Item { blob_name: name, local_path: local.to_string_lossy().into_owned(), size, exists });
     }
     Ok(items)
+}
+
+// ---------- open (download to cache, then open) ----------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenResult {
+    local_path: String,
+    /// True when a download was queued; the file opens when it completes.
+    downloading: bool,
+}
+
+/// The cached copy is current if it has the blob's size and was written
+/// after the blob last changed.
+fn cache_is_fresh(local: &std::path::Path, size: u64, last_modified_ms: Option<i64>) -> bool {
+    let (Ok(meta), Some(ms)) = (std::fs::metadata(local), last_modified_ms) else { return false };
+    let Ok(written) = meta.modified() else { return false };
+    let blob_changed = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0));
+    meta.is_file() && meta.len() == size && written >= blob_changed
+}
+
+/// Open a blob with its default app (or `with_app`): opens the cached copy
+/// when current, otherwise queues a download that opens it on completion.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn open_blob(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: State<'_, SettingsState>,
+    mgr: State<'_, TransferManager>,
+    account_id: String,
+    container: String,
+    blob_name: String,
+    size: u64,
+    last_modified_ms: Option<i64>,
+    with_app: Option<String>,
+) -> Result<OpenResult, CommandError> {
+    let account = state.account(&account_id)?;
+    let base = settings.cache_root().join(&account.account_name).join(&container);
+    let local = local_path_for(&base, &blob_name, "").map_err(transfer_err)?;
+    let local_str = local.to_string_lossy().into_owned();
+
+    // Already downloading this file: just ask for it to open when done.
+    {
+        let mut jobs = mgr.jobs.lock().expect("jobs lock");
+        if let Some(job) = jobs.values_mut().find(|j| {
+            j.info.kind == Kind::Download
+                && j.info.local_path == local_str
+                && matches!(j.info.status, Status::Queued | Status::Running)
+        }) {
+            job.open_after = true;
+            job.open_with = with_app;
+            return Ok(OpenResult { local_path: local_str, downloading: true });
+        }
+    }
+
+    if cache_is_fresh(&local, size, last_modified_ms) {
+        tauri_plugin_opener::open_path(&local_str, with_app.as_deref())
+            .map_err(|e| CommandError::internal(format!("Couldn't open {}: {e}", local.display())))?;
+        return Ok(OpenResult { local_path: local_str, downloading: false });
+    }
+
+    let item = Item { blob_name, local_path: local_str.clone(), size, exists: false };
+    let id = mgr.enqueue(&app, Kind::Download, &account_id, &container, &item);
+    if let Some(job) = mgr.jobs.lock().expect("jobs lock").get_mut(&id) {
+        job.open_after = true;
+        job.open_with = with_app;
+    }
+    spawn_job(app, id);
+    Ok(OpenResult { local_path: local_str, downloading: true })
 }
 
 fn transfer_err(e: TransferError) -> CommandError {

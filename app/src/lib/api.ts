@@ -99,6 +99,59 @@ export interface TransferInfo {
   error: string | null;
 }
 
+/** System properties and metadata of one blob (Properties dialog). */
+export interface BlobProperties {
+  name: string;
+  /** Without any query string, so never a SAS token. */
+  url: string;
+  size: number | null;
+  contentType: string | null;
+  contentEncoding: string | null;
+  contentLanguage: string | null;
+  contentDisposition: string | null;
+  cacheControl: string | null;
+  contentMd5: string | null;
+  etag: string | null;
+  createdMs: number | null;
+  lastModifiedMs: number | null;
+  blobType: string | null;
+  accessTier: string | null;
+  accessTierInferred: boolean | null;
+  leaseState: string | null;
+  leaseStatus: string | null;
+  serverEncrypted: boolean | null;
+  versionId: string | null;
+  metadata: Record<string, string>;
+}
+
+export interface OpenResult {
+  localPath: string;
+  /** A download was queued; the file opens when it finishes. */
+  downloading: boolean;
+}
+
+export interface Settings {
+  /** Where opened files are cached now. */
+  cacheRoot: string;
+  /** Folder the user chose (cacheRoot is a subfolder of it), or null. */
+  customCacheDir: string | null;
+  defaultCacheDir: string;
+  cacheBytes: number;
+}
+
+/** 1536 -> "1.5 KB". */
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
+}
+
 /** Normalise anything thrown by invoke() into a CommandError. */
 export function toError(e: unknown): CommandError {
   if (e && typeof e === "object" && "code" in e && "message" in e) {
@@ -131,6 +184,20 @@ export const api = {
     invoke<string>("create_folder", { accountId, container, parent, name }),
   createContainer: (accountId: string, name: string) => invoke<void>("create_container", { accountId, name }),
   deleteContainer: (accountId: string, name: string) => invoke<void>("delete_container", { accountId, name }),
+  getBlobProperties: (accountId: string, container: string, name: string) =>
+    invoke<BlobProperties>("get_blob_properties", { accountId, container, name }),
+  openBlob: (accountId: string, container: string, blob: BlobEntry, withApp: string | null = null) =>
+    invoke<OpenResult>("open_blob", {
+      accountId,
+      container,
+      blobName: blob.name,
+      size: blob.size,
+      lastModifiedMs: blob.lastModifiedMs,
+      withApp,
+    }),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setCacheDir: (dir: string | null) => invoke<Settings>("set_cache_dir", { dir }),
+  clearCache: () => invoke<Settings>("clear_cache"),
 
   planUpload: (accountId: string, container: string, prefix: string, paths: string[]) =>
     invoke<TransferItem[]>("plan_upload", { accountId, container, prefix, paths }),

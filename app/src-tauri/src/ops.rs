@@ -63,6 +63,18 @@ pub async fn bulk_action(
     Ok(result)
 }
 
+#[tauri::command]
+pub async fn get_blob_properties(
+    state: State<'_, AppState>,
+    account_id: String,
+    container: String,
+    name: String,
+) -> Result<ops::BlobProperties, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    ops::blob_properties(&client, &container, &name).await.map_err(CommandError::storage)
+}
+
 // ---------- rename / folders / containers ----------
 
 /// Plan renaming a blob or folder prefix; reports destinations that exist.

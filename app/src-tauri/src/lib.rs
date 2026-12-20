@@ -1,6 +1,7 @@
 //! Tauri shell: tray icon + main window; all Azure logic lives in azure-blob-core.
 
 mod ops;
+mod settings;
 mod state;
 mod transfers;
 
@@ -32,6 +33,10 @@ pub fn run() {
             let accounts_file = app.path().app_config_dir()?.join("accounts.json");
             app.manage(state::AppState::load(accounts_file)?);
             app.manage(transfers::TransferManager::default());
+            app.manage(settings::SettingsState::load(
+                app.path().app_config_dir()?.join("settings.json"),
+                app.path().app_cache_dir()?.join("Open Files"),
+            ));
 
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -91,6 +96,11 @@ pub fn run() {
             transfers::retry_transfer,
             transfers::clear_finished,
             transfers::list_transfers,
+            transfers::open_blob,
+            settings::get_settings,
+            settings::set_cache_dir,
+            settings::clear_cache,
+            ops::get_blob_properties,
             ops::get_delete_policy,
             ops::bulk_action,
             ops::plan_rename,

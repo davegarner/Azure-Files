@@ -6,10 +6,12 @@
   import BlobBrowser from "$lib/BlobBrowser.svelte";
   import TransferPanel from "$lib/TransferPanel.svelte";
   import PromptDialog from "$lib/PromptDialog.svelte";
+  import SettingsDialog from "$lib/SettingsDialog.svelte";
 
   let accounts = $state<Account[]>([]);
   let selectedId = $state<string | null>(null);
   let showAdd = $state(false);
+  let showSettings = $state(false);
   let loadError = $state("");
 
   let containers = $state<string[] | null>(null);
@@ -136,7 +138,10 @@
         </button>
       {/each}
     </nav>
-    {#if appVersion}<footer class="version">Azure Blob Client v{appVersion}</footer>{/if}
+    <footer class="version">
+      <span>{appVersion ? `Azure Blob Client v${appVersion}` : ""}</span>
+      <button class="gear" title="Settings" aria-label="Settings" onclick={() => (showSettings = true)}>⚙︎</button>
+    </footer>
   </aside>
 
   <main>
@@ -213,6 +218,10 @@
 
 {#if showAdd}
   <AddAccountDialog onadded={added} oncancel={() => (showAdd = false)} />
+{/if}
+
+{#if showSettings}
+  <SettingsDialog onclose={() => (showSettings = false)} />
 {/if}
 
 {#if containerPrompt?.kind === "create"}
@@ -336,11 +345,24 @@
     line-height: 1.6;
   }
   .version {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     margin-top: auto;
-    padding: 8px 16px 10px;
+    padding: 4px 4px 4px 16px;
     font-size: 0.75rem;
     color: var(--muted);
     border-top: 1px solid var(--border);
+  }
+  .gear {
+    background: none;
+    border: none;
+    color: var(--muted);
+    font-size: 1rem;
+    padding: 4px 10px;
+  }
+  .gear:hover {
+    color: var(--text);
   }
   nav {
     overflow-y: auto;

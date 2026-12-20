@@ -259,6 +259,66 @@ pub async fn copy_blob(client: &AccountClient, container: &str, from: &str, to: 
     }
 }
 
+/// What the Properties dialog shows for one blob (Get Blob Properties).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobProperties {
+    pub name: String,
+    /// Blob URL without any query string (never exposes a SAS token).
+    pub url: String,
+    pub size: Option<u64>,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_language: Option<String>,
+    pub content_disposition: Option<String>,
+    pub cache_control: Option<String>,
+    /// Base64, as Azure Storage Explorer and the portal show it.
+    pub content_md5: Option<String>,
+    pub etag: Option<String>,
+    pub created_ms: Option<i64>,
+    pub last_modified_ms: Option<i64>,
+    pub blob_type: Option<String>,
+    pub access_tier: Option<String>,
+    pub access_tier_inferred: Option<bool>,
+    pub lease_state: Option<String>,
+    pub lease_status: Option<String>,
+    pub server_encrypted: Option<bool>,
+    pub version_id: Option<String>,
+    pub metadata: std::collections::BTreeMap<String, String>,
+}
+
+/// Read a blob's system properties and metadata.
+pub async fn blob_properties(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<BlobProperties> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let blob = client.service.blob_container_client(container).blob_client(name);
+    let mut url = blob.url().clone();
+    url.set_query(None);
+    let rsp = blob.get_properties(None).await?;
+    let ms = |t: Option<azure_core::time::OffsetDateTime>| t.map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64);
+    Ok(BlobProperties {
+        name: name.to_string(),
+        url: url.to_string(),
+        size: rsp.content_length()?,
+        content_type: rsp.content_type()?,
+        content_encoding: rsp.content_encoding()?,
+        content_language: rsp.content_language()?,
+        content_disposition: rsp.content_disposition()?,
+        cache_control: rsp.cache_control()?,
+        content_md5: rsp.content_md5()?.map(|b| B64.encode(b)),
+        etag: rsp.etag()?.map(|e| e.to_string()),
+        created_ms: ms(rsp.creation_time()?),
+        last_modified_ms: ms(rsp.last_modified()?),
+        blob_type: rsp.blob_type()?.map(|t| t.to_string()),
+        access_tier: rsp.access_tier()?,
+        access_tier_inferred: rsp.access_tier_inferred()?,
+        lease_state: rsp.lease_state()?.map(|s| s.to_string()),
+        lease_status: rsp.lease_status()?.map(|s| s.to_string()),
+        server_encrypted: rsp.is_server_encrypted()?,
+        version_id: rsp.version_id()?,
+        metadata: rsp.metadata()?.into_iter().collect(),
+    })
+}
+
 /// One blob to move, and whether the destination already exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -2,7 +2,9 @@
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
 v0.1.0 released on Gitea (Mac dmg + Windows msi/setup.exe). v0.1.1 = folder size/count/latest-modified + summary line at top of listing (user confirmed UI 2026-12-11). Remaining: Mac CI runner, optional auto-update, code signing (deferred).
+M7a (Finder-style browser) EDITED, awaiting user test on Mac: click/Cmd-click/Shift-click selection, double-click open via cache, native right-click menu, platform shortcuts, Properties dialog, Settings dialog (cache folder). Uncommitted.
 ## Next
+0. User tests M7a on Mac (and Windows); then commit. M7b = copy/cut/paste within account + Duplicate; M7c = re-upload on save, Quick Look, drag-out.
 1. User: register Gitea Windows runner per docs/CI-RUNNER.md (label windows-latest:host).
 2. v0.1.1: Mac build (on the Mac) + Gitea release if user wants one.
 3. Later: Mac CI runner; code signing when a cert exists; optional auto-update.
@@ -28,6 +30,8 @@ DECISION: Native HNS (ADLS Gen2) support — detect per account (get_account_inf
 DECISION: Installers unsigned "for the moment" (user, 2026-12-11) — SmartScreen warning expected; revisit when a code-signing cert exists.
 DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user approved Svelte.
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
+DECISION: Open = download to cache then tauri_plugin_opener::open_path in Rust (job flag open_after); cache reused when size matches and file mtime >= blob last-modified. Cache root = app_cache_dir/"Open Files", or <user folder>/"Azure Blob Client" so Clear cache never deletes user files. settings.json in app config dir — user asked for configurable cache folder (2026-12-20).
+DECISION: Context menu = native Tauri Menu.popup (JS @tauri-apps/api/menu, core:menu:default already granted); shortcuts handled in BlobBrowser onKeydown, menu accelerators are display hints.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
 ## Facts
 Mac dev machine: repo /Users/david/Repo/Azure-Files; Rust in ~/.cargo (new shells pick it up; else `source ~/.cargo/env`); Node v24.16.0 in ~/.local/node. Dev: cd app && npm run tauri dev. Release: npm run tauri build -- --target universal-apple-darwin -> target/universal-apple-darwin/release/bundle/{macos,dmg}/. macOS config dir: ~/Library/Application Support/com.azureblobclient.desktop/. Unsigned/ad-hoc app: on other Macs, Gatekeeper blocks it on first open (right-click > Open, or `xattr -dr com.apple.quarantine`).

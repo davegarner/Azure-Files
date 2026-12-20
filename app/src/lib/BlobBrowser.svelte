@@ -25,17 +25,43 @@
   import PromptDialog from "./PromptDialog.svelte";
   import PropertiesDialog from "./PropertiesDialog.svelte";
   import { clipboard } from "./clipboard.svelte";
+  import {
+    contentChanged,
+    drag,
+    dropVerdict,
+    endDrag,
+    getPane,
+    nextPane,
+    onContentChanged,
+    registerPane,
+    type DragSource,
+  } from "./workspace.svelte";
 
   let {
     accountId,
     container,
+    paneKey,
+    order = 0,
+    active = true,
+    initialPrefix = "",
     onback,
     onerror,
+    onnavigate,
   }: {
     accountId: string;
     container: string;
+    /** Identifies this pane for drops, F5/F6 and hit-testing. */
+    paneKey: string;
+    /** Position in the layout. */
+    order?: number;
+    /** Only the active pane handles keyboard shortcuts. */
+    active?: boolean;
+    /** Folder to show first (restored layout). */
+    initialPrefix?: string;
     onback: () => void;
     onerror: (e: CommandError) => void;
+    /** The folder shown changed. */
+    onnavigate?: (prefix: string) => void;
   } = $props();
 
   let prefix = $state("");
@@ -130,6 +156,7 @@
         anchor = null;
         cursor = null;
       }
+      if (prefix !== newPrefix) onnavigate?.(newPrefix);
       prefix = newPrefix;
       folders = append ? [...folders, ...page.folders] : page.folders;
       blobs = append ? [...blobs, ...page.blobs] : page.blobs;
@@ -188,16 +215,30 @@
     refreshTimer = setTimeout(refresh, 600);
   }
 
-  // Reload from the root whenever the account or container changes.
+  // Reload from the root whenever the account or container changes (the
+  // first load opens the restored folder).
+  let firstLoad = true;
   $effect(() => {
     accountId;
     container;
     // Only account/container are dependencies; load() reads other state.
     untrack(() => {
       showDeleted = false;
-      load("", false);
+      load(firstLoad ? initialPrefix : "", false);
+      firstLoad = false;
     });
   });
+
+  /** Another pane (or this one) changed this container: refresh soon. */
+  function scheduleRefresh() {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, 150);
+  }
+
+  /** Report a change so every pane showing the container refreshes. */
+  function changed(...containers: string[]) {
+    for (const c of new Set(containers)) contentChanged(accountId, c);
+  }
 
   // Delete policy is per account.
   $effect(() => {
@@ -241,7 +282,7 @@
       const skipped = plan.length - items.length;
       notice = `Renamed ${r.succeeded} item${r.succeeded === 1 ? "" : "s"}${skipped ? `, ${skipped} skipped` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
       if (r.failed.length) error = r.failed.slice(0, 5).map((f) => `${f.name}: ${f.error}`).join("\n");
-      refresh();
+      changed(container);
     } catch (e) {
       const err = toError(e);
       if (err.code === "sign_in_required") onerror(err);
@@ -255,6 +296,7 @@
     try {
       const created = await api.createFolder(accountId, container, prefix, name);
       prompt = null;
+      changed(container);
       await load(created, false);
     } catch (e) {
       return toError(e).message;
@@ -291,7 +333,7 @@
           .join("\n");
       }
       notice = parts.join(", ") + ".";
-      refresh();
+      changed(container);
     } catch (e) {
       const err = toError(e);
       if (err.code === "sign_in_required") onerror(err);
@@ -382,9 +424,8 @@
 
   // ---------- upload ----------
 
-  function uploadPaths(paths: string[]) {
+  function uploadPaths(paths: string[], target = prefix) {
     if (paths.length === 0) return;
-    const target = prefix;
     run("upload", () => api.planUpload(accountId, container, target, paths));
   }
 
@@ -439,6 +480,7 @@
   }
 
   function rowClick(e: MouseEvent, it: Item) {
+    if (suppressClick) return;
     if ((e.target as HTMLElement).closest("input, button")) return; // checkbox / link
     if (!selectable(it)) return;
     if (e.shiftKey) rangeTo(it);
@@ -534,12 +576,91 @@
   /** A drag from this window is in progress: its drop isn't an upload. */
   let draggingOut = false;
 
-  async function rowDragStart(e: DragEvent, it: Item) {
-    e.preventDefault(); // replaced by a native drag of real files
-    if (it.kind !== "file" || it.blob.deleted || showDeleted) return;
+  // Pointer-driven drags: plain drag moves/copies inside the app (onto a
+  // pane, folder row or breadcrumb); Option/Alt-drag hands real files to
+  // Finder/Explorer. (HTML5 drag-and-drop can't be used: Tauri's own file
+  // drop handling disables it inside the window on Windows.)
+  const DRAG_THRESHOLD = 5;
+  let press: { x: number; y: number; it: Item } | null = null;
+  /** The click that ends a drag must not change the selection. */
+  let suppressClick = false;
+
+  function rowPointerDown(e: PointerEvent, it: Item) {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("input, button")) return;
+    if (showDeleted || !selectable(it) || (it.kind === "file" && it.blob.deleted)) return;
+    press = { x: e.clientX, y: e.clientY, it };
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    if (drag.src?.paneKey === paneKey) {
+      trackDrag(e);
+      return;
+    }
+    if (!press || drag.src) return;
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < DRAG_THRESHOLD) return;
+    const it = press.it;
+    press = null;
     if (!isSel(it)) selectOnly(it);
+    suppressClick = true;
+    if (e.altKey) {
+      startDragOut();
+      return;
+    }
+    drag.src = {
+      paneKey,
+      accountId,
+      container,
+      blobs: selectedBlobs.map((b) => b.name),
+      folders: [...selFolders],
+    } satisfies DragSource;
+    trackDrag(e);
+  }
+
+  /** Work out the drop target under the cursor and what a drop would do. */
+  function trackDrag(e: PointerEvent | KeyboardEvent) {
+    const src = drag.src;
+    if (!src) return;
+    if ("clientX" in e) {
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+    }
+    const el = document.elementFromPoint(drag.x, drag.y) as HTMLElement | null;
+    const paneEl = el?.closest<HTMLElement>("[data-pane]");
+    const pane = paneEl?.dataset.pane ? getPane(paneEl.dataset.pane) : undefined;
+    const loc = pane?.location() ?? null;
+    const prefixAttr = el?.closest<HTMLElement>("[data-drop-prefix]")?.dataset.dropPrefix;
+    const destPrefix = prefixAttr ?? loc?.prefix ?? "";
+    const mods = { altKey: e.altKey, metaKey: e.metaKey, shiftKey: e.shiftKey };
+    const v = dropVerdict(src, loc, destPrefix, mods);
+    drag.mode = v.mode;
+    drag.reason = pane
+      ? v.reason
+      : paneEl
+        ? "Open a container in this pane to drop here."
+        : "Drop on a pane, folder or breadcrumb.";
+    drag.target = pane && !drag.reason ? { paneKey: pane.key, prefix: destPrefix } : null;
+  }
+
+  /** Highlight for the folder an in-app drag would drop into. */
+  const isDropOver = (p: string) => drag.target?.paneKey === paneKey && drag.target.prefix === p;
+
+  function onPointerUp() {
+    press = null;
+    if (drag.src?.paneKey !== paneKey) return;
+    const src = drag.src;
+    const target = drag.target;
+    const mode = drag.mode;
+    endDrag();
+    setTimeout(() => (suppressClick = false), 0);
+    if (target) getPane(target.paneKey)?.drop(src, target.prefix, mode);
+  }
+
+  async function startDragOut() {
     const files = selectedBlobs;
-    if (files.length === 0) return;
+    if (files.length === 0) {
+      notice = "Only files can be dragged out; use Download for folders.";
+      return;
+    }
     error = "";
     notice = selFolders.size > 0 ? "Folders can't be dragged out yet; use Download for them." : "";
     draggingOut = true;
@@ -603,14 +724,20 @@
     else error = err.message;
   }
 
-  /** Plan, confirm conflicts, then copy or move items into the current folder. */
-  async function pasteItems(srcContainer: string, srcBlobs: string[], srcFolders: string[], mode: PasteMode) {
+  /** Plan, confirm conflicts, then copy or move items into `destPrefix`. */
+  async function pasteItems(
+    srcContainer: string,
+    srcBlobs: string[],
+    srcFolders: string[],
+    mode: PasteMode,
+    destPrefix = prefix,
+  ) {
     error = "";
     notice = "";
     planning = true;
     let plan;
     try {
-      plan = await api.planPaste(accountId, srcContainer, srcBlobs, srcFolders, container, prefix, mode);
+      plan = await api.planPaste(accountId, srcContainer, srcBlobs, srcFolders, container, destPrefix, mode);
     } catch (e) {
       failWith(e);
       return false;
@@ -629,7 +756,7 @@
       const skipped = plan.length - items.length;
       notice = `${mode === "move" ? "Moved" : "Copied"} ${plural(r.succeeded, "item")}${skipped ? `, ${skipped} skipped` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
       if (r.failed.length) error = r.failed.slice(0, 5).map((f) => `${f.name}: ${f.error}`).join("\n");
-      refresh();
+      changed(container, srcContainer);
       return r.failed.length === 0;
     } catch (e) {
       failWith(e);
@@ -772,7 +899,33 @@
 
   // ---------- keyboard ----------
 
+  /** F5 / F6: copy or move the selection to the next pane's folder. */
+  function sendToNextPane(mode: PasteMode) {
+    if (!canClip) return;
+    const target = nextPane(paneKey);
+    const loc = target?.location();
+    if (!target || !loc) {
+      error = "Open a container in another pane first.";
+      return;
+    }
+    const src: DragSource = { paneKey, accountId, container, blobs: selectedBlobs.map((b) => b.name), folders: [...selFolders] };
+    const v = dropVerdict(src, loc, loc.prefix, { altKey: mode === "copy", metaKey: mode === "move", shiftKey: false });
+    if (v.reason) {
+      error = v.reason;
+      return;
+    }
+    target.drop(src, loc.prefix, mode);
+  }
+
   function onKeydown(e: KeyboardEvent) {
+    // Escape cancels a drag; modifier changes update what it would do.
+    if (drag.src?.paneKey === paneKey) {
+      if (e.key === "Escape") endDrag();
+      else trackDrag(e);
+      e.preventDefault();
+      return;
+    }
+    if (!active) return;
     // Leave keys alone while a dialog is open or a text field has focus.
     if (document.querySelector(".backdrop")) return;
     const t = e.target as HTMLElement;
@@ -782,7 +935,9 @@
     const k = e.key;
     let handled = true;
     // e.code for letters: Option changes e.key on macOS (Option+V is "√").
-    if (mod && e.code === "KeyC" && !e.altKey) copySelection("copy");
+    if (k === "F5" && !mod) sendToNextPane("copy");
+    else if (k === "F6" && !mod) sendToNextPane("move");
+    else if (mod && e.code === "KeyC" && !e.altKey) copySelection("copy");
     else if (mod && e.code === "KeyX" && !e.altKey) copySelection("move");
     else if (mod && e.code === "KeyV") paste(isMac && e.altKey);
     else if (isMac && mod && e.code === "KeyD") duplicate();
@@ -807,9 +962,36 @@
 
   // ---------- drag and drop ----------
 
+  /** Folder under a Finder/Explorer drop, if it is over this pane. */
+  let uploadTarget = $state<string | null>(null);
+
+  function dropTargetAt(pos: { x: number; y: number }): string | null {
+    // Tauri reports physical pixels; the DOM works in CSS pixels. Try both,
+    // and if neither lands on a pane, the active pane takes the drop.
+    for (const scale of [devicePixelRatio, 1]) {
+      const el = document.elementFromPoint(pos.x / scale, pos.y / scale) as HTMLElement | null;
+      const pane = el?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
+      if (!el || !pane) continue;
+      if (pane !== paneKey) return null;
+      return el.closest<HTMLElement>("[data-drop-prefix]")?.dataset.dropPrefix ?? prefix;
+    }
+    return active ? prefix : null;
+  }
+
   let unlistenDrop: (() => void) | null = null;
   let unlistenDragOut: (() => void) | null = null;
+  let unregister: (() => void) | null = null;
+  let unsubscribe: (() => void) | null = null;
   onMount(async () => {
+    unregister = registerPane({
+      key: paneKey,
+      order: () => order,
+      location: () => ({ accountId, container, prefix }),
+      drop: (src, destPrefix, mode) => pasteItems(src.container, src.blobs, src.folders, mode, destPrefix),
+    });
+    unsubscribe = onContentChanged((a, c) => {
+      if (a === accountId && c === container) scheduleRefresh();
+    });
     unlistenDragOut = await api.onDragOutEnded(() => {
       draggingOut = false;
       dragging = false;
@@ -818,15 +1000,24 @@
       // Our own files dragged out (and maybe back over the window) aren't uploads.
       if (draggingOut) return;
       const p = e.payload;
-      if (p.type === "enter" || p.type === "over") dragging = true;
-      else if (p.type === "leave") dragging = false;
-      else if (p.type === "drop") {
+      if (p.type === "enter" || p.type === "over") {
+        uploadTarget = dropTargetAt(p.position);
+        dragging = uploadTarget !== null;
+      } else if (p.type === "leave") {
         dragging = false;
-        uploadPaths(p.paths);
+        uploadTarget = null;
+      } else if (p.type === "drop") {
+        const target = dropTargetAt(p.position);
+        dragging = false;
+        uploadTarget = null;
+        if (target !== null) uploadPaths(p.paths, target);
       }
     });
   });
   onDestroy(() => {
+    unregister?.();
+    unsubscribe?.();
+    if (drag.src?.paneKey === paneKey) endDrag();
     unlistenDrop?.();
     unlistenDragOut?.();
     if (refreshTimer) clearTimeout(refreshTimer);
@@ -834,15 +1025,18 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onkeyup={(e) => drag.src?.paneKey === paneKey && trackDrag(e)}
+  onpointermove={onPointerMove} onpointerup={onPointerUp} />
 
 <nav class="crumbs" aria-label="Path">
   <button class="link" onclick={onback}>Containers</button>
   <span class="sep">/</span>
-  <button class="link" onclick={() => load("", false)} disabled={prefix === ""}>{container}</button>
+  <button class="link" onclick={() => load("", false)} disabled={prefix === ""} data-drop-prefix=""
+    class:drop-over={isDropOver("")}>{container}</button>
   {#each crumbs as c}
     <span class="sep">/</span>
-    <button class="link" onclick={() => load(c.prefix, false)} disabled={c.prefix === prefix}>{c.name}</button>
+    <button class="link" onclick={() => load(c.prefix, false)} disabled={c.prefix === prefix} data-drop-prefix={c.prefix}
+      class:drop-over={isDropOver(c.prefix)}>{c.name}</button>
   {/each}
 </nav>
 
@@ -893,9 +1087,10 @@
   {/if}
 </div>
 
-<div class="drop" class:dragging role="presentation" oncontextmenu={backgroundContextMenu}>
+<div class="drop" class:dragging class:drop-over={isDropOver(prefix)} role="presentation"
+  oncontextmenu={backgroundContextMenu} data-drop-prefix={prefix}>
   {#if dragging}
-    <div class="drop-hint">Drop to upload to <strong>{container}/{prefix}</strong></div>
+    <div class="drop-hint">Drop to upload to <strong>{container}/{uploadTarget ?? prefix}</strong></div>
   {/if}
   <table>
     <thead>
@@ -906,22 +1101,23 @@
         </th>
         <th class="name">Name</th>
         <th class="num">Size</th>
-        <th>Modified</th>
-        <th>Type</th>
-        <th>Tier</th>
+        <th class="col-mod">Modified</th>
+        <th class="col-type">Type</th>
+        <th class="col-tier">Tier</th>
       </tr>
     </thead>
     <tbody>
       {#if prefix !== ""}
-        <tr class="row folder">
+        <tr class="row folder" data-drop-prefix={parentPrefix} class:drop-over={isDropOver(parentPrefix)}>
           <td class="check"></td>
           <td class="name"><button class="link" onclick={() => load(parentPrefix, false)}>⬑ ..</button></td>
-          <td></td><td></td><td></td><td></td>
+          <td></td><td class="col-mod"></td><td class="col-type"></td><td class="col-tier"></td>
         </tr>
       {/if}
       {#each folders as f (f)}
         {@const it: Item = { kind: "folder", key: f }}
         <tr class="row folder" class:selected={selFolders.has(f)} class:cut={cutKeys.has(f)} data-key={f}
+          data-drop-prefix={f} class:drop-over={isDropOver(f)} onpointerdown={(e) => rowPointerDown(e, it)}
           onclick={(e) => rowClick(e, it)} ondblclick={(e) => rowDblClick(e, it)} oncontextmenu={(e) => rowContextMenu(e, it)}>
           <td class="check">
             <input type="checkbox" aria-label={`Select folder ${leaf(f)}`} checked={selFolders.has(f)}
@@ -930,26 +1126,26 @@
           <td class="name" title={f}>📁 <span class="fname">{leaf(f)}</span></td>
           {#if folderStats[f] === undefined}
             <td class="num muted">…</td>
-            <td></td>
-            <td class="muted">Folder</td>
+            <td class="col-mod"></td>
+            <td class="muted col-type">Folder</td>
           {:else if folderStats[f] === "error"}
             <td class="num muted" title="Couldn't read this folder's size">—</td>
-            <td></td>
-            <td class="muted">Folder</td>
+            <td class="col-mod"></td>
+            <td class="muted col-type">Folder</td>
           {:else}
             {@const s = folderStats[f] as FolderStats}
             {@const more = s.truncated ? "≥ " : ""}
             <td class="num" title={s.truncated ? "Stopped counting at 100,000 files" : ""}>{more}{formatSize(s.bytes)}</td>
-            <td>{s.lastModifiedMs != null ? dateFmt.format(new Date(s.lastModifiedMs)) : ""}</td>
-            <td class="muted">Folder · {more}{plural(s.files, "file")}</td>
+            <td class="col-mod">{s.lastModifiedMs != null ? dateFmt.format(new Date(s.lastModifiedMs)) : ""}</td>
+            <td class="muted col-type">Folder · {more}{plural(s.files, "file")}</td>
           {/if}
-          <td></td>
+          <td class="col-tier"></td>
         </tr>
       {/each}
       {#each blobs as b (b.name + (b.deleted ? "#deleted" : ""))}
         {@const it: Item = { kind: "file", key: b.name, blob: b }}
         <tr class="row" class:selected={selFiles.has(b.name)} class:deleted={b.deleted} class:cut={!b.deleted && cutKeys.has(b.name)}
-          data-key={b.name} draggable={!b.deleted && !showDeleted} ondragstart={(e) => rowDragStart(e, it)}
+          data-key={b.name} onpointerdown={(e) => rowPointerDown(e, it)}
           onclick={(e) => rowClick(e, it)} ondblclick={(e) => rowDblClick(e, it)} oncontextmenu={(e) => rowContextMenu(e, it)}>
           <td class="check">
             <input type="checkbox" aria-label={`Select ${leaf(b.name)}`} checked={selFiles.has(b.name)}
@@ -958,15 +1154,15 @@
           </td>
           <td class="name" title={b.name}>{b.isDirectory ? "📁" : "📄"} <span class="fname">{leaf(b.name)}</span></td>
           <td class="num">{b.isDirectory ? "" : formatSize(b.size)}</td>
-          <td>
+          <td class="col-mod">
             {#if b.deleted}
               <span class="deleted-tag">Deleted{b.remainingRetentionDays != null ? ` · ${b.remainingRetentionDays} day${b.remainingRetentionDays === 1 ? "" : "s"} left` : ""}</span>
             {:else}
               {b.lastModifiedMs != null ? dateFmt.format(new Date(b.lastModifiedMs)) : ""}
             {/if}
           </td>
-          <td class="muted">{b.contentType ?? ""}</td>
-          <td class="muted">{b.accessTier ?? ""}</td>
+          <td class="muted col-type">{b.contentType ?? ""}</td>
+          <td class="muted col-tier">{b.accessTier ?? ""}</td>
         </tr>
       {/each}
       {#if !loading && folders.length === 0 && blobs.length === 0 && !error}
@@ -1149,6 +1345,28 @@
   }
   .row.cut td:not(.check) {
     opacity: 0.45;
+  }
+  tr.drop-over,
+  .link.drop-over {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .drop.drop-over {
+    outline: 2px dashed var(--accent);
+    outline-offset: 2px;
+  }
+  /* Narrow panes (see Pane.svelte's container) drop the less important columns. */
+  @container pane (max-width: 720px) {
+    .col-type,
+    .col-tier {
+      display: none;
+    }
+  }
+  @container pane (max-width: 460px) {
+    .col-mod {
+      display: none;
+    }
   }
   .num {
     text-align: right;

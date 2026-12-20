@@ -1,70 +1,82 @@
 <script lang="ts">
+  // Workspace: 1–4 panes (layout presets), each with its own account,
+  // container and folder; shared transfer panel; layout saved across restarts.
   import { onMount } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
-  import { api, toError, type Account, type CommandError } from "$lib/api";
+  import { api, toError, type Account, type ChangedFile } from "$lib/api";
   import AddAccountDialog from "$lib/AddAccountDialog.svelte";
-  import BlobBrowser from "$lib/BlobBrowser.svelte";
+  import Pane from "$lib/Pane.svelte";
   import TransferPanel from "$lib/TransferPanel.svelte";
-  import PromptDialog from "$lib/PromptDialog.svelte";
   import SettingsDialog from "$lib/SettingsDialog.svelte";
   import SaveBackDialog from "$lib/SaveBackDialog.svelte";
-  import type { ChangedFile } from "$lib/api";
+  import { drag, getPane } from "$lib/workspace.svelte";
+
+  type Layout = 1 | 2 | 3 | 4;
+  interface PaneState {
+    accountId: string | null;
+    container: string | null;
+    prefix: string;
+  }
+  const MAX_PANES = 4;
+  const STORAGE_KEY = "workspace.v1";
+  const LAYOUTS: { n: Layout; icon: string; title: string }[] = [
+    { n: 1, icon: "▢", title: "One pane" },
+    { n: 2, icon: "◫", title: "Two panes side by side" },
+    { n: 3, icon: "⫼", title: "Three columns" },
+    { n: 4, icon: "⊞", title: "Four panes (2 × 2)" },
+  ];
+
+  const emptyPane = (): PaneState => ({ accountId: null, container: null, prefix: "" });
+
+  /** Saved layout, or defaults when missing/unreadable. */
+  function loadWorkspace(): { layout: Layout; active: number; panes: PaneState[] } {
+    const fallback = { layout: 1 as Layout, active: 0, panes: Array.from({ length: MAX_PANES }, emptyPane) };
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return fallback;
+      const s = JSON.parse(raw);
+      const layout = [1, 2, 3, 4].includes(s.layout) ? (s.layout as Layout) : 1;
+      const panes: PaneState[] = Array.from({ length: MAX_PANES }, (_, i) => {
+        const p = s.panes?.[i];
+        return {
+          accountId: typeof p?.accountId === "string" ? p.accountId : null,
+          container: typeof p?.container === "string" ? p.container : null,
+          prefix: typeof p?.prefix === "string" ? p.prefix : "",
+        };
+      });
+      const active = Number.isInteger(s.active) && s.active >= 0 && s.active < layout ? s.active : 0;
+      return { layout, active, panes };
+    } catch {
+      return fallback;
+    }
+  }
+
+  const saved0 = loadWorkspace();
+  let layout = $state<Layout>(saved0.layout);
+  let active = $state(saved0.active);
+  let panes = $state<PaneState[]>(saved0.panes);
+
+  $effect(() => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ layout, active, panes }));
+  });
 
   let accounts = $state<Account[]>([]);
-  let selectedId = $state<string | null>(null);
+  let accountsLoaded = $state(false);
+  let loadError = $state("");
   let showAdd = $state(false);
   let showSettings = $state(false);
-  let loadError = $state("");
-
-  let containers = $state<string[] | null>(null);
-  let listing = $state(false);
-  let listError = $state<CommandError | null>(null);
-  let signingIn = $state(false);
-  let confirmRemove = $state(false);
-  let openContainer = $state<string | null>(null);
-  let browser = $state<ReturnType<typeof BlobBrowser> | null>(null);
-
-  let containerPrompt = $state<{ kind: "create" } | { kind: "delete"; name: string } | null>(null);
-  let containerNotice = $state("");
-
-  async function createContainer(name: string): Promise<string | void> {
-    if (!selectedId) return;
-    try {
-      await api.createContainer(selectedId, name);
-    } catch (e) {
-      return toError(e).message;
-    }
-    containerPrompt = null;
-    containerNotice = `Created container ${name}.`;
-    await refresh();
-  }
-
-  async function deleteContainer(): Promise<string | void> {
-    if (!selectedId || containerPrompt?.kind !== "delete") return;
-    const name = containerPrompt.name;
-    try {
-      await api.deleteContainer(selectedId, name);
-    } catch (e) {
-      return toError(e).message;
-    }
-    containerPrompt = null;
-    containerNotice = `Deleted container ${name}.`;
-    await refresh();
-  }
-
-  const selected = $derived(accounts.find((a) => a.id === selectedId) ?? null);
-
   let appVersion = $state("");
+  let paneRefs = $state<(ReturnType<typeof Pane> | null)[]>([]);
 
   // Opened files that were saved, waiting for "Upload changes?" (one per file).
-  let saved = $state<ChangedFile[]>([]);
+  let savedFiles = $state<ChangedFile[]>([]);
 
   onMount(() => {
     const unlisten = api.onOpenedFileChanged((f) => {
       // Saved again while waiting: update it in place.
-      saved = saved.some((s) => s.localPath === f.localPath)
-        ? saved.map((s) => (s.localPath === f.localPath ? f : s))
-        : [...saved, f];
+      savedFiles = savedFiles.some((s) => s.localPath === f.localPath)
+        ? savedFiles.map((s) => (s.localPath === f.localPath ? f : s))
+        : [...savedFiles, f];
     });
     return () => {
       unlisten.then((u) => u());
@@ -75,163 +87,129 @@
     getVersion().then((v) => (appVersion = v), () => {});
     try {
       accounts = await api.listAccounts();
-      if (accounts.length > 0) select(accounts[0].id);
     } catch (e) {
       loadError = toError(e).message;
+    } finally {
+      accountsLoaded = true;
     }
   });
 
-  async function select(id: string) {
-    selectedId = id;
-    confirmRemove = false;
-    openContainer = null;
-    await refresh();
+  function updatePane(i: number, change: Partial<PaneState>) {
+    panes[i] = { ...panes[i], ...change };
   }
 
-  async function refresh() {
-    if (!selectedId) return;
-    const id = selectedId;
-    listing = true;
-    listError = null;
-    containers = null;
-    try {
-      const names = await api.listContainers(id);
-      if (selectedId === id) containers = names; // ignore stale responses
-    } catch (e) {
-      if (selectedId === id) listError = toError(e);
-    } finally {
-      if (selectedId === id) listing = false;
-    }
+  function setLayout(n: Layout) {
+    layout = n;
+    if (active >= n) active = n - 1;
   }
 
-  async function signIn() {
-    if (!selectedId) return;
-    signingIn = true;
-    try {
-      await api.signIn(selectedId);
-      await refresh();
-    } catch (e) {
-      listError = toError(e);
-    } finally {
-      signingIn = false;
-    }
-  }
-
-  async function remove() {
-    if (!selectedId) return;
-    const id = selectedId;
-    try {
-      await api.removeAccount(id);
-      accounts = accounts.filter((a) => a.id !== id);
-      selectedId = null;
-      containers = null;
-      listError = null;
-      confirmRemove = false;
-      if (accounts.length > 0) select(accounts[0].id);
-    } catch (e) {
-      listError = toError(e);
-    }
+  /** Close pane `i`: the panes after it move up one place. */
+  function closePane(i: number) {
+    if (layout === 1) return;
+    panes = [...panes.slice(0, i), ...panes.slice(i + 1), emptyPane()];
+    setLayout((layout - 1) as Layout);
+    if (active > i) active--;
   }
 
   function added(a: Account) {
     showAdd = false;
     accounts = [...accounts, a];
-    select(a.id);
+    updatePane(active, { accountId: a.id, container: null, prefix: "" });
   }
+
+  /** Remove an account everywhere; returns an error message on failure. */
+  async function removeAccount(id: string): Promise<string | void> {
+    try {
+      await api.removeAccount(id);
+    } catch (e) {
+      return toError(e).message;
+    }
+    accounts = accounts.filter((a) => a.id !== id);
+    panes = panes.map((p) => (p.accountId === id ? emptyPane() : p));
+  }
+
+  function onKeydown(e: KeyboardEvent) {
+    // Tab / Shift+Tab moves between panes (not inside dialogs or text fields).
+    if (e.key !== "Tab" || layout === 1 || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (document.querySelector(".backdrop")) return;
+    const t = e.target as HTMLElement;
+    if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") return;
+    e.preventDefault();
+    active = (active + (e.shiftKey ? layout - 1 : 1)) % layout;
+  }
+
+  // Label that follows the cursor during an in-app drag.
+  const dragLabel = $derived.by(() => {
+    if (!drag.src) return "";
+    if (drag.reason) return drag.reason;
+    const n = drag.src.blobs.length + drag.src.folders.length;
+    const what = `${n} item${n === 1 ? "" : "s"}`;
+    const loc = drag.target ? getPane(drag.target.paneKey)?.location() : null;
+    const where = loc ? `${loc.container}/${drag.target?.prefix ?? ""}` : "";
+    return `${drag.mode === "move" ? "Move" : "Copy"} ${what} to ${where}`;
+  });
 </script>
 
-<div class="layout">
-  <aside>
-    <header>
-      <span class="title">Accounts</span>
-      <button class="icon" title="Add account" aria-label="Add account" onclick={() => (showAdd = true)}>+</button>
-    </header>
-    {#if loadError}<p class="error small">{loadError}</p>{/if}
-    <nav>
-      {#each accounts as a (a.id)}
-        <button class="account" class:selected={a.id === selectedId} onclick={() => select(a.id)}>
-          <span class="name">{a.displayName}</span>
-          <span class="meta">{a.accountName} · {a.authType === "entra" ? "Entra ID" : "Key"}</span>
-        </button>
-      {/each}
-    </nav>
-    <footer class="version">
-      <span>{appVersion ? `Azure Blob Client v${appVersion}` : ""}</span>
-      <button class="gear" title="Settings" aria-label="Settings" onclick={() => (showSettings = true)}>⚙︎</button>
-    </footer>
-  </aside>
+<svelte:window onkeydown={onKeydown} />
+
+<div class="layout" class:drag-copy={drag.src && drag.target && drag.mode === "copy"}
+  class:drag-move={drag.src && drag.target && drag.mode === "move"} class:drag-none={drag.src && !drag.target}>
+  <header class="toolbar">
+    <span class="title">Azure Blob Client</span>
+    {#if appVersion}<span class="version">v{appVersion}</span>{/if}
+    <span class="spacer"></span>
+    {#if accounts.length > 0}
+      <div class="layouts" role="group" aria-label="Layout">
+        {#each LAYOUTS as l (l.n)}
+          <button class="layout-btn" class:on={layout === l.n} title={l.title} aria-label={l.title}
+            aria-pressed={layout === l.n} onclick={() => setLayout(l.n)}>{l.icon}</button>
+        {/each}
+      </div>
+    {/if}
+    <button class="secondary" onclick={() => (showAdd = true)}>Add account</button>
+    <button class="gear" title="Settings" aria-label="Settings" onclick={() => (showSettings = true)}>⚙︎</button>
+  </header>
 
   <main>
-    {#if !selected}
+    {#if loadError}<p class="error">{loadError}</p>{/if}
+    {#if accountsLoaded && accounts.length === 0}
       <div class="empty">
         <h1>Azure Blob Client</h1>
         <p>Add a storage account to get started.</p>
         <button onclick={() => (showAdd = true)}>Add account</button>
       </div>
-    {:else}
-      <header class="toolbar">
-        <div>
-          <h1>{selected.displayName}</h1>
-          <span class="meta">{selected.accountName}.blob.core.windows.net ·
-            {selected.authType === "entra" ? "Microsoft Entra ID" : "Account key / connection string"}</span>
-        </div>
-        <div class="tools">
-          <button class="secondary" onclick={() => (openContainer && browser ? browser.refresh() : refresh())}
-            disabled={listing}>Refresh</button>
-          {#if confirmRemove}
-            <span class="confirm">Remove this account?</span>
-            <button class="danger" onclick={remove}>Remove</button>
-            <button class="secondary" onclick={() => (confirmRemove = false)}>Cancel</button>
-          {:else}
-            <button class="secondary" onclick={() => (confirmRemove = true)}>Remove…</button>
-          {/if}
-        </div>
-      </header>
-
-      <section>
-        {#if listing}
-          <p class="muted">Loading containers…</p>
-        {:else if listError?.code === "sign_in_required"}
-          <div class="notice">
-            <p>Sign-in required. {listError.message}</p>
-            <button onclick={signIn} disabled={signingIn}>{signingIn ? "Waiting for sign-in…" : "Sign in"}</button>
-          </div>
-        {:else if listError}
-          <p class="error">{listError.message}</p>
-        {:else if openContainer}
-          <BlobBrowser
-            bind:this={browser}
-            accountId={selected.id}
-            container={openContainer}
-            onback={() => (openContainer = null)}
-            onerror={(e) => {
-              openContainer = null;
-              listError = e;
-            }}
+    {:else if accountsLoaded}
+      <div class="panes n{layout}">
+        {#each panes.slice(0, layout) as p, i (i)}
+          <Pane
+            bind:this={paneRefs[i]}
+            paneKey={`p${i}`}
+            order={i}
+            {accounts}
+            active={i === active}
+            showClose={layout > 1}
+            accountId={p.accountId}
+            container={p.container}
+            prefix={p.prefix}
+            onchange={(c) => updatePane(i, c)}
+            onactivate={() => (active = i)}
+            onremoveaccount={removeAccount}
+            onclose={() => closePane(i)}
           />
-        {:else if containers}
-          <div class="list-head">
-            <h2>{containers.length} container{containers.length === 1 ? "" : "s"}</h2>
-            <button class="secondary" onclick={() => (containerPrompt = { kind: "create" })}>New container</button>
-          </div>
-          {#if containerNotice}<p class="muted">{containerNotice}</p>{/if}
-          <ul class="list">
-            {#each containers as c}
-              <li class="container-row">
-                <button class="row-link" onclick={() => (openContainer = c)}>🗄️ {c}</button>
-                <button class="icon-btn" title={`Delete container ${c}`} aria-label={`Delete container ${c}`}
-                  onclick={() => (containerPrompt = { kind: "delete", name: c })}>🗑</button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </section>
+        {/each}
+      </div>
     {/if}
   </main>
   <div class="transfers">
-    <TransferPanel oncompleted={(t) => browser?.transferCompleted(t)} />
+    <TransferPanel oncompleted={(t) => paneRefs.forEach((r) => r?.transferCompleted(t))} />
   </div>
 </div>
+
+{#if drag.src}
+  <div class="drag-label" class:blocked={!drag.target} style:left={`${drag.x + 14}px`} style:top={`${drag.y + 12}px`}>
+    {dragLabel}
+  </div>
+{/if}
 
 {#if showAdd}
   <AddAccountDialog onadded={added} oncancel={() => (showAdd = false)} />
@@ -241,33 +219,10 @@
   <SettingsDialog onclose={() => (showSettings = false)} />
 {/if}
 
-{#if saved.length > 0}
-  {#key saved[0].localPath + saved[0].size}
-    <SaveBackDialog file={saved[0]} remaining={saved.length - 1} ondone={() => (saved = saved.slice(1))} />
+{#if savedFiles.length > 0}
+  {#key savedFiles[0].localPath + savedFiles[0].size}
+    <SaveBackDialog file={savedFiles[0]} remaining={savedFiles.length - 1} ondone={() => (savedFiles = savedFiles.slice(1))} />
   {/key}
-{/if}
-
-{#if containerPrompt?.kind === "create"}
-  <PromptDialog
-    title="New container"
-    label="Container name"
-    placeholder="e.g. backups-2026"
-    confirmText="Create"
-    hint="3–63 characters: lowercase letters, digits and single hyphens; must start and end with a letter or digit."
-    onsubmit={createContainer}
-    oncancel={() => (containerPrompt = null)}
-  />
-{:else if containerPrompt?.kind === "delete"}
-  <PromptDialog
-    title={`Delete container ${containerPrompt.name}?`}
-    label={`Type ${containerPrompt.name} to confirm`}
-    confirmText="Delete container"
-    danger
-    mustEqual={containerPrompt.name}
-    hint="Deletes the container and every blob in it. Containers are not covered by blob soft delete unless container soft delete is enabled on the account."
-    onsubmit={deleteContainer}
-    oncancel={() => (containerPrompt = null)}
-  />
 {/if}
 
 <style>
@@ -333,185 +288,131 @@
 
   .layout {
     display: grid;
-    grid-template-columns: 240px 1fr;
-    grid-template-rows: 1fr auto;
+    grid-template-rows: auto 1fr auto;
     height: 100vh;
   }
-  .transfers {
-    grid-column: 2;
-    min-width: 0;
+  .layout.drag-copy,
+  .layout.drag-move,
+  .layout.drag-none {
+    user-select: none;
+    -webkit-user-select: none;
   }
-  aside {
-    grid-row: 1 / span 2;
-    background: var(--sidebar);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
+  .layout.drag-copy,
+  .layout.drag-copy :global(*) {
+    cursor: copy !important;
   }
-  aside header {
+  .layout.drag-move,
+  .layout.drag-move :global(*) {
+    cursor: grabbing !important;
+  }
+  .layout.drag-none,
+  .layout.drag-none :global(*) {
+    cursor: not-allowed !important;
+  }
+  .toolbar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    padding: 12px 12px 8px 16px;
+    gap: 8px;
+    padding: 6px 12px;
+    background: var(--sidebar);
+    border-bottom: 1px solid var(--border);
   }
   .title {
     font-weight: 600;
-    color: var(--muted);
-    text-transform: uppercase;
-    font-size: 0.75rem;
-    letter-spacing: 0.05em;
-  }
-  .icon {
-    padding: 0 9px;
-    font-size: 1.1rem;
-    line-height: 1.6;
   }
   .version {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: auto;
-    padding: 4px 4px 4px 16px;
-    font-size: 0.75rem;
     color: var(--muted);
-    border-top: 1px solid var(--border);
+    font-size: 0.8rem;
+  }
+  .spacer {
+    flex: 1;
+  }
+  .layouts {
+    display: flex;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .layout-btn {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-radius: 0;
+    padding: 3px 10px;
+    font-size: 1rem;
+  }
+  .layout-btn.on {
+    background: var(--accent);
+    color: #fff;
   }
   .gear {
     background: none;
     border: none;
     color: var(--muted);
     font-size: 1rem;
-    padding: 4px 10px;
+    padding: 4px 8px;
   }
   .gear:hover {
     color: var(--text);
   }
-  nav {
-    overflow-y: auto;
-    padding: 0 8px 8px;
-  }
-  .account {
+  main {
+    min-height: 0;
+    padding: 8px;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    width: 100%;
-    text-align: left;
-    background: transparent;
-    border: 1px solid transparent;
-    color: var(--text);
-    padding: 8px 10px;
-    margin-bottom: 2px;
   }
-  .account:hover {
-    background: var(--panel);
-  }
-  .account.selected {
-    background: var(--panel);
-    border-color: var(--border);
-  }
-  .name {
-    font-weight: 500;
-  }
-  .meta,
-  .muted {
-    color: var(--muted);
-    font-size: 0.85rem;
-  }
-  main {
-    overflow-y: auto;
+  .panes {
+    flex: 1;
     min-height: 0;
-    padding: 20px 24px;
+    display: grid;
+    gap: 8px;
+  }
+  .panes.n1 {
+    grid-template-columns: 1fr;
+  }
+  .panes.n2 {
+    grid-template-columns: 1fr 1fr;
+  }
+  .panes.n3 {
+    grid-template-columns: 1fr 1fr 1fr;
+  }
+  .panes.n4 {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+  .transfers {
+    min-width: 0;
   }
   .empty {
     margin-top: 15vh;
     text-align: center;
   }
-  .toolbar {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 16px;
-    border-bottom: 1px solid var(--border);
-    padding-bottom: 12px;
-  }
   h1 {
     margin: 0 0 2px;
     font-size: 1.3rem;
-  }
-  h2 {
-    font-size: 0.95rem;
-    margin: 16px 0 8px;
-  }
-  .tools {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .confirm {
-    color: var(--danger);
-  }
-  .list {
-    list-style: none;
-    padding: 0;
-    margin: 0;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--panel);
-  }
-  .list li {
-    padding: 8px 12px;
-    border-bottom: 1px solid var(--border);
-  }
-  .list li:last-child {
-    border-bottom: none;
-  }
-  .list li {
-    padding: 0;
-  }
-  .row-link {
-    width: 100%;
-    text-align: left;
-    background: none;
-    border: none;
-    color: var(--text);
-    padding: 8px 12px;
-    border-radius: 0;
-  }
-  .list-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-  .container-row {
-    display: flex;
-    align-items: center;
-  }
-  .icon-btn {
-    background: none;
-    border: none;
-    color: var(--muted);
-    padding: 4px 12px;
-  }
-  .icon-btn:hover {
-    color: var(--danger);
-  }
-  .row-link:hover {
-    background: var(--bg);
-  }
-  .notice {
-    margin-top: 16px;
-    padding: 12px 16px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--panel);
   }
   .error {
     color: var(--danger);
     white-space: pre-wrap;
   }
-  .small {
-    padding: 0 16px;
+  .drag-label {
+    position: fixed;
+    z-index: 50;
+    pointer-events: none;
+    max-width: 360px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
     font-size: 0.85rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 4px 14px rgb(0 0 0 / 25%);
+  }
+  .drag-label.blocked {
+    background: var(--panel);
+    color: var(--muted);
+    border: 1px solid var(--border);
   }
 </style>

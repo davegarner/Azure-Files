@@ -4,6 +4,7 @@ mod ops;
 mod settings;
 mod state;
 mod transfers;
+mod watch;
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -37,6 +38,8 @@ pub fn run() {
                 app.path().app_config_dir()?.join("settings.json"),
                 app.path().app_cache_dir()?.join("Open Files"),
             ));
+            app.manage(watch::OpenedFiles::default());
+            watch::start_watcher(app.handle().clone());
 
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -97,6 +100,9 @@ pub fn run() {
             transfers::clear_finished,
             transfers::list_transfers,
             transfers::open_blob,
+            transfers::quick_look_blob,
+            transfers::drag_out,
+            watch::save_back,
             settings::get_settings,
             settings::set_cache_dir,
             settings::clear_cache,

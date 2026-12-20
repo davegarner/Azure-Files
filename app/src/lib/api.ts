@@ -129,6 +129,29 @@ export interface OpenResult {
   localPath: string;
   /** A download was queued; the file opens when it finishes. */
   downloading: boolean;
+  /** Opened the local copy: it has edits not uploaded, though Azure has a newer version. */
+  localChanges: boolean;
+}
+
+/** An opened file was saved (watcher event). */
+export interface ChangedFile {
+  localPath: string;
+  accountId: string;
+  container: string;
+  blobName: string;
+  size: number;
+}
+
+export interface SaveBackResult {
+  queued: boolean;
+  /** Not queued: the blob changed in Azure after it was opened (new last-modified). */
+  remoteChangedMs: number | null;
+}
+
+export interface DragOutResult {
+  started: boolean;
+  /** Files being downloaded first; drag again when done. */
+  downloading: number;
 }
 
 export interface Settings {
@@ -213,6 +236,24 @@ export const api = {
       lastModifiedMs: blob.lastModifiedMs,
       withApp,
     }),
+  quickLookBlob: (accountId: string, container: string, blob: BlobEntry) =>
+    invoke<OpenResult>("quick_look_blob", {
+      accountId,
+      container,
+      blobName: blob.name,
+      size: blob.size,
+      lastModifiedMs: blob.lastModifiedMs,
+    }),
+  dragOut: (accountId: string, container: string, blobs: BlobEntry[]) =>
+    invoke<DragOutResult>("drag_out", {
+      accountId,
+      container,
+      blobs: blobs.map((b) => ({ name: b.name, size: b.size, lastModifiedMs: b.lastModifiedMs })),
+    }),
+  onDragOutEnded: (cb: () => void): Promise<UnlistenFn> => listen("drag-out-ended", () => cb()),
+  saveBack: (localPath: string, force: boolean) => invoke<SaveBackResult>("save_back", { localPath, force }),
+  onOpenedFileChanged: (cb: (f: ChangedFile) => void): Promise<UnlistenFn> =>
+    listen<ChangedFile>("opened-file-changed", (e) => cb(e.payload)),
   getSettings: () => invoke<Settings>("get_settings"),
   setCacheDir: (dir: string | null) => invoke<Settings>("set_cache_dir", { dir }),
   clearCache: () => invoke<Settings>("clear_cache"),

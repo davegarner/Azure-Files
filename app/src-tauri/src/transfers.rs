@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 use crate::{
     settings::SettingsState,
     state::{client_for, AppState, CommandError},
+    watch::OpenedFiles,
 };
 
 const MAX_CONCURRENT: usize = 4;
@@ -75,13 +76,21 @@ pub struct TransferInfo {
     error: Option<String>,
 }
 
+/// What to do with a downloaded file when its job completes.
+#[derive(Debug, Clone)]
+enum After {
+    /// Open it (and watch it for saves); app to use, None = system default.
+    Open(Option<String>),
+    /// macOS Quick Look preview (read-only, not watched).
+    QuickLook,
+}
+
 struct Job {
     info: TransferInfo,
     cancel: CancelToken,
-    /// Open the downloaded file when the job completes (double-click Open).
-    open_after: bool,
-    /// App to open it with; None = system default.
-    open_with: Option<String>,
+    after: Option<After>,
+    /// Blob last-modified as listed when Open was requested.
+    remote_ms: Option<i64>,
 }
 
 pub struct TransferManager {
@@ -124,7 +133,7 @@ impl TransferManager {
         self.jobs
             .lock()
             .expect("jobs lock")
-            .insert(id, Job { info: info.clone(), cancel: CancelToken::new(), open_after: false, open_with: None });
+            .insert(id, Job { info: info.clone(), cancel: CancelToken::new(), after: None, remote_ms: None });
         let _ = app.emit(EVENT, info);
         id
     }
@@ -184,20 +193,31 @@ fn spawn_job(app: AppHandle, id: u64) {
         .await;
 
         let final_done = done.load(Ordering::Relaxed);
-        // Read the flags now: Open may have been requested while downloading.
-        let open_error = match &result {
-            Ok(_) => {
-                let open = {
+        let opened = app.state::<OpenedFiles>();
+        let open_error = match (&result, info.kind) {
+            (Ok(_), Kind::Download) => {
+                // Read now: Open may have been requested while downloading.
+                let (after, remote_ms) = {
                     let jobs = mgr.jobs.lock().expect("jobs lock");
-                    jobs.get(&id).filter(|j| j.open_after).map(|j| j.open_with.clone())
+                    jobs.get(&id).map(|j| (j.after.clone(), j.remote_ms)).unwrap_or((None, None))
                 };
-                open.and_then(|with| {
-                    tauri_plugin_opener::open_path(&info.local_path, with.as_deref())
-                        .err()
-                        .map(|e| format!("Downloaded, but couldn't open it: {e}"))
-                })
+                if matches!(after, Some(After::Open(_))) {
+                    opened.track(&info.local_path, &info.account_id, &info.container, &info.blob_name, remote_ms, true);
+                }
+                after.and_then(|a| run_after(&a, &info.local_path).err()).map(|e| format!("Downloaded, but couldn't open it: {e}"))
             }
-            Err(_) => None,
+            (Ok(_), Kind::Upload) if opened.is_tracked(&info.local_path) => {
+                // Saved back from an opened file: the copy now matches the blob.
+                let remote_ms = async {
+                    let account = state.account(&info.account_id).ok()?;
+                    let client = client_for(&state, &account).await.ok()?;
+                    azure_blob_core::ops::blob_properties(&client, &info.container, &info.blob_name).await.ok()?.last_modified_ms
+                }
+                .await;
+                opened.mark_uploaded(&info.local_path, remote_ms);
+                None
+            }
+            _ => None,
         };
         mgr.update(&app, id, |i| match result {
             Ok(bytes) => {
@@ -297,19 +317,120 @@ pub struct OpenResult {
     local_path: String,
     /// True when a download was queued; the file opens when it completes.
     downloading: bool,
+    /// Opened the local copy because it has edits not uploaded yet, although
+    /// the blob in Azure is newer.
+    local_changes: bool,
 }
 
-/// The cached copy is current if it has the blob's size and was written
-/// after the blob last changed.
-fn cache_is_fresh(local: &std::path::Path, size: u64, last_modified_ms: Option<i64>) -> bool {
+/// The cached copy is current if it was written after the blob last changed.
+/// Size is not compared: a copy edited locally (and not yet uploaded) is
+/// kept rather than downloaded over.
+fn cache_is_fresh(local: &std::path::Path, last_modified_ms: Option<i64>) -> bool {
     let (Ok(meta), Some(ms)) = (std::fs::metadata(local), last_modified_ms) else { return false };
     let Ok(written) = meta.modified() else { return false };
     let blob_changed = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0));
-    meta.is_file() && meta.len() == size && written >= blob_changed
+    meta.is_file() && written >= blob_changed
+}
+
+fn run_after(after: &After, path: &str) -> Result<(), String> {
+    match after {
+        After::Open(with) => tauri_plugin_opener::open_path(path, with.as_deref()).map_err(|e| e.to_string()),
+        After::QuickLook => quick_look(path),
+    }
+}
+
+/// Quick Look preview via qlmanage (the window closes with Esc or Space).
+#[cfg(target_os = "macos")]
+fn quick_look(path: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/bin/qlmanage")
+        .arg("-p")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // Reap it when the preview closes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// No Quick Look outside macOS: open with the default app instead.
+#[cfg(not(target_os = "macos"))]
+fn quick_look(path: &str) -> Result<(), String> {
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Where a blob's cached copy lives: <cache root>/<account>/<container>/<blob path>.
+fn cache_path(state: &AppState, settings: &SettingsState, account_id: &str, container: &str, blob_name: &str) -> Result<String, CommandError> {
+    let account = state.account(account_id)?;
+    let base = settings.cache_root().join(&account.account_name).join(container);
+    let local = local_path_for(&base, blob_name, "").map_err(transfer_err)?;
+    Ok(local.to_string_lossy().into_owned())
+}
+
+/// Running or queued download into `local`, if any.
+fn active_download<'a>(jobs: &'a mut HashMap<u64, Job>, local: &str) -> Option<&'a mut Job> {
+    jobs.values_mut().find(|j| {
+        j.info.kind == Kind::Download && j.info.local_path == local && matches!(j.info.status, Status::Queued | Status::Running)
+    })
+}
+
+/// Use the cached copy when current, otherwise download it first; then do
+/// `after` (when Some) with it.
+#[allow(clippy::too_many_arguments)]
+fn fetch_cached(
+    app: &AppHandle,
+    mgr: &TransferManager,
+    opened: &OpenedFiles,
+    local: String,
+    account_id: &str,
+    container: &str,
+    blob_name: &str,
+    size: u64,
+    last_modified_ms: Option<i64>,
+    after: Option<After>,
+) -> Result<OpenResult, CommandError> {
+    {
+        let mut jobs = mgr.jobs.lock().expect("jobs lock");
+        if let Some(job) = active_download(&mut jobs, &local) {
+            if after.is_some() {
+                job.after = after;
+                job.remote_ms = last_modified_ms;
+            }
+            return Ok(OpenResult { local_path: local, downloading: true, local_changes: false });
+        }
+    }
+
+    let fresh = cache_is_fresh(std::path::Path::new(&local), last_modified_ms);
+    // Newer in Azure, but the copy has edits not uploaded: never overwrite them.
+    let local_changes = !fresh && opened.is_dirty(&local);
+    if fresh || local_changes {
+        if let Some(a) = &after {
+            if matches!(a, After::Open(_)) {
+                opened.track(&local, account_id, container, blob_name, last_modified_ms, false);
+            }
+            run_after(a, &local).map_err(|e| CommandError::internal(format!("Couldn't open {local}: {e}")))?;
+        }
+        return Ok(OpenResult { local_path: local, downloading: false, local_changes });
+    }
+
+    let item = Item { blob_name: blob_name.to_string(), local_path: local.clone(), size, exists: false };
+    let id = mgr.enqueue(app, Kind::Download, account_id, container, &item);
+    if let Some(job) = mgr.jobs.lock().expect("jobs lock").get_mut(&id) {
+        job.after = after;
+        job.remote_ms = last_modified_ms;
+    }
+    spawn_job(app.clone(), id);
+    Ok(OpenResult { local_path: local, downloading: true, local_changes: false })
 }
 
 /// Open a blob with its default app (or `with_app`): opens the cached copy
 /// when current, otherwise queues a download that opens it on completion.
+/// Opened copies are watched; saving one offers to upload it back.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn open_blob(
@@ -317,6 +438,7 @@ pub async fn open_blob(
     state: State<'_, AppState>,
     settings: State<'_, SettingsState>,
     mgr: State<'_, TransferManager>,
+    opened: State<'_, OpenedFiles>,
     account_id: String,
     container: String,
     blob_name: String,
@@ -324,39 +446,111 @@ pub async fn open_blob(
     last_modified_ms: Option<i64>,
     with_app: Option<String>,
 ) -> Result<OpenResult, CommandError> {
-    let account = state.account(&account_id)?;
-    let base = settings.cache_root().join(&account.account_name).join(&container);
-    let local = local_path_for(&base, &blob_name, "").map_err(transfer_err)?;
-    let local_str = local.to_string_lossy().into_owned();
+    let local = cache_path(&state, &settings, &account_id, &container, &blob_name)?;
+    let after = Some(After::Open(with_app));
+    fetch_cached(&app, &mgr, &opened, local, &account_id, &container, &blob_name, size, last_modified_ms, after)
+}
 
-    // Already downloading this file: just ask for it to open when done.
-    {
-        let mut jobs = mgr.jobs.lock().expect("jobs lock");
-        if let Some(job) = jobs.values_mut().find(|j| {
-            j.info.kind == Kind::Download
-                && j.info.local_path == local_str
-                && matches!(j.info.status, Status::Queued | Status::Running)
-        }) {
-            job.open_after = true;
-            job.open_with = with_app;
-            return Ok(OpenResult { local_path: local_str, downloading: true });
+/// Quick Look preview (macOS); like Open, via the cache.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn quick_look_blob(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: State<'_, SettingsState>,
+    mgr: State<'_, TransferManager>,
+    opened: State<'_, OpenedFiles>,
+    account_id: String,
+    container: String,
+    blob_name: String,
+    size: u64,
+    last_modified_ms: Option<i64>,
+) -> Result<OpenResult, CommandError> {
+    let local = cache_path(&state, &settings, &account_id, &container, &blob_name)?;
+    let after = Some(After::QuickLook);
+    fetch_cached(&app, &mgr, &opened, local, &account_id, &container, &blob_name, size, last_modified_ms, after)
+}
+
+/// Queue an upload of a local file (used to save an opened file back).
+pub fn queue_upload(app: &AppHandle, account_id: &str, container: &str, blob_name: &str, local_path: &str, size: u64) {
+    let mgr = app.state::<TransferManager>();
+    let item = Item { blob_name: blob_name.to_string(), local_path: local_path.to_string(), size, exists: true };
+    let id = mgr.enqueue(app, Kind::Upload, account_id, container, &item);
+    spawn_job(app.clone(), id);
+}
+
+// ---------- drag out to Finder / Explorer ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DragBlob {
+    name: String,
+    size: u64,
+    last_modified_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DragOutResult {
+    /// The OS drag started (all files were cached and current).
+    started: bool,
+    /// Files queued for download; drag again once they finish.
+    downloading: usize,
+}
+
+pub const DRAG_ENDED_EVENT: &str = "drag-out-ended";
+
+/// Start a native drag of the blobs' cached copies. Files not cached yet are
+/// downloaded instead (a drag has to hand over files that already exist).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn drag_out(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    settings: State<'_, SettingsState>,
+    mgr: State<'_, TransferManager>,
+    opened: State<'_, OpenedFiles>,
+    account_id: String,
+    container: String,
+    blobs: Vec<DragBlob>,
+) -> Result<DragOutResult, CommandError> {
+    let mut paths = Vec::with_capacity(blobs.len());
+    let mut downloading = 0;
+    for b in &blobs {
+        let local = cache_path(&state, &settings, &account_id, &container, &b.name)?;
+        let r = fetch_cached(&app, &mgr, &opened, local, &account_id, &container, &b.name, b.size, b.last_modified_ms, None)?;
+        if r.downloading {
+            downloading += 1;
+        } else {
+            paths.push(PathBuf::from(r.local_path));
         }
     }
-
-    if cache_is_fresh(&local, size, last_modified_ms) {
-        tauri_plugin_opener::open_path(&local_str, with_app.as_deref())
-            .map_err(|e| CommandError::internal(format!("Couldn't open {}: {e}", local.display())))?;
-        return Ok(OpenResult { local_path: local_str, downloading: false });
+    if downloading > 0 || paths.is_empty() {
+        return Ok(DragOutResult { started: false, downloading });
     }
 
-    let item = Item { blob_name, local_path: local_str.clone(), size, exists: false };
-    let id = mgr.enqueue(&app, Kind::Download, &account_id, &container, &item);
-    if let Some(job) = mgr.jobs.lock().expect("jobs lock").get_mut(&id) {
-        job.open_after = true;
-        job.open_with = with_app;
-    }
-    spawn_job(app, id);
-    Ok(OpenResult { local_path: local_str, downloading: true })
+    // AppKit / OLE drags must start on the main thread. On Windows the call
+    // blocks until the drop, so wait on a oneshot rather than a thread.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ended = app.clone();
+    app.run_on_main_thread(move || {
+        let r = drag::start_drag(
+            &window,
+            drag::DragItem::Files(paths),
+            drag::Image::Raw(include_bytes!("../icons/64x64.png").to_vec()),
+            move |_result, _pos| {
+                let _ = ended.emit(DRAG_ENDED_EVENT, ());
+            },
+            drag::Options { skip_animatation_on_cancel_or_failure: false, mode: drag::DragMode::Copy },
+        );
+        let _ = tx.send(r.map_err(|e| e.to_string()));
+    })
+    .map_err(CommandError::internal)?;
+    rx.await
+        .map_err(CommandError::internal)?
+        .map_err(|e| CommandError::internal(format!("Couldn't start the drag: {e}")))?;
+    Ok(DragOutResult { started: true, downloading: 0 })
 }
 
 fn transfer_err(e: TransferError) -> CommandError {

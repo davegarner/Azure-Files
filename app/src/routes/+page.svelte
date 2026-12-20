@@ -7,6 +7,8 @@
   import TransferPanel from "$lib/TransferPanel.svelte";
   import PromptDialog from "$lib/PromptDialog.svelte";
   import SettingsDialog from "$lib/SettingsDialog.svelte";
+  import SaveBackDialog from "$lib/SaveBackDialog.svelte";
+  import type { ChangedFile } from "$lib/api";
 
   let accounts = $state<Account[]>([]);
   let selectedId = $state<string | null>(null);
@@ -53,6 +55,21 @@
   const selected = $derived(accounts.find((a) => a.id === selectedId) ?? null);
 
   let appVersion = $state("");
+
+  // Opened files that were saved, waiting for "Upload changes?" (one per file).
+  let saved = $state<ChangedFile[]>([]);
+
+  onMount(() => {
+    const unlisten = api.onOpenedFileChanged((f) => {
+      // Saved again while waiting: update it in place.
+      saved = saved.some((s) => s.localPath === f.localPath)
+        ? saved.map((s) => (s.localPath === f.localPath ? f : s))
+        : [...saved, f];
+    });
+    return () => {
+      unlisten.then((u) => u());
+    };
+  });
 
   onMount(async () => {
     getVersion().then((v) => (appVersion = v), () => {});
@@ -222,6 +239,12 @@
 
 {#if showSettings}
   <SettingsDialog onclose={() => (showSettings = false)} />
+{/if}
+
+{#if saved.length > 0}
+  {#key saved[0].localPath + saved[0].size}
+    <SaveBackDialog file={saved[0]} remaining={saved.length - 1} ondone={() => (saved = saved.slice(1))} />
+  {/key}
 {/if}
 
 {#if containerPrompt?.kind === "create"}

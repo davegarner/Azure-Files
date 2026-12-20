@@ -491,11 +491,13 @@
     error = "";
     notice = "";
     let downloading = 0;
+    const keptLocal: string[] = [];
     const failures: string[] = [];
     for (const b of list) {
       try {
         const r = await api.openBlob(accountId, container, b, withApp);
         if (r.downloading) downloading++;
+        if (r.localChanges) keptLocal.push(leaf(b.name));
       } catch (e) {
         const err = toError(e);
         if (err.code === "sign_in_required") return onerror(err);
@@ -508,6 +510,48 @@
       notice = `Downloading ${plural(downloading, "file")}; ${downloading === 1 ? "it opens" : "they open"} when the download finishes.`;
     } else if (ok > 0) {
       notice = ok === 1 ? `Opened ${leaf(list[0].name)}.` : `Opened ${plural(ok, "file")}.`;
+    }
+    if (keptLocal.length) {
+      notice += ` Opened your edited copy of ${keptLocal.join(", ")}: it has changes not uploaded, and Azure has a newer version.`;
+    }
+  }
+
+  /** macOS Quick Look (Space) for one selected file. */
+  async function quickLook() {
+    const b = selectedBlobs[0];
+    if (!isMac || showDeleted || !b || selCount !== 1) return;
+    error = "";
+    try {
+      const r = await api.quickLookBlob(accountId, container, b);
+      notice = r.downloading ? `Downloading ${leaf(b.name)} for Quick Look…` : "";
+    } catch (e) {
+      failWith(e);
+    }
+  }
+
+  // ---------- drag out to Finder / Explorer ----------
+
+  /** A drag from this window is in progress: its drop isn't an upload. */
+  let draggingOut = false;
+
+  async function rowDragStart(e: DragEvent, it: Item) {
+    e.preventDefault(); // replaced by a native drag of real files
+    if (it.kind !== "file" || it.blob.deleted || showDeleted) return;
+    if (!isSel(it)) selectOnly(it);
+    const files = selectedBlobs;
+    if (files.length === 0) return;
+    error = "";
+    notice = selFolders.size > 0 ? "Folders can't be dragged out yet; use Download for them." : "";
+    draggingOut = true;
+    try {
+      const r = await api.dragOut(accountId, container, files);
+      if (!r.started) {
+        draggingOut = false;
+        notice = `Getting ${plural(r.downloading, "file")} ready; drag again when the download finishes.`;
+      }
+    } catch (err) {
+      draggingOut = false;
+      failWith(err);
     }
   }
 
@@ -668,6 +712,7 @@
     return [
       { text: "Open", enabled: canOpen, accelerator: keys.open, action: openSelection },
       { text: "Open With…", enabled: single, action: openWith },
+      ...(isMac ? [{ text: "Quick Look", enabled: single, accelerator: "Space", action: quickLook }] : []),
       SEP,
       { text: `Download${n(selCount)}…`, enabled: !busy && selCount > 0, action: downloadSelected },
       { text: "Rename…", enabled: !busy && renameTarget !== null, accelerator: keys.rename, action: () => (prompt = "rename") },
@@ -741,6 +786,7 @@
     else if (mod && e.code === "KeyX" && !e.altKey) copySelection("move");
     else if (mod && e.code === "KeyV") paste(isMac && e.altKey);
     else if (isMac && mod && e.code === "KeyD") duplicate();
+    else if (isMac && k === " " && !mod && !e.altKey && t.tagName !== "INPUT") quickLook();
     else if (mod && k.toLowerCase() === "a") selectAll();
     else if (k === "Escape") clearSelection();
     else if (isMac && mod && k === "ArrowUp") prefix && load(parentPrefix, false);
@@ -762,8 +808,15 @@
   // ---------- drag and drop ----------
 
   let unlistenDrop: (() => void) | null = null;
+  let unlistenDragOut: (() => void) | null = null;
   onMount(async () => {
+    unlistenDragOut = await api.onDragOutEnded(() => {
+      draggingOut = false;
+      dragging = false;
+    });
     unlistenDrop = await getCurrentWebview().onDragDropEvent((e) => {
+      // Our own files dragged out (and maybe back over the window) aren't uploads.
+      if (draggingOut) return;
       const p = e.payload;
       if (p.type === "enter" || p.type === "over") dragging = true;
       else if (p.type === "leave") dragging = false;
@@ -775,6 +828,7 @@
   });
   onDestroy(() => {
     unlistenDrop?.();
+    unlistenDragOut?.();
     if (refreshTimer) clearTimeout(refreshTimer);
     lastMenu?.close().catch(() => {});
   });
@@ -895,7 +949,7 @@
       {#each blobs as b (b.name + (b.deleted ? "#deleted" : ""))}
         {@const it: Item = { kind: "file", key: b.name, blob: b }}
         <tr class="row" class:selected={selFiles.has(b.name)} class:deleted={b.deleted} class:cut={!b.deleted && cutKeys.has(b.name)}
-          data-key={b.name}
+          data-key={b.name} draggable={!b.deleted && !showDeleted} ondragstart={(e) => rowDragStart(e, it)}
           onclick={(e) => rowClick(e, it)} ondblclick={(e) => rowDblClick(e, it)} oncontextmenu={(e) => rowContextMenu(e, it)}>
           <td class="check">
             <input type="checkbox" aria-label={`Select ${leaf(b.name)}`} checked={selFiles.has(b.name)}

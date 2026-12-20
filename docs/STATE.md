@@ -2,9 +2,9 @@
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
 v0.1.0 released on Gitea (Mac dmg + Windows msi/setup.exe). v0.1.1 = folder size/count/latest-modified + summary line at top of listing (user confirmed UI 2026-12-11). Remaining: Mac CI runner, optional auto-update, code signing (deferred).
-M7a committed d751e9e, user confirmed on Mac "works brilliant" (2026-12-20). M7b (copy/cut/paste within account + Duplicate) EDITED, uncommitted, awaiting user test on Mac: core plan_paste/run_paste/copy_name (+2 unit tests), app clipboard.svelte.ts, menu Cut/Copy/Paste|Move Here/Duplicate, Cmd/Ctrl+C/X/V, mac Cmd+D + Cmd+Opt+V.
+M7a committed d751e9e, user confirmed on Mac "works brilliant" (2026-12-20). M7b committed c3f2108, user confirmed "works great" (2026-12-20). M7c EDITED, uncommitted, macOS-specific code (qlmanage, drag on AppKit) only compiled on the Mac by the user: watch.rs polls opened files every 2s -> "opened-file-changed" -> SaveBackDialog (conflict check vs blob last-modified); Space = Quick Look (mac); drag files out via `drag` 2.2.0 crate (cached files only; others download first).
 ## Next
-0. M7b: finish, user tests on Mac, commit. Then M7c = re-upload on save, Quick Look, drag-out.
+0. M7c: user builds + tests on Mac, then commit.
 1. User: register Gitea Windows runner per docs/CI-RUNNER.md (label windows-latest:host).
 2. v0.1.1: Mac build (on the Mac) + Gitea release if user wants one.
 3. Later: Mac CI runner; code signing when a cert exists; optional auto-update.
@@ -32,6 +32,8 @@ DECISION: Frontend = SvelteKit (svelte-ts template, adapter-static) — user app
 DECISION: Closing main window hides to tray; Quit only from tray menu — tray-app convention.
 DECISION: Open = download to cache then tauri_plugin_opener::open_path in Rust (job flag open_after); cache reused when size matches and file mtime >= blob last-modified. Cache root = app_cache_dir/"Open Files", or <user folder>/"Azure Blob Client" so Clear cache never deletes user files. settings.json in app config dir — user asked for configurable cache folder (2026-12-20).
 DECISION: Context menu = native Tauri Menu.popup (JS @tauri-apps/api/menu, core:menu:default already granted); shortcuts handled in BlobBrowser onKeydown, menu accelerators are display hints.
+DECISION: Save-back = poll opened cache files (2s, report when stable across 2 polls), ask before upload, check blob last-modified for remote change; cache freshness = file mtime >= blob last-modified (size ignored so local edits are never downloaded over) — avoids a file-watcher dependency.
+DECISION: Drag-out via `drag` 2.2.0 crate (CrabNebula, the lib under tauri-plugin-drag) called from own command on main thread — HTML5 DnD can't hand real files to Finder/Explorer; files must exist, so uncached files download first.
 DECISION: Entra auth = own auth-code + PKCE flow — azure_identity 1.0 has no interactive/device-code credential (src/ lists only cli, azd, client secret/cert/assertion, managed identity, workload identity, pipelines).
 ## Facts
 Mac dev machine: repo /Users/david/Repo/Azure-Files; Rust in ~/.cargo (new shells pick it up; else `source ~/.cargo/env`); Node v24.16.0 in ~/.local/node. Dev: cd app && npm run tauri dev. Release: npm run tauri build -- --target universal-apple-darwin -> target/universal-apple-darwin/release/bundle/{macos,dmg}/. macOS config dir: ~/Library/Application Support/com.azureblobclient.desktop/. Unsigned/ad-hoc app: on other Macs, Gatekeeper blocks it on first open (right-click > Open, or `xattr -dr com.apple.quarantine`).

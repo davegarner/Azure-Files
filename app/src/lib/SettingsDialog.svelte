@@ -54,8 +54,8 @@
     <section>
       <h3>Opened files</h3>
       <p class="hint">
-        Double-clicking a file downloads it to this folder, then opens it in its default app. Changes you
-        make to the downloaded copy are not uploaded back to Azure.
+        Double-clicking a file downloads it to this folder, then opens it in its default app. When you save
+        it, the app asks whether to upload the change back to Azure.
       </p>
       {#if settings}
         <div class="path" title={settings.cacheRoot}>{settings.cacheRoot}</div>

@@ -125,7 +125,11 @@ pub async fn set_cache_dir(state: State<'_, SettingsState>, dir: Option<String>)
 
 /// Delete every cached copy in the current cache location.
 #[tauri::command]
-pub async fn clear_cache(state: State<'_, SettingsState>) -> Result<SettingsView, CommandError> {
+pub async fn clear_cache(
+    state: State<'_, SettingsState>,
+    opened: State<'_, crate::watch::OpenedFiles>,
+) -> Result<SettingsView, CommandError> {
+    opened.clear();
     let root = state.cache_root();
     match std::fs::remove_dir_all(&root) {
         Ok(()) => {}

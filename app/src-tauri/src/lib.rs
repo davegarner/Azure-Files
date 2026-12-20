@@ -105,6 +105,8 @@ pub fn run() {
             ops::bulk_action,
             ops::plan_rename,
             ops::run_renames,
+            ops::plan_paste,
+            ops::run_paste,
             ops::create_folder,
             ops::create_container,
             ops::delete_container,

@@ -2,9 +2,9 @@
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
 v0.1.0 released on Gitea (Mac dmg + Windows msi/setup.exe). v0.1.1 = folder size/count/latest-modified + summary line at top of listing (user confirmed UI 2026-12-11). Remaining: Mac CI runner, optional auto-update, code signing (deferred).
-M7a (Finder-style browser) EDITED, awaiting user test on Mac: click/Cmd-click/Shift-click selection, double-click open via cache, native right-click menu, platform shortcuts, Properties dialog, Settings dialog (cache folder). Uncommitted.
+M7a committed d751e9e, user confirmed on Mac "works brilliant" (2026-12-20). M7b (copy/cut/paste within account + Duplicate) EDITED, uncommitted, awaiting user test on Mac: core plan_paste/run_paste/copy_name (+2 unit tests), app clipboard.svelte.ts, menu Cut/Copy/Paste|Move Here/Duplicate, Cmd/Ctrl+C/X/V, mac Cmd+D + Cmd+Opt+V.
 ## Next
-0. User tests M7a on Mac (and Windows); then commit. M7b = copy/cut/paste within account + Duplicate; M7c = re-upload on save, Quick Look, drag-out.
+0. M7b: finish, user tests on Mac, commit. Then M7c = re-upload on save, Quick Look, drag-out.
 1. User: register Gitea Windows runner per docs/CI-RUNNER.md (label windows-latest:host).
 2. v0.1.1: Mac build (on the Mac) + Gitea release if user wants one.
 3. Later: Mac CI runner; code signing when a cert exists; optional auto-update.

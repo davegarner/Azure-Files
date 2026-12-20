@@ -43,6 +43,7 @@ export interface DeletePolicy {
 }
 
 export type BulkActionKind = "delete" | "restore" | "purge";
+export type PasteMode = "copy" | "move";
 
 /** One blob to move by a rename; `exists` = destination already present. */
 export interface RenameItem {
@@ -180,6 +181,23 @@ export const api = {
     invoke<RenameItem[]>("plan_rename", { accountId, container, from, newName }),
   runRenames: (accountId: string, container: string, items: RenameItem[]) =>
     invoke<BulkResult>("run_renames", { accountId, container, items }),
+  planPaste: (
+    accountId: string,
+    srcContainer: string,
+    blobs: string[],
+    folders: string[],
+    destContainer: string,
+    destPrefix: string,
+    mode: PasteMode,
+  ) => invoke<RenameItem[]>("plan_paste", { accountId, srcContainer, blobs, folders, destContainer, destPrefix, mode }),
+  runPaste: (
+    accountId: string,
+    srcContainer: string,
+    destContainer: string,
+    items: RenameItem[],
+    folders: string[],
+    mode: PasteMode,
+  ) => invoke<BulkResult>("run_paste", { accountId, srcContainer, destContainer, items, folders, mode }),
   createFolder: (accountId: string, container: string, parent: string, name: string) =>
     invoke<string>("create_folder", { accountId, container, parent, name }),
   createContainer: (accountId: string, name: string) => invoke<void>("create_container", { accountId, name }),

@@ -237,12 +237,22 @@ pub async fn bulk(client: &AccountClient, container: &str, names: Vec<String>, a
 const COPY_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 const COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// Server-side copy within the account; waits for a pending copy to finish.
+/// Server-side copy within one container; waits for a pending copy to finish.
 pub async fn copy_blob(client: &AccountClient, container: &str, from: &str, to: &str) -> azure_core::Result<()> {
-    let containers = client.service.blob_container_client(container);
+    copy_blob_between(client, container, from, container, to).await
+}
+
+/// Server-side copy between containers of the same account.
+pub async fn copy_blob_between(
+    client: &AccountClient,
+    src_container: &str,
+    from: &str,
+    dest_container: &str,
+    to: &str,
+) -> azure_core::Result<()> {
     // The source URL carries the SAS when the account uses SAS auth.
-    let source = containers.blob_client(from).url().to_string();
-    let dest = containers.blob_client(to);
+    let source = client.service.blob_container_client(src_container).blob_client(from).url().to_string();
+    let dest = client.service.blob_container_client(dest_container).blob_client(to);
     let rsp = dest.start_copy_from_url(source, None).await?;
     let mut status = rsp.copy_status()?;
     let started = std::time::Instant::now();
@@ -453,6 +463,204 @@ pub async fn run_renames(client: &AccountClient, container: &str, items: Vec<Ren
     out
 }
 
+// ---------- paste (copy / move) and duplicate ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteMode {
+    Copy,
+    Move,
+}
+
+/// Last path segment: "a/b/c.txt" -> "c.txt", "a/b/" -> "b".
+fn leaf(key: &str) -> &str {
+    let t = key.trim_end_matches('/');
+    t.rsplit('/').next().unwrap_or(t)
+}
+
+/// Folder containing `key`: "a/b/c.txt" -> "a/b/", "a/b/" -> "a/", "c" -> "".
+fn parent(key: &str) -> &str {
+    let t = key.trim_end_matches('/');
+    t.rfind('/').map(|i| &t[..=i]).unwrap_or("")
+}
+
+/// Finder-style duplicate name for a leaf: n=1 "report copy.pdf", n=2
+/// "report copy 2.pdf"; folders (trailing "/") get the suffix on the name.
+pub fn copy_name(name: &str, n: u32) -> String {
+    let suffix = if n <= 1 { " copy".to_string() } else { format!(" copy {n}") };
+    if let Some(base) = name.strip_suffix('/') {
+        return format!("{base}{suffix}/");
+    }
+    match name.rfind('.') {
+        // A leading dot (".env") is a hidden file, not an extension.
+        Some(i) if i > 0 => format!("{}{suffix}{}", &name[..i], &name[i..]),
+        _ => format!("{name}{suffix}"),
+    }
+}
+
+/// True if a blob named `key` exists, or (for "x/") anything under it does.
+async fn name_taken(client: &AccountClient, container: &str, key: &str) -> azure_core::Result<bool> {
+    let containers = client.service.blob_container_client(container);
+    if containers.blob_client(key.trim_end_matches('/')).exists().await? {
+        return Ok(true);
+    }
+    if key.ends_with('/') {
+        let page = crate::listing::list_folder(client, container, key, None, 1, false).await?;
+        return Ok(!page.folders.is_empty() || !page.blobs.is_empty());
+    }
+    Ok(false)
+}
+
+const MAX_COPY_NAMES: u32 = 1000;
+
+/// Plan pasting `blobs` and `folders` (full keys in `src_container`) into
+/// `dest_prefix` of `dest_container`. Items keep their names; copying into
+/// the folder they came from makes "name copy" duplicates instead. Moving
+/// within one hierarchical-namespace container plans one atomic rename per
+/// selected item; everything else is planned blob by blob.
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_paste(
+    client: &AccountClient,
+    src_container: &str,
+    blobs: &[String],
+    folders: &[String],
+    dest_container: &str,
+    dest_prefix: &str,
+    mode: PasteMode,
+) -> Result<Vec<RenameItem>, String> {
+    let same_container = src_container == dest_container;
+    let atomic_move = mode == PasteMode::Move && same_container && client.is_hns().await;
+    let tops = blobs.iter().map(|b| (b.as_str(), false)).chain(folders.iter().map(|f| (f.as_str(), true)));
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut skipped_same_place = 0;
+    for (key, is_folder) in tops {
+        if is_folder && same_container && dest_prefix.starts_with(key) {
+            return Err(format!("can't paste the folder {} into itself", leaf(key)));
+        }
+        let slash = if is_folder { "/" } else { "" };
+        let same_place = same_container && parent(key) == dest_prefix;
+        let target = if !same_place {
+            format!("{dest_prefix}{}{slash}", leaf(key))
+        } else if mode == PasteMode::Move {
+            skipped_same_place += 1;
+            continue;
+        } else {
+            let mut found = None;
+            for n in 1..=MAX_COPY_NAMES {
+                let candidate = format!("{dest_prefix}{}", copy_name(&format!("{}{slash}", leaf(key)), n));
+                if !name_taken(client, dest_container, &candidate).await.map_err(|e| e.to_string())? {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found.ok_or_else(|| format!("too many copies of {} already exist", leaf(key)))?
+        };
+
+        if atomic_move || !is_folder {
+            pairs.push((key.to_string(), target));
+        } else {
+            // HNS directory entries are folders; files inside recreate them.
+            for e in list_flat(client, src_container, key, false).await.map_err(|e| e.to_string())? {
+                if !e.is_directory {
+                    let to = format!("{target}{}", &e.name[key.len()..]);
+                    pairs.push((e.name, to));
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Err(if skipped_same_place > 0 {
+            "the items are already in this folder".into()
+        } else {
+            "nothing to paste (the folders are empty)".into()
+        });
+    }
+
+    let dest = client.service.blob_container_client(dest_container);
+    let dest = &dest;
+    let results: Vec<azure_core::Result<RenameItem>> = futures::stream::iter(pairs)
+        .map(|(from, to)| async move {
+            let exists = dest.blob_client(to.trim_end_matches('/')).exists().await?;
+            Ok(RenameItem { from, to, exists })
+        })
+        .buffered(BULK_PARALLEL)
+        .collect()
+        .await;
+    let items = results.into_iter().collect::<azure_core::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    if atomic_move {
+        if let Some(it) = items.iter().find(|i| i.exists && i.from.ends_with('/')) {
+            return Err(format!("a file or folder named {} already exists here", leaf(&it.to)));
+        }
+    }
+    Ok(items)
+}
+
+/// Run a planned paste. Copy: server-side copy of each item. Move: atomic
+/// rename within one hierarchical-namespace container, otherwise copy then
+/// delete the source; on HNS accounts the emptied source `folders` are then
+/// removed too, unless one of their files failed.
+pub async fn run_paste(
+    client: &AccountClient,
+    src_container: &str,
+    dest_container: &str,
+    items: Vec<RenameItem>,
+    folders: &[String],
+    mode: PasteMode,
+) -> BulkResult {
+    let hns = client.is_hns().await;
+    if mode == PasteMode::Move && hns && src_container == dest_container {
+        return run_renames(client, src_container, items).await;
+    }
+    let results: Vec<(String, azure_core::Result<()>)> = futures::stream::iter(items)
+        .map(|it| async move {
+            let r = async {
+                copy_blob_between(client, src_container, &it.from, dest_container, &it.to).await?;
+                if mode == PasteMode::Move {
+                    delete_blob(client, src_container, &it.from).await.map_err(|e| {
+                        azure_core::Error::with_message(
+                            ErrorKind::Other,
+                            format!("copied to {} but could not delete the original: {e}", it.to),
+                        )
+                    })?;
+                }
+                Ok(())
+            }
+            .await;
+            (it.from, r)
+        })
+        .buffer_unordered(BULK_PARALLEL)
+        .collect()
+        .await;
+    let mut out = BulkResult::default();
+    for (name, r) in results {
+        match r {
+            Ok(()) => out.succeeded += 1,
+            Err(e) => {
+                let auth = *e.kind() == ErrorKind::Credential;
+                out.failed.push(BulkFailure { name, error: e.to_string(), auth });
+            }
+        }
+    }
+    if mode == PasteMode::Move && hns {
+        for f in folders {
+            if out.failed.iter().any(|x| x.name.starts_with(f.as_str())) {
+                continue;
+            }
+            if let Err(e) = dfs::delete_path(client, src_container, f, true).await {
+                let auth = *e.kind() == ErrorKind::Credential;
+                out.failed.push(BulkFailure {
+                    name: f.clone(),
+                    error: format!("files moved, but the original folder could not be removed: {e}"),
+                    auth,
+                });
+            }
+        }
+    }
+    out.failed.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 // ---------- folders and containers ----------
 
 /// Name of the empty placeholder blob that makes a virtual folder visible.
@@ -508,6 +716,25 @@ pub async fn delete_container(client: &AccountClient, name: &str) -> azure_core:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_names() {
+        assert_eq!(copy_name("report.pdf", 1), "report copy.pdf");
+        assert_eq!(copy_name("report.pdf", 2), "report copy 2.pdf");
+        assert_eq!(copy_name("archive.tar.gz", 1), "archive.tar copy.gz");
+        assert_eq!(copy_name("README", 1), "README copy");
+        assert_eq!(copy_name(".env", 3), ".env copy 3");
+        assert_eq!(copy_name("Photos/", 1), "Photos copy/");
+        assert_eq!(copy_name("v1.2/", 2), "v1.2 copy 2/");
+    }
+
+    #[test]
+    fn leaf_and_parent() {
+        assert_eq!((leaf("a/b/c.txt"), parent("a/b/c.txt")), ("c.txt", "a/b/"));
+        assert_eq!((leaf("a/b/"), parent("a/b/")), ("b", "a/"));
+        assert_eq!((leaf("c.txt"), parent("c.txt")), ("c.txt", ""));
+        assert_eq!((leaf("top/"), parent("top/")), ("top", ""));
+    }
 
     #[test]
     fn container_names() {

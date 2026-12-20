@@ -15,6 +15,7 @@
     type DeletePolicy,
     type ConflictChoice,
     type FolderStats,
+    type PasteMode,
     type TransferInfo,
     type TransferItem,
     type TransferKind,
@@ -23,6 +24,7 @@
   import DeleteDialog from "./DeleteDialog.svelte";
   import PromptDialog from "./PromptDialog.svelte";
   import PropertiesDialog from "./PropertiesDialog.svelte";
+  import { clipboard } from "./clipboard.svelte";
 
   let {
     accountId,
@@ -92,7 +94,7 @@
         ? "This account doesn't allow permanent delete; Azure removes soft-deleted blobs when retention ends."
         : "",
   );
-  type ConflictKind = TransferKind | "rename";
+  type ConflictKind = TransferKind | "rename" | "paste";
   let conflict = $state<{
     name: string;
     kind: ConflictKind;
@@ -523,6 +525,95 @@
     openFiles([b], app);
   }
 
+  // ---------- copy / cut / paste / duplicate ----------
+
+  const clip = $derived(clipboard.clip);
+  const clipCount = $derived(clip ? clip.blobs.length + clip.folders.length : 0);
+  /** Live items only: soft-deleted blobs can't be copied. */
+  const canClip = $derived(!showDeleted && selCount > 0 && selFiles.size === selectedBlobs.length);
+  const pasteBlockedReason = $derived(
+    !clip ? "Nothing to paste." : clip.accountId !== accountId ? "Paste between storage accounts isn't supported yet." : "",
+  );
+  /** Cut rows in this view are shown dimmed until pasted. */
+  const cutKeys = $derived(
+    new Set(
+      clip?.mode === "move" && clip.accountId === accountId && clip.container === container
+        ? [...clip.blobs, ...clip.folders]
+        : [],
+    ),
+  );
+
+  function copySelection(mode: PasteMode) {
+    if (!canClip) return;
+    clipboard.clip = { mode, accountId, container, blobs: selectedBlobs.map((b) => b.name), folders: [...selFolders] };
+    error = "";
+    notice =
+      mode === "move"
+        ? `Cut ${plural(selCount, "item")}; paste in another folder to move ${selCount === 1 ? "it" : "them"}.`
+        : `Copied ${plural(selCount, "item")}.`;
+  }
+
+  function failWith(e: unknown) {
+    const err = toError(e);
+    if (err.code === "sign_in_required") onerror(err);
+    else error = err.message;
+  }
+
+  /** Plan, confirm conflicts, then copy or move items into the current folder. */
+  async function pasteItems(srcContainer: string, srcBlobs: string[], srcFolders: string[], mode: PasteMode) {
+    error = "";
+    notice = "";
+    planning = true;
+    let plan;
+    try {
+      plan = await api.planPaste(accountId, srcContainer, srcBlobs, srcFolders, container, prefix, mode);
+    } catch (e) {
+      failWith(e);
+      return false;
+    } finally {
+      planning = false;
+    }
+    const items = await resolveConflicts(plan, "paste", (t) => t.to);
+    if (items === null) return false;
+    if (items.length === 0) {
+      notice = "Nothing pasted.";
+      return false;
+    }
+    working = true;
+    try {
+      const r = await api.runPaste(accountId, srcContainer, container, items, srcFolders, mode);
+      const skipped = plan.length - items.length;
+      notice = `${mode === "move" ? "Moved" : "Copied"} ${plural(r.succeeded, "item")}${skipped ? `, ${skipped} skipped` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
+      if (r.failed.length) error = r.failed.slice(0, 5).map((f) => `${f.name}: ${f.error}`).join("\n");
+      refresh();
+      return r.failed.length === 0;
+    } catch (e) {
+      failWith(e);
+      return false;
+    } finally {
+      working = false;
+    }
+  }
+
+  /** `asMove`: macOS Cmd+Option+V moves items that were copied. */
+  async function paste(asMove = false) {
+    const c = clipboard.clip;
+    if (!c || showDeleted || busy) return;
+    if (pasteBlockedReason) {
+      error = pasteBlockedReason;
+      return;
+    }
+    const mode: PasteMode = asMove ? "move" : c.mode;
+    const ok = await pasteItems(c.container, c.blobs, c.folders, mode);
+    // As in Finder/Explorer, moved items can't be pasted again.
+    if (ok && mode === "move" && clipboard.clip === c) clipboard.clip = null;
+  }
+
+  function duplicate() {
+    if (!canClip || busy) return;
+    pasteItems(container, selectedBlobs.map((b) => b.name), [...selFolders], "copy");
+  }
+
   // ---------- properties ----------
 
   /** Key of the item whose Properties are shown (prefix for folders). */
@@ -581,10 +672,26 @@
       { text: `Download${n(selCount)}…`, enabled: !busy && selCount > 0, action: downloadSelected },
       { text: "Rename…", enabled: !busy && renameTarget !== null, accelerator: keys.rename, action: () => (prompt = "rename") },
       SEP,
+      { text: "Cut", enabled: canClip, accelerator: "CmdOrCtrl+X", action: () => copySelection("move") },
+      { text: "Copy", enabled: canClip, accelerator: "CmdOrCtrl+C", action: () => copySelection("copy") },
+      pasteEntry(),
+      { text: "Duplicate", enabled: canClip && !busy, accelerator: isMac ? "Cmd+D" : undefined, action: duplicate },
+      SEP,
       { text: "Properties", enabled: canShowProperties, accelerator: keys.props, action: showProperties },
       SEP,
       { text: `Delete${n(selCount)}…`, enabled: !working && selCount > 0, accelerator: keys.del, action: () => (confirmMode = "delete") },
     ];
+  }
+
+  /** Pastes into the folder being viewed. */
+  function pasteEntry(): MenuEntry {
+    const label = clip?.mode === "move" ? "Move Here" : "Paste";
+    return {
+      text: `${label}${n(clipCount)}`,
+      enabled: !busy && clip !== null && pasteBlockedReason === "",
+      accelerator: "CmdOrCtrl+V",
+      action: () => paste(),
+    };
   }
 
   function backgroundMenu(): MenuEntry[] {
@@ -595,6 +702,8 @@
       SEP,
       { text: "Upload Files…", enabled: !busy, action: pickFiles },
       { text: "Upload Folder…", enabled: !busy, action: pickFolder },
+      SEP,
+      pasteEntry(),
       SEP,
       refreshItem,
       { text: "Select All", enabled: items.length > 0, accelerator: "CmdOrCtrl+A", action: selectAll },
@@ -627,7 +736,12 @@
     const mod = isMac ? e.metaKey : e.ctrlKey;
     const k = e.key;
     let handled = true;
-    if (mod && k.toLowerCase() === "a") selectAll();
+    // e.code for letters: Option changes e.key on macOS (Option+V is "√").
+    if (mod && e.code === "KeyC" && !e.altKey) copySelection("copy");
+    else if (mod && e.code === "KeyX" && !e.altKey) copySelection("move");
+    else if (mod && e.code === "KeyV") paste(isMac && e.altKey);
+    else if (isMac && mod && e.code === "KeyD") duplicate();
+    else if (mod && k.toLowerCase() === "a") selectAll();
     else if (k === "Escape") clearSelection();
     else if (isMac && mod && k === "ArrowUp") prefix && load(parentPrefix, false);
     else if (isMac && mod && (k === "ArrowDown" || k.toLowerCase() === "o")) openSelection();
@@ -753,7 +867,7 @@
       {/if}
       {#each folders as f (f)}
         {@const it: Item = { kind: "folder", key: f }}
-        <tr class="row folder" class:selected={selFolders.has(f)} data-key={f}
+        <tr class="row folder" class:selected={selFolders.has(f)} class:cut={cutKeys.has(f)} data-key={f}
           onclick={(e) => rowClick(e, it)} ondblclick={(e) => rowDblClick(e, it)} oncontextmenu={(e) => rowContextMenu(e, it)}>
           <td class="check">
             <input type="checkbox" aria-label={`Select folder ${leaf(f)}`} checked={selFolders.has(f)}
@@ -780,7 +894,8 @@
       {/each}
       {#each blobs as b (b.name + (b.deleted ? "#deleted" : ""))}
         {@const it: Item = { kind: "file", key: b.name, blob: b }}
-        <tr class="row" class:selected={selFiles.has(b.name)} class:deleted={b.deleted} data-key={b.name}
+        <tr class="row" class:selected={selFiles.has(b.name)} class:deleted={b.deleted} class:cut={!b.deleted && cutKeys.has(b.name)}
+          data-key={b.name}
           onclick={(e) => rowClick(e, it)} ondblclick={(e) => rowDblClick(e, it)} oncontextmenu={(e) => rowContextMenu(e, it)}>
           <td class="check">
             <input type="checkbox" aria-label={`Select ${leaf(b.name)}`} checked={selFiles.has(b.name)}
@@ -977,6 +1092,9 @@
   }
   .row.selected {
     background: color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  .row.cut td:not(.check) {
+    opacity: 0.45;
   }
   .num {
     text-align: right;

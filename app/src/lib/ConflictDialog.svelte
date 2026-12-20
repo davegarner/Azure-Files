@@ -10,7 +10,7 @@
   }: {
     /** File or blob name that already exists. */
     name: string;
-    kind: "upload" | "download" | "rename";
+    kind: "upload" | "download" | "rename" | "paste";
     /** Conflicts still to resolve after this one. */
     remaining: number;
     onchoose: (choice: ConflictChoice, applyToAll: boolean) => void;

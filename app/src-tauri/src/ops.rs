@@ -107,6 +107,46 @@ pub async fn run_renames(
     Ok(result)
 }
 
+/// Plan pasting items from `src_container` into `dest_prefix` (same account).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_paste(
+    state: State<'_, AppState>,
+    account_id: String,
+    src_container: String,
+    blobs: Vec<String>,
+    folders: Vec<String>,
+    dest_container: String,
+    dest_prefix: String,
+    mode: ops::PasteMode,
+) -> Result<Vec<ops::RenameItem>, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    ops::plan_paste(&client, &src_container, &blobs, &folders, &dest_container, &dest_prefix, mode)
+        .await
+        .map_err(CommandError::invalid)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_paste(
+    state: State<'_, AppState>,
+    account_id: String,
+    src_container: String,
+    dest_container: String,
+    items: Vec<ops::RenameItem>,
+    folders: Vec<String>,
+    mode: ops::PasteMode,
+) -> Result<BulkResult, CommandError> {
+    let account = state.account(&account_id)?;
+    let client = client_for(&state, &account).await?;
+    let result = ops::run_paste(&client, &src_container, &dest_container, items, &folders, mode).await;
+    if !result.failed.is_empty() && result.failed.iter().all(|f| f.auth) {
+        return Err(CommandError::sign_in(result.failed[0].error.clone()));
+    }
+    Ok(result)
+}
+
 #[tauri::command]
 pub async fn create_folder(
     state: State<'_, AppState>,

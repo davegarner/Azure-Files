@@ -3,6 +3,7 @@
   // container and folder; shared transfer panel; layout saved across restarts.
   import { onMount } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
+  import { BUILD_LABEL } from "$lib/build";
   import { api, toError, type Account, type ChangedFile } from "$lib/api";
   import AddAccountDialog from "$lib/AddAccountDialog.svelte";
   import Pane from "$lib/Pane.svelte";
@@ -156,7 +157,7 @@
   class:drag-move={drag.src && drag.target && drag.mode === "move"} class:drag-none={drag.src && !drag.target}>
   <header class="toolbar">
     <span class="title">Azure Blob Client</span>
-    {#if appVersion}<span class="version">v{appVersion}</span>{/if}
+    {#if appVersion}<span class="version">v{appVersion} · {BUILD_LABEL}</span>{/if}
     <span class="spacer"></span>
     {#if accounts.length > 0}
       <div class="layouts" role="group" aria-label="Layout">

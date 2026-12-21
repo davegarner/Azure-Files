@@ -971,16 +971,16 @@
   let uploadTarget = $state<string | null>(null);
 
   function dropTargetAt(pos: { x: number; y: number }): string | null {
-    // Tauri reports physical pixels; the DOM works in CSS pixels. Try both,
-    // and if neither lands on a pane, the active pane takes the drop.
-    for (const scale of [devicePixelRatio, 1]) {
-      const el = document.elementFromPoint(pos.x / scale, pos.y / scale) as HTMLElement | null;
-      const pane = el?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
-      if (!el || !pane) continue;
-      if (pane !== paneKey) return null;
-      return el.closest<HTMLElement>("[data-drop-prefix]")?.dataset.dropPrefix ?? prefix;
-    }
-    return active ? prefix : null;
+    // Tauri labels the position "physical", but on macOS wry passes view
+    // points (already CSS pixels) unconverted; Windows gives real physical
+    // pixels. Guessing the scale made Retina drops land on the left pane.
+    const scale = isMac ? 1 : devicePixelRatio;
+    const el = document.elementFromPoint(pos.x / scale, pos.y / scale) as HTMLElement | null;
+    const pane = el?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
+    // Not over any pane (toolbar, transfer panel): the active pane takes it.
+    if (!el || !pane) return active ? prefix : null;
+    if (pane !== paneKey) return null;
+    return el.closest<HTMLElement>("[data-drop-prefix]")?.dataset.dropPrefix ?? prefix;
   }
 
   let unlistenDrop: (() => void) | null = null;

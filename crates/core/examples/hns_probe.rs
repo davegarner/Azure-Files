@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cs = ConnectionString::parse(&std::fs::read_to_string(std::env::var("CONN_FILE")?)?)?;
     let c = client_from_conn_string(&cs)?;
     let container = std::env::var("CONTAINER")?;
-    println!("hns = {}", c.is_hns().await);
+    println!("hns = {}", c.is_hns(&container).await?);
 
     let id = new_account_id();
     let parent = "_selftest/";

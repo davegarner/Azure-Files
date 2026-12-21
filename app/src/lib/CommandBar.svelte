@@ -2,10 +2,9 @@
   // Button bar under the title bar. Runs commands on the active pane; what is
   // enabled comes from that pane (the same rules as its right-click menu).
   import type { Command, CommandId, Commands } from "./commands";
+  import { isMac } from "./platform";
 
   let { commands, multiPane }: { commands: Commands; multiPane: boolean } = $props();
-
-  const isMac = navigator.userAgent.includes("Mac");
 
   interface Button {
     id: CommandId;

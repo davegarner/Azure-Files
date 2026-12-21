@@ -7,9 +7,16 @@ use std::sync::Arc;
 use azure_core::{
     credentials::TokenCredential,
     error::ErrorKind,
-    http::{policies::auth::BearerTokenAuthorizationPolicy, policies::Policy, ClientOptions, Pipeline, Url},
+    error::CheckSuccessOptions,
+    http::{
+        policies::auth::BearerTokenAuthorizationPolicy, policies::Policy, ClientOptions, Context, Pipeline,
+        PipelineSendOptions, RawResponse, Request, Url,
+    },
 };
-use azure_storage_blob::{models::BlobServiceClientGetAccountInfoResultHeaders, BlobServiceClient, BlobServiceClientOptions};
+use azure_storage_blob::{
+    models::{BlobContainerClientGetAccountInfoResultHeaders, BlobServiceClientGetAccountInfoResultHeaders},
+    BlobServiceClient, BlobServiceClientOptions,
+};
 use futures::TryStreamExt;
 
 use crate::{auth::shared_key::SharedKeyPolicy, ConnectionString};
@@ -52,8 +59,14 @@ impl AccountClient {
         Ok(Self { service, pipeline, endpoint, hns: tokio::sync::OnceCell::new() })
     }
 
-    pub(crate) fn pipeline(&self) -> &Pipeline {
-        &self.pipeline
+    /// Send a REST request the SDK has no call for, through the account's own
+    /// pipeline (same auth as the SDK client) at [`SERVICE_VERSION`]. Any
+    /// status not in `success` is an error.
+    pub(crate) async fn send_raw(&self, request: &mut Request, success: &'static [u16]) -> azure_core::Result<RawResponse> {
+        request.insert_header("x-ms-version", SERVICE_VERSION);
+        let options =
+            PipelineSendOptions { check_success: CheckSuccessOptions { success_codes: success }, ..Default::default() };
+        self.pipeline.send(&Context::new(), request, Some(options)).await
     }
 
     pub fn endpoint(&self) -> &Url {
@@ -61,17 +74,29 @@ impl AccountClient {
     }
 
     /// True when the account has a hierarchical namespace (folders are real
-    /// directories). Errors are not cached: a failed check returns false and
-    /// is retried next time.
-    pub async fn is_hns(&self) -> bool {
+    /// directories). Asked once per client: at the account first, then via
+    /// `container`, because a container-scoped SAS can only ask there. Only a
+    /// real answer is remembered. If neither answers, this is an error rather
+    /// than a guess: guessing "flat" makes rename copy file by file and delete
+    /// leave empty directories behind on a hierarchical account.
+    pub async fn is_hns(&self, container: &str) -> azure_core::Result<bool> {
         self.hns
             .get_or_try_init(|| async {
-                let info = self.service.get_account_info(None).await?;
-                Ok::<_, azure_core::Error>(info.is_hierarchical_namespace_enabled()?.unwrap_or(false))
+                if let Ok(info) = self.service.get_account_info(None).await {
+                    return Ok(info.is_hierarchical_namespace_enabled()?.unwrap_or(false));
+                }
+                match self.service.blob_container_client(container).get_account_info(None).await {
+                    Ok(info) => Ok(info.is_hierarchical_namespace_enabled()?.unwrap_or(false)),
+                    // Same kind, so an expired sign-in still asks to sign in.
+                    Err(e) => {
+                        let kind = e.kind().clone();
+                        let msg = format!("couldn't tell whether this account has a hierarchical namespace (Data Lake Gen2): {e}");
+                        Err(azure_core::Error::with_error(kind, e, msg))
+                    }
+                }
             })
             .await
             .copied()
-            .unwrap_or(false)
     }
 
     /// URL of a container (keeps any SAS query from the endpoint).

@@ -16,16 +16,42 @@ use azure_blob_core::{
 use serde::Serialize;
 use tauri::State;
 
+/// A client being built (or built) for one account; building it may refresh
+/// an Entra token, so each account builds alone without blocking others.
+type ClientCell = Arc<tokio::sync::OnceCell<Arc<AccountClient>>>;
+
 pub struct AppState {
     store: Mutex<AccountStore>,
-    /// Connected clients by account id. Dropped on remove / re-sign-in.
-    clients: tauri::async_runtime::Mutex<HashMap<String, Arc<AccountClient>>>,
+    /// Connected clients by account id. Dropped on remove / re-sign-in. The
+    /// map lock is only held to look up or replace a cell, never while building.
+    clients: Mutex<HashMap<String, ClientCell>>,
 }
 
 impl AppState {
     pub fn load(accounts_file: PathBuf) -> Result<Self, String> {
         let store = AccountStore::load(accounts_file).map_err(|e| e.to_string())?;
-        Ok(Self { store: Mutex::new(store), clients: tauri::async_runtime::Mutex::new(HashMap::new()) })
+        Ok(Self { store: Mutex::new(store), clients: Mutex::new(HashMap::new()) })
+    }
+
+    /// The connected client for an account (built from stored secrets on first use).
+    pub(crate) async fn client(&self, account_id: &str) -> Result<Arc<AccountClient>, CommandError> {
+        let account = self.account(account_id)?;
+        client_for(self, &account).await
+    }
+
+    fn client_cell(&self, account_id: &str) -> ClientCell {
+        self.clients.lock().expect("clients lock").entry(account_id.to_string()).or_default().clone()
+    }
+
+    /// Use `client` for the account from now on (after sign-in / add).
+    fn set_client(&self, account_id: &str, client: Arc<AccountClient>) {
+        let cell = Arc::new(tokio::sync::OnceCell::new_with(Some(client)));
+        self.clients.lock().expect("clients lock").insert(account_id.to_string(), cell);
+    }
+
+    /// Forget the account's client; the next use builds a new one.
+    fn drop_client(&self, account_id: &str) {
+        self.clients.lock().expect("clients lock").remove(account_id);
     }
 
     pub(crate) fn account(&self, id: &str) -> Result<Account, CommandError> {
@@ -60,6 +86,14 @@ impl CommandError {
             return Self::sign_in(e.to_string());
         }
         Self { code: "storage", message: e.to_string() }
+    }
+    /// Invalid requests keep their message; Azure failures are mapped like
+    /// any storage error (an expired sign-in asks the user to sign in).
+    pub(crate) fn op(e: azure_blob_core::ops::OpError) -> Self {
+        match e {
+            azure_blob_core::ops::OpError::Invalid(m) => Self::invalid(m),
+            azure_blob_core::ops::OpError::Storage(e) => Self::storage(e),
+        }
     }
     pub(crate) fn internal(m: impl ToString) -> Self {
         Self { code: "internal", message: m.to_string() }
@@ -125,12 +159,13 @@ fn entra_client(endpoint: &str, cred: EntraCredential) -> Result<Arc<AccountClie
     client_from_entra(url, Arc::new(cred)).map(Arc::new).map_err(CommandError::storage)
 }
 
-/// Cached client, or build one from stored secrets.
+/// Cached client, or build one from stored secrets. Concurrent callers for
+/// the same account share one build; a failed build is retried next call.
 pub(crate) async fn client_for(state: &AppState, account: &Account) -> Result<Arc<AccountClient>, CommandError> {
-    let mut clients = state.clients.lock().await;
-    if let Some(c) = clients.get(&account.id) {
-        return Ok(c.clone());
-    }
+    state.client_cell(&account.id).get_or_try_init(|| build_client(account)).await.cloned()
+}
+
+async fn build_client(account: &Account) -> Result<Arc<AccountClient>, CommandError> {
     let client = match &account.auth {
         AuthConfig::ConnectionString => {
             let secret = secrets::get(&account.id, SecretKind::ConnectionString)
@@ -152,7 +187,6 @@ pub(crate) async fn client_for(state: &AppState, account: &Account) -> Result<Ar
             entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?
         }
     };
-    clients.insert(account.id.clone(), client.clone());
     Ok(client)
 }
 
@@ -194,7 +228,7 @@ pub async fn add_connection_string_account(
         auth: AuthConfig::ConnectionString,
     };
     persist_new(&state, &account, SecretKind::ConnectionString, connection_string.trim())?;
-    state.clients.lock().await.insert(account.id.clone(), client);
+    state.set_client(&account.id, client);
     Ok(AccountView::from(&account))
 }
 
@@ -233,7 +267,7 @@ pub async fn add_entra_account(
     list_container_names(&client).await.map_err(CommandError::storage)?;
 
     persist_new(&state, &account, SecretKind::RefreshToken, &refresh_token)?;
-    state.clients.lock().await.insert(account.id.clone(), client);
+    state.set_client(&account.id, client);
     Ok(AccountView::from(&account))
 }
 
@@ -247,7 +281,7 @@ pub async fn sign_in(state: State<'_, AppState>, account_id: String) -> Result<(
     let cred = interactive_sign_in(tenant_id, client_id).await?;
     secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await).map_err(CommandError::internal)?;
     let client = entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?;
-    state.clients.lock().await.insert(account.id.clone(), client);
+    state.set_client(&account.id, client);
     Ok(())
 }
 
@@ -259,14 +293,13 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
         .expect("account store lock")
         .remove(&account_id)
         .map_err(|e| CommandError::invalid(e.to_string()))?;
-    state.clients.lock().await.remove(&account_id);
+    state.drop_client(&account_id);
     secrets::delete_all(&account_id).map_err(CommandError::internal)
 }
 
 #[tauri::command]
 pub async fn list_containers(state: State<'_, AppState>, account_id: String) -> Result<Vec<String>, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     let result = list_container_names(&client).await;
     storage_result(&state, &account_id, result).await
 }
@@ -279,7 +312,7 @@ async fn storage_result<T>(state: &AppState, account_id: &str, result: Result<T,
         Err(e) => {
             let err = CommandError::storage(e);
             if err.code == "sign_in_required" {
-                state.clients.lock().await.remove(account_id);
+                state.drop_client(account_id);
             }
             Err(err)
         }
@@ -296,8 +329,7 @@ pub async fn list_folder(
     marker: Option<String>,
     include_deleted: Option<bool>,
 ) -> Result<ListPage, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     let result = azure_blob_core::list_folder(
         &client,
         &container,
@@ -324,8 +356,7 @@ pub async fn folder_stats(
     if prefix.is_empty() || !prefix.ends_with('/') {
         return Err(CommandError::invalid("Folder prefix must end with '/'."));
     }
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     let result = azure_blob_core::folder_stats(&client, &container, &prefix, FOLDER_STATS_MAX_PAGES).await;
     storage_result(&state, &account_id, result).await
 }

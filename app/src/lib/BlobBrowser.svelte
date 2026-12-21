@@ -26,6 +26,8 @@
   import PropertiesDialog from "./PropertiesDialog.svelte";
   import { clipboard } from "./clipboard.svelte";
   import type { Command, Commands } from "./commands";
+  import { folderStats as sharedFolderStats } from "./folderStats";
+  import { isMac } from "./platform";
   import {
     contentChanged,
     drag,
@@ -92,7 +94,6 @@
 
   // Finder-style selection: click, Cmd/Ctrl-click to toggle, Shift-click or
   // Shift-arrow for a range from `anchor`; `cursor` is the row arrows move from.
-  const isMac = navigator.userAgent.includes("Mac");
   type Item = { kind: "folder"; key: string } | { kind: "file"; key: string; blob: BlobEntry };
   const items = $derived<Item[]>([
     ...folders.map((f): Item => ({ kind: "folder", key: f })),
@@ -169,9 +170,7 @@
       fetchStats(page.folders, statsGen);
     } catch (e) {
       if (seq !== requestSeq) return;
-      const err = toError(e);
-      if (err.code === "sign_in_required") onerror(err);
-      else error = err.message;
+      failWith(e);
     } finally {
       if (seq === requestSeq) loading = false;
     }
@@ -187,7 +186,7 @@
         if (gen !== statsGen) return;
         let r: FolderStats | "error";
         try {
-          r = await api.folderStats(acct, cont, f);
+          r = await sharedFolderStats(acct, cont, f);
         } catch {
           r = "error";
         }
@@ -271,7 +270,7 @@
     try {
       plan = await api.planRename(accountId, container, from, newName);
     } catch (e) {
-      return toError(e).message;
+      return promptError(e);
     }
     prompt = null;
     const items = await resolveConflicts(plan, "rename", (t) => t.to);
@@ -287,15 +286,24 @@
       const r = await api.runRenames(accountId, container, items);
       const skipped = plan.length - items.length;
       notice = `Renamed ${r.succeeded} item${r.succeeded === 1 ? "" : "s"}${skipped ? `, ${skipped} skipped` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
-      if (r.failed.length) error = r.failed.slice(0, 5).map((f) => `${f.name}: ${f.error}`).join("\n");
+      if (r.failed.length) error = failureLines(r.failed);
       changed(container);
     } catch (e) {
-      const err = toError(e);
-      if (err.code === "sign_in_required") onerror(err);
-      else error = err.message;
+      failWith(e);
     } finally {
       working = false;
     }
+  }
+
+  /**
+   * Error for the name prompt to show. An expired sign-in closes the prompt
+   * and goes to the pane instead, which offers Sign in.
+   */
+  function promptError(e: unknown): string | void {
+    const err = toError(e);
+    if (err.code !== "sign_in_required") return err.message;
+    prompt = null;
+    onerror(err);
   }
 
   async function doNewFolder(name: string): Promise<string | void> {
@@ -305,7 +313,7 @@
       changed(container);
       await load(created, false);
     } catch (e) {
-      return toError(e).message;
+      return promptError(e);
     }
   }
 
@@ -321,7 +329,8 @@
     working = true;
     error = "";
     notice = "";
-    const files = [...selFiles].filter((n) => action === "delete" || blobs.find((b) => b.name === n)?.deleted);
+    const deletedNames = new Set(blobs.filter((b) => b.deleted).map((b) => b.name));
+    const files = [...selFiles].filter((n) => action === "delete" || deletedNames.has(n));
     const dirs = [...selFolders];
     try {
       const r = await api.bulkAction(accountId, container, action, files, dirs);
@@ -333,17 +342,12 @@
       }
       if (r.failed.length) {
         parts.push(`${r.failed.length} failed`);
-        error = r.failed
-          .slice(0, 5)
-          .map((f) => `${f.name}: ${f.error}`)
-          .join("\n");
+        error = failureLines(r.failed);
       }
       notice = parts.join(", ") + ".";
       changed(container);
     } catch (e) {
-      const err = toError(e);
-      if (err.code === "sign_in_required") onerror(err);
-      else error = err.message;
+      failWith(e);
     } finally {
       working = false;
     }
@@ -420,9 +424,7 @@
       if (items.length > 0) await api.startTransfers(kind, accountId, container, items);
       notice = `${items.length} file${items.length === 1 ? "" : "s"} queued for ${kind}${skipped ? `, ${skipped} skipped` : ""}.`;
     } catch (e) {
-      const err = toError(e);
-      if (err.code === "sign_in_required") onerror(err);
-      else error = err.message;
+      failWith(e);
     } finally {
       planning = false;
     }
@@ -507,8 +509,11 @@
     const next = idx < 0 ? (delta > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, idx + delta));
     if (extend) rangeTo(list[next]);
     else selectOnly(list[next]);
-    document.querySelector(`tr[data-key="${CSS.escape(list[next].key)}"]`)?.scrollIntoView({ block: "nearest" });
+    // This pane's table only: another pane may show the same folder.
+    tableEl?.querySelector(`tr[data-key="${CSS.escape(list[next].key)}"]`)?.scrollIntoView({ block: "nearest" });
   }
+
+  let tableEl = $state<HTMLTableElement | null>(null);
 
   function selectAll() {
     setSelection(items.filter(selectable));
@@ -644,11 +649,14 @@
       : paneEl
         ? "Open a container in this pane to drop here."
         : "Drop on a pane, folder or breadcrumb.";
-    drag.target = pane && !drag.reason ? { paneKey: pane.key, prefix: destPrefix } : null;
+    const next = pane && !drag.reason ? { paneKey: pane.key, prefix: destPrefix } : null;
+    // Reassign only when the target changes: every row reads it on each move.
+    if (next?.paneKey !== drag.target?.paneKey || next?.prefix !== drag.target?.prefix) drag.target = next;
   }
 
-  /** Highlight for the folder an in-app drag would drop into. */
-  const isDropOver = (p: string) => drag.target?.paneKey === paneKey && drag.target.prefix === p;
+  /** Folder in this pane an in-app drag would drop into (rows compare against it). */
+  const dropOverPrefix = $derived(drag.target?.paneKey === paneKey ? drag.target.prefix : null);
+  const isDropOver = (p: string) => dropOverPrefix === p;
 
   function onPointerUp() {
     press = null;
@@ -724,6 +732,15 @@
         : `Copied ${plural(selCount, "item")}.`;
   }
 
+  /** First few failures of a bulk action, one per line. */
+  function failureLines(failed: { name: string; error: string }[]): string {
+    return failed
+      .slice(0, 5)
+      .map((f) => `${f.name}: ${f.error}`)
+      .join("\n");
+  }
+
+  /** Sign-in errors go to the pane (it offers Sign in); others show here. */
   function failWith(e: unknown) {
     const err = toError(e);
     if (err.code === "sign_in_required") onerror(err);
@@ -761,7 +778,7 @@
       const r = await api.runPaste(accountId, srcContainer, container, items, srcFolders, mode);
       const skipped = plan.length - items.length;
       notice = `${mode === "move" ? "Moved" : "Copied"} ${plural(r.succeeded, "item")}${skipped ? `, ${skipped} skipped` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
-      if (r.failed.length) error = r.failed.slice(0, 5).map((f) => `${f.name}: ${f.error}`).join("\n");
+      if (r.failed.length) error = failureLines(r.failed);
       changed(container, srcContainer);
       return r.failed.length === 0;
     } catch (e) {
@@ -829,59 +846,48 @@
   const busy = $derived(planning || working);
   const n = (count: number) => (count > 1 ? ` (${count})` : "");
 
+  /** Menu item for a command: enabled and run exactly as the button bar does. */
+  function entry(cmd: Command | undefined, text: string, accelerator?: string): MenuEntry {
+    return { text, enabled: !!cmd?.enabled, accelerator, action: () => cmd?.run() };
+  }
+
   function selectionMenu(): MenuEntry[] {
+    const c = commands();
     if (showDeleted) {
-      const restorable = selDeletedFiles + selFolders.size;
-      return [
-        { text: `Restore${n(restorable)}`, enabled: !working && restorable > 0, action: () => runBulk("restore") },
-        {
-          text: "Delete Permanently…",
-          enabled: !working && !purgeBlockedReason && restorable > 0,
-          action: () => (confirmMode = "purge"),
-        },
-      ];
+      return [entry(c.restore, c.restore?.label ?? "Restore"), entry(c.purge, "Delete Permanently…")];
     }
     const single = selectedBlobs.length === 1 && selCount === 1;
     return [
-      { text: "Open", enabled: canOpen, accelerator: keys.open, action: openSelection },
+      entry(c.open, "Open", keys.open),
       { text: "Open With…", enabled: single, action: openWith },
-      ...(isMac ? [{ text: "Quick Look", enabled: single, accelerator: "Space", action: quickLook }] : []),
+      ...(c.view ? [entry(c.view, "Quick Look", "Space")] : []),
       SEP,
-      { text: `Download${n(selCount)}…`, enabled: !busy && selCount > 0, action: downloadSelected },
-      { text: "Rename…", enabled: !busy && renameTarget !== null, accelerator: keys.rename, action: () => (prompt = "rename") },
+      entry(c.download, `${c.download?.label}…`),
+      entry(c.rename, "Rename…", keys.rename),
       SEP,
-      { text: "Cut", enabled: canClip, accelerator: "CmdOrCtrl+X", action: () => copySelection("move") },
-      { text: "Copy", enabled: canClip, accelerator: "CmdOrCtrl+C", action: () => copySelection("copy") },
-      pasteEntry(),
-      { text: "Duplicate", enabled: canClip && !busy, accelerator: isMac ? "Cmd+D" : undefined, action: duplicate },
+      entry(c.cut, "Cut", "CmdOrCtrl+X"),
+      entry(c.copy, "Copy", "CmdOrCtrl+C"),
+      entry(c.paste, c.paste?.label ?? "Paste", "CmdOrCtrl+V"),
+      entry(c.duplicate, "Duplicate", isMac ? "Cmd+D" : undefined),
       SEP,
-      { text: "Properties", enabled: canShowProperties, accelerator: keys.props, action: showProperties },
+      entry(c.properties, "Properties", keys.props),
       SEP,
-      { text: `Delete${n(selCount)}…`, enabled: !working && selCount > 0, accelerator: keys.del, action: () => (confirmMode = "delete") },
+      entry(c.delete, `${c.delete?.label}…`, keys.del),
     ];
   }
 
-  /** Pastes into the folder being viewed. */
-  function pasteEntry(): MenuEntry {
-    const label = clip?.mode === "move" ? "Move Here" : "Paste";
-    return {
-      text: `${label}${n(clipCount)}`,
-      enabled: !busy && clip !== null && pasteBlockedReason === "",
-      accelerator: "CmdOrCtrl+V",
-      action: () => paste(),
-    };
-  }
-
   function backgroundMenu(): MenuEntry[] {
+    // Always enabled here (the bar's Refresh waits for a load to finish).
     const refreshItem: MenuEntry = { text: "Refresh", action: refresh };
     if (showDeleted) return [refreshItem];
+    const c = commands();
     return [
-      { text: "New Folder…", enabled: !busy, action: () => (prompt = "newFolder") },
+      entry(c.newFolder, "New Folder…"),
       SEP,
-      { text: "Upload Files…", enabled: !busy, action: pickFiles },
-      { text: "Upload Folder…", enabled: !busy, action: pickFolder },
+      entry(c.upload, "Upload Files…"),
+      entry(c.uploadFolder, "Upload Folder…"),
       SEP,
-      pasteEntry(),
+      entry(c.paste, c.paste?.label ?? "Paste", "CmdOrCtrl+V"),
       SEP,
       refreshItem,
       { text: "Select All", enabled: items.length > 0, accelerator: "CmdOrCtrl+A", action: selectAll },
@@ -994,6 +1000,10 @@
     target.drop(src, loc.prefix, mode);
   }
 
+  function runIfEnabled(cmd: Command | undefined) {
+    if (cmd?.enabled) cmd.run();
+  }
+
   function onKeydown(e: KeyboardEvent) {
     // Escape cancels a drag; modifier changes update what it would do.
     if (drag.src?.paneKey === paneKey) {
@@ -1029,11 +1039,9 @@
     else if (k === "ArrowUp" && !mod && !e.altKey) moveCursor(-1, e.shiftKey);
     else if (isMac ? mod && k.toLowerCase() === "i" : e.altKey && k === "Enter") showProperties();
     else if (!isMac && k === "Enter" && !e.altKey && !mod) openSelection();
-    else if (isMac ? k === "Enter" && !mod : k === "F2") {
-      if (!showDeleted && !busy && renameTarget) prompt = "rename";
-    } else if (isMac ? (mod && k === "Backspace") || k === "Delete" : k === "Delete") {
-      if (!showDeleted && !working && selCount > 0) confirmMode = "delete";
-    } else handled = false;
+    else if (isMac ? k === "Enter" && !mod : k === "F2") runIfEnabled(commands().rename);
+    else if (isMac ? (mod && k === "Backspace") || k === "Delete" : k === "Delete") runIfEnabled(commands().delete);
+    else handled = false;
     if (handled) e.preventDefault();
   }
 
@@ -1056,6 +1064,7 @@
   }
 
   let unlistenDrop: (() => void) | null = null;
+  let destroyed = false;
   let unlistenDragOut: (() => void) | null = null;
   let unregister: (() => void) | null = null;
   let unsubscribe: (() => void) | null = null;
@@ -1069,11 +1078,23 @@
     unsubscribe = onContentChanged((a, c) => {
       if (a === accountId && c === container) scheduleRefresh();
     });
-    unlistenDragOut = await api.onDragOutEnded(() => {
-      draggingOut = false;
-      dragging = false;
-    });
-    unlistenDrop = await getCurrentWebview().onDragDropEvent((e) => {
+    // The listeners arrive asynchronously; if the pane was closed (or its
+    // container changed) meanwhile, remove them at once instead of leaking.
+    const keep = (unlisten: () => void) => {
+      if (destroyed) {
+        unlisten();
+        return null;
+      }
+      return unlisten;
+    };
+    unlistenDragOut = keep(
+      await api.onDragOutEnded(() => {
+        draggingOut = false;
+        dragging = false;
+      }),
+    );
+    if (destroyed) return;
+    const unlisten = await getCurrentWebview().onDragDropEvent((e) => {
       // Our own files dragged out (and maybe back over the window) aren't uploads.
       if (draggingOut) return;
       const p = e.payload;
@@ -1090,8 +1111,10 @@
         if (target !== null) uploadPaths(p.paths, target);
       }
     });
+    unlistenDrop = keep(unlisten);
   });
   onDestroy(() => {
+    destroyed = true;
     unregister?.();
     unsubscribe?.();
     if (drag.src?.paneKey === paneKey) endDrag();
@@ -1147,7 +1170,7 @@
   {#if dragging}
     <div class="drop-hint">Drop to upload to <strong>{container}/{uploadTarget ?? prefix}</strong></div>
   {/if}
-  <table>
+  <table bind:this={tableEl}>
     <thead>
       <tr>
         <th class="check">

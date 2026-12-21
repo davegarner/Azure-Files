@@ -9,11 +9,11 @@
 //! Spec: <https://learn.microsoft.com/rest/api/storageservices/datalakestoragegen2/path/create>
 
 use azure_core::{
-    error::{CheckSuccessOptions, ErrorKind},
-    http::{headers::HeaderName, Context, Method, PipelineSendOptions, Request, Url},
+    error::ErrorKind,
+    http::{headers::HeaderName, Method, Request, Url},
 };
 
-use crate::client::{AccountClient, SERVICE_VERSION};
+use crate::client::AccountClient;
 
 const CONTINUATION: HeaderName = HeaderName::from_static("x-ms-continuation");
 
@@ -59,15 +59,7 @@ fn rename_source(client: &AccountClient, container: &str, path: &str) -> String 
 }
 
 async fn send(client: &AccountClient, mut request: Request, success: &'static [u16]) -> azure_core::Result<Option<String>> {
-    request.insert_header("x-ms-version", SERVICE_VERSION);
-    let rsp = client
-        .pipeline()
-        .send(
-            &Context::new(),
-            &mut request,
-            Some(PipelineSendOptions { check_success: CheckSuccessOptions { success_codes: success }, ..Default::default() }),
-        )
-        .await?;
+    let rsp = client.send_raw(&mut request, success).await?;
     Ok(rsp.headers().get_optional_string(&CONTINUATION).filter(|c| !c.is_empty()))
 }
 

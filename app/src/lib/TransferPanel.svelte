@@ -1,7 +1,7 @@
 <script lang="ts">
   // Bottom panel: live transfer queue with progress, speed, cancel and retry.
   import { onDestroy, onMount } from "svelte";
-  import { api, type TransferInfo } from "./api";
+  import { api, formatSize as fmt, type TransferInfo } from "./api";
 
   let { oncompleted }: { oncompleted?: (t: TransferInfo) => void } = $props();
 
@@ -40,21 +40,12 @@
   async function clearFinished() {
     await api.clearFinished();
     transfers = new Map([...transfers].filter(([, t]) => t.status === "queued" || t.status === "running"));
+    // Speed samples of cleared transfers are never needed again.
+    for (const id of samples.keys()) if (!transfers.has(id)) samples.delete(id);
   }
 
   function leaf(name: string) {
     return name.slice(name.lastIndexOf("/") + 1) || name;
-  }
-  function fmt(n: number): string {
-    if (n < 1024) return `${n} B`;
-    const u = ["KB", "MB", "GB", "TB"];
-    let v = n / 1024;
-    let i = 0;
-    while (v >= 1024 && i < u.length - 1) {
-      v /= 1024;
-      i++;
-    }
-    return `${v.toFixed(v < 10 ? 1 : 0)} ${u[i]}`;
   }
   function pct(t: TransferInfo) {
     return t.total > 0 ? Math.min(100, (t.done / t.total) * 100) : t.status === "completed" ? 100 : 0;

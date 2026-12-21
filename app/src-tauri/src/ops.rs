@@ -4,7 +4,7 @@ use azure_blob_core::ops::{self, BulkAction, BulkResult, DeletePolicy};
 use serde::Deserialize;
 use tauri::State;
 
-use crate::state::{client_for, AppState, CommandError};
+use crate::state::{AppState, CommandError};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,10 +14,18 @@ pub enum Action {
     Purge,
 }
 
+/// A bulk result where every item failed for want of sign-in is a sign-in
+/// error (the UI then offers Sign in); anything else is returned as is.
+fn bulk_outcome(result: BulkResult) -> Result<BulkResult, CommandError> {
+    if !result.failed.is_empty() && result.failed.iter().all(|f| f.auth) {
+        return Err(CommandError::sign_in(result.failed[0].error.clone()));
+    }
+    Ok(result)
+}
+
 #[tauri::command]
 pub async fn get_delete_policy(state: State<'_, AppState>, account_id: String) -> Result<DeletePolicy, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     Ok(ops::delete_policy(&client).await)
 }
 
@@ -32,8 +40,7 @@ pub async fn bulk_action(
     blobs: Vec<String>,
     folders: Vec<String>,
 ) -> Result<BulkResult, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     let action = match action {
         Action::Delete => BulkAction::Delete,
         Action::Restore => BulkAction::Restore,
@@ -57,10 +64,7 @@ pub async fn bulk_action(
             .map_err(CommandError::storage)?;
         ops::bulk(&client, &container, names, action).await
     };
-    if !result.failed.is_empty() && result.failed.iter().all(|f| f.auth) {
-        return Err(CommandError::sign_in(result.failed[0].error.clone()));
-    }
-    Ok(result)
+    bulk_outcome(result)
 }
 
 #[tauri::command]
@@ -70,8 +74,7 @@ pub async fn get_blob_properties(
     container: String,
     name: String,
 ) -> Result<ops::BlobProperties, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     ops::blob_properties(&client, &container, &name).await.map_err(CommandError::storage)
 }
 
@@ -86,9 +89,8 @@ pub async fn plan_rename(
     from: String,
     new_name: String,
 ) -> Result<Vec<ops::RenameItem>, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
-    ops::plan_rename(&client, &container, &from, &new_name).await.map_err(CommandError::invalid)
+    let client = state.client(&account_id).await?;
+    ops::plan_rename(&client, &container, &from, &new_name).await.map_err(CommandError::op)
 }
 
 #[tauri::command]
@@ -98,13 +100,8 @@ pub async fn run_renames(
     container: String,
     items: Vec<ops::RenameItem>,
 ) -> Result<BulkResult, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
-    let result = ops::run_renames(&client, &container, items).await;
-    if !result.failed.is_empty() && result.failed.iter().all(|f| f.auth) {
-        return Err(CommandError::sign_in(result.failed[0].error.clone()));
-    }
-    Ok(result)
+    let client = state.client(&account_id).await?;
+    bulk_outcome(ops::run_renames(&client, &container, items).await)
 }
 
 /// Plan pasting items from `src_container` into `dest_prefix` (same account).
@@ -120,11 +117,10 @@ pub async fn plan_paste(
     dest_prefix: String,
     mode: ops::PasteMode,
 ) -> Result<Vec<ops::RenameItem>, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     ops::plan_paste(&client, &src_container, &blobs, &folders, &dest_container, &dest_prefix, mode)
         .await
-        .map_err(CommandError::invalid)
+        .map_err(CommandError::op)
 }
 
 #[tauri::command]
@@ -138,13 +134,8 @@ pub async fn run_paste(
     folders: Vec<String>,
     mode: ops::PasteMode,
 ) -> Result<BulkResult, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
-    let result = ops::run_paste(&client, &src_container, &dest_container, items, &folders, mode).await;
-    if !result.failed.is_empty() && result.failed.iter().all(|f| f.auth) {
-        return Err(CommandError::sign_in(result.failed[0].error.clone()));
-    }
-    Ok(result)
+    let client = state.client(&account_id).await?;
+    bulk_outcome(ops::run_paste(&client, &src_container, &dest_container, items, &folders, mode).await)
 }
 
 #[tauri::command]
@@ -155,22 +146,19 @@ pub async fn create_folder(
     parent: String,
     name: String,
 ) -> Result<String, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
-    ops::create_folder(&client, &container, &parent, &name).await.map_err(CommandError::invalid)
+    let client = state.client(&account_id).await?;
+    ops::create_folder(&client, &container, &parent, &name).await.map_err(CommandError::op)
 }
 
 #[tauri::command]
 pub async fn create_container(state: State<'_, AppState>, account_id: String, name: String) -> Result<(), CommandError> {
     ops::validate_container_name(&name).map_err(CommandError::invalid)?;
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     ops::create_container(&client, &name).await.map_err(CommandError::storage)
 }
 
 #[tauri::command]
 pub async fn delete_container(state: State<'_, AppState>, account_id: String, name: String) -> Result<(), CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     ops::delete_container(&client, &name).await.map_err(CommandError::storage)
 }

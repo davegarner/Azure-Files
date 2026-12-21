@@ -3,12 +3,12 @@
 //! <https://learn.microsoft.com/rest/api/storageservices/list-blobs>
 
 use azure_core::{
-    error::{CheckSuccessOptions, ErrorKind},
-    http::{Context, Method, PipelineSendOptions, Request},
+    error::ErrorKind,
+    http::{Method, Request},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::client::{AccountClient, SERVICE_VERSION};
+use crate::client::AccountClient;
 
 /// One file-like blob.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -221,7 +221,7 @@ pub async fn list_folder(
     }
     let text = send_list(client, url).await?;
     parse_list_blobs_xml(&text)
-        .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))
+        .map_err(parse_error)
 }
 
 /// Every blob under `prefix` (recursive). With `include_deleted`, soft-deleted
@@ -267,7 +267,7 @@ async fn flat_page(
     }
     let text = send_list(client, url).await?;
     parse_list_blobs_xml(&text)
-        .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))
+        .map_err(parse_error)
 }
 
 /// Totals for everything under a folder prefix (recursive).
@@ -340,7 +340,7 @@ pub(crate) async fn list_snapshots_and_versions(
         }
         let text = send_list(client, url).await?;
         let page = parse_raw(&text)
-            .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}")))?;
+            .map_err(parse_error)?;
         out.extend(page.blobs.into_iter().filter(|b| b.entry.name == blob_name));
         match page.next_marker {
             Some(m) => marker = Some(m),
@@ -349,18 +349,13 @@ pub(crate) async fn list_snapshots_and_versions(
     }
 }
 
+fn parse_error(e: impl std::fmt::Display) -> azure_core::Error {
+    azure_core::Error::with_message(ErrorKind::DataConversion, format!("could not parse list response: {e}"))
+}
+
 async fn send_list(client: &AccountClient, url: url::Url) -> azure_core::Result<String> {
     let mut request = Request::new(url, Method::Get);
-    request.insert_header("x-ms-version", SERVICE_VERSION);
-    let rsp = client
-        .pipeline()
-        .send(
-            &Context::new(),
-            &mut request,
-            Some(PipelineSendOptions { check_success: CheckSuccessOptions { success_codes: &[200] }, ..Default::default() }),
-        )
-        .await?;
-    let body = rsp.into_body();
+    let body = client.send_raw(&mut request, &[200]).await?.into_body();
     std::str::from_utf8(body.as_ref())
         .map(str::to_owned)
         .map_err(|e| azure_core::Error::with_message(ErrorKind::DataConversion, format!("list response not UTF-8: {e}")))

@@ -80,11 +80,19 @@ fn dir_size(p: &Path) -> u64 {
         .sum()
 }
 
-fn view(state: &SettingsState) -> SettingsView {
+/// Run blocking file-system work off the async worker threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tauri::async_runtime::spawn_blocking(f).await.expect("blocking task panicked")
+}
+
+async fn view(state: &SettingsState) -> SettingsView {
     let root = state.cache_root();
     let custom = state.settings.lock().expect("settings lock").cache_dir.clone();
+    // Walks the whole cache folder, which may be large or on a network drive.
+    let walk_root = root.clone();
+    let cache_bytes = blocking(move || dir_size(&walk_root)).await;
     SettingsView {
-        cache_bytes: dir_size(&root),
+        cache_bytes,
         cache_root: root.to_string_lossy().into_owned(),
         custom_cache_dir: custom.map(|p| p.to_string_lossy().into_owned()),
         default_cache_dir: state.default_cache.to_string_lossy().into_owned(),
@@ -93,7 +101,7 @@ fn view(state: &SettingsState) -> SettingsView {
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, SettingsState>) -> Result<SettingsView, CommandError> {
-    Ok(view(&state))
+    Ok(view(&state).await)
 }
 
 /// Set the cache folder; None returns to the system location. Cached files
@@ -120,7 +128,7 @@ pub async fn set_cache_dir(state: State<'_, SettingsState>, dir: Option<String>)
     let new = Settings { cache_dir: dir };
     state.save(&new)?;
     *state.settings.lock().expect("settings lock") = new;
-    Ok(view(&state))
+    Ok(view(&state).await)
 }
 
 /// Delete every cached copy in the current cache location.
@@ -131,11 +139,11 @@ pub async fn clear_cache(
 ) -> Result<SettingsView, CommandError> {
     opened.clear();
     let root = state.cache_root();
-    match std::fs::remove_dir_all(&root) {
+    match blocking(move || std::fs::remove_dir_all(&root)).await {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         // A file still open in another app (Windows) keeps part of the cache.
         Err(e) => return Err(CommandError::internal(format!("Some cached files could not be deleted (still open?): {e}"))),
     }
-    Ok(view(&state))
+    Ok(view(&state).await)
 }

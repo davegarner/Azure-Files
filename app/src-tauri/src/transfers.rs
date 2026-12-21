@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     settings::SettingsState,
-    state::{client_for, AppState, CommandError},
+    state::{AppState, CommandError},
     watch::OpenedFiles,
 };
 
@@ -88,6 +88,9 @@ enum After {
 struct Job {
     info: TransferInfo,
     cancel: CancelToken,
+    /// Bumped by Retry: a task still waiting for a slot from an earlier run
+    /// sees a newer run and exits, so a job never runs twice at once.
+    run: u64,
     after: Option<After>,
     /// Blob last-modified as listed when Open was requested.
     remote_ms: Option<i64>,
@@ -117,6 +120,27 @@ impl TransferManager {
     }
 
     fn enqueue(&self, app: &AppHandle, kind: Kind, account_id: &str, container: &str, item: &Item) -> u64 {
+        let info = {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            self.insert_job(&mut jobs, kind, account_id, container, item, None, None)
+        };
+        let id = info.id;
+        let _ = app.emit(EVENT, info);
+        id
+    }
+
+    /// Add a queued job (caller holds the jobs lock and emits the returned info).
+    #[allow(clippy::too_many_arguments)]
+    fn insert_job(
+        &self,
+        jobs: &mut HashMap<u64, Job>,
+        kind: Kind,
+        account_id: &str,
+        container: &str,
+        item: &Item,
+        after: Option<After>,
+        remote_ms: Option<i64>,
+    ) -> TransferInfo {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let info = TransferInfo {
             id,
@@ -130,16 +154,18 @@ impl TransferManager {
             status: Status::Queued,
             error: None,
         };
-        self.jobs
-            .lock()
-            .expect("jobs lock")
-            .insert(id, Job { info: info.clone(), cancel: CancelToken::new(), after: None, remote_ms: None });
-        let _ = app.emit(EVENT, info);
-        id
+        jobs.insert(id, Job { info: info.clone(), cancel: CancelToken::new(), run: 0, after, remote_ms });
+        info
     }
 }
 
 fn spawn_job(app: AppHandle, id: u64) {
+    let run = {
+        let mgr = app.state::<TransferManager>();
+        let jobs = mgr.jobs.lock().expect("jobs lock");
+        let Some(job) = jobs.get(&id) else { return };
+        job.run
+    };
     tauri::async_runtime::spawn(async move {
         let mgr = app.state::<TransferManager>();
         let state = app.state::<AppState>();
@@ -148,6 +174,9 @@ fn spawn_job(app: AppHandle, id: u64) {
         let (info, cancel) = {
             let jobs = mgr.jobs.lock().expect("jobs lock");
             let Some(job) = jobs.get(&id) else { return };
+            if job.run != run {
+                return; // retried while this task waited: the newer task runs it
+            }
             (job.info.clone(), job.cancel.clone())
         };
         if cancel.is_cancelled() {
@@ -177,8 +206,7 @@ fn spawn_job(app: AppHandle, id: u64) {
         };
 
         let result: Result<u64, String> = async {
-            let account = state.account(&info.account_id).map_err(|e| e.message().to_string())?;
-            let client = client_for(&state, &account).await.map_err(|e| e.message().to_string())?;
+            let client = state.client(&info.account_id).await.map_err(|e| e.message().to_string())?;
             let local = PathBuf::from(&info.local_path);
             let r = match info.kind {
                 Kind::Upload => upload_file(&client, &info.container, &info.blob_name, &local, progress, &cancel).await,
@@ -209,8 +237,7 @@ fn spawn_job(app: AppHandle, id: u64) {
             (Ok(_), Kind::Upload) if opened.is_tracked(&info.local_path) => {
                 // Saved back from an opened file: the copy now matches the blob.
                 let remote_ms = async {
-                    let account = state.account(&info.account_id).ok()?;
-                    let client = client_for(&state, &account).await.ok()?;
+                    let client = state.client(&info.account_id).await.ok()?;
                     azure_blob_core::ops::blob_properties(&client, &info.container, &info.blob_name).await.ok()?.last_modified_ms
                 }
                 .await;
@@ -249,8 +276,7 @@ pub async fn plan_upload(
     prefix: String,
     paths: Vec<String>,
 ) -> Result<Vec<Item>, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let expanded = tauri::async_runtime::spawn_blocking(move || expand_uploads(&paths, &prefix))
         .await
@@ -288,8 +314,7 @@ pub async fn plan_download(
     folders: Vec<String>,
     dest_dir: String,
 ) -> Result<Vec<Item>, CommandError> {
-    let account = state.account(&account_id)?;
-    let client = client_for(&state, &account).await?;
+    let client = state.client(&account_id).await?;
     let dest = PathBuf::from(&dest_dir);
 
     let mut blobs: Vec<(String, u64)> = blob_names.into_iter().zip(blob_sizes.into_iter().chain(std::iter::repeat(0))).collect();
@@ -418,12 +443,22 @@ fn fetch_cached(
         return Ok(OpenResult { local_path: local, downloading: false, local_changes });
     }
 
+    // Check again and queue under one lock, so two quick Opens of the same
+    // blob share one download instead of both writing the same file.
     let item = Item { blob_name: blob_name.to_string(), local_path: local.clone(), size, exists: false };
-    let id = mgr.enqueue(app, Kind::Download, account_id, container, &item);
-    if let Some(job) = mgr.jobs.lock().expect("jobs lock").get_mut(&id) {
-        job.after = after;
-        job.remote_ms = last_modified_ms;
-    }
+    let info = {
+        let mut jobs = mgr.jobs.lock().expect("jobs lock");
+        if let Some(job) = active_download(&mut jobs, &local) {
+            if after.is_some() {
+                job.after = after;
+                job.remote_ms = last_modified_ms;
+            }
+            return Ok(OpenResult { local_path: local, downloading: true, local_changes: false });
+        }
+        mgr.insert_job(&mut jobs, Kind::Download, account_id, container, &item, after, last_modified_ms)
+    };
+    let id = info.id;
+    let _ = app.emit(EVENT, info);
     spawn_job(app.clone(), id);
     Ok(OpenResult { local_path: local, downloading: true, local_changes: false })
 }
@@ -603,6 +638,7 @@ pub fn retry_transfer(app: AppHandle, mgr: State<'_, TransferManager>, id: u64) 
             return;
         }
         job.cancel = CancelToken::new();
+        job.run += 1;
     }
     mgr.update(&app, id, |i| {
         i.status = Status::Queued;

@@ -11,7 +11,7 @@ use std::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::state::{client_for, AppState, CommandError};
+use crate::state::{AppState, CommandError};
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
 pub const EVENT: &str = "opened-file-changed";
@@ -187,8 +187,7 @@ pub async fn save_back(
         .len();
 
     if !force {
-        let account = state.account(&account_id)?;
-        let client = client_for(&state, &account).await?;
+        let client = state.client(&account_id).await?;
         match azure_blob_core::ops::blob_properties(&client, &container, &blob_name).await {
             Ok(p) => {
                 // 1 s slack: listing times and header times are rounded differently.

@@ -1,7 +1,7 @@
 ## Goal
 Lightweight macOS + Windows Rust app to view/upload/download Azure Blob Storage across user-configured storage accounts (tray icon opens app window).
 ## Now
-v0.1.0 released on Gitea (Mac dmg + Windows msi/setup.exe). v0.1.1 = folder size/count/latest-modified + summary line at top of listing (user confirmed UI 2026-12-11). Remaining: Mac CI runner, optional auto-update, code signing (deferred).
+v0.1.0 released on Gitea (Mac dmg + Windows msi/setup.exe). v0.1.4 released on Gitea 2026-12-21 (release id 244, tag v0.1.4, Mac universal dmg only, SHA-256 d9210915…57e9); Windows installers not built for it. v0.1.1 = folder size/count/latest-modified + summary line at top of listing (user confirmed UI 2026-12-11). Remaining: Mac CI runner, optional auto-update, code signing (deferred).
 M7a committed d751e9e, user confirmed on Mac "works brilliant" (2026-12-20). M7b committed c3f2108, user confirmed "works great" (2026-12-20). M7c committed b82775b, user confirmed on Mac "works great" (2026-12-20): watch.rs polls opened files every 2s -> "opened-file-changed" -> SaveBackDialog (conflict check vs blob last-modified); Space = Quick Look (mac); drag files out via `drag` 2.2.0 crate (cached files only; others download first).
 M8 multi-pane workspace committed 0a83b99 (+ fix 692a5f4); Finder-drop-on-Retina fix 2ff002c, user confirmed (2026-12-21). Top button bar (CommandBar.svelte + commands.ts; panes report commands() with the same rules as the context menu; per-pane action buttons moved into the bar) committed as v0.1.4 / build label M8.004 (app/src/lib/build.ts, shown in footer), awaiting user test. User asked: bump version and build label on each build.
 ## Next

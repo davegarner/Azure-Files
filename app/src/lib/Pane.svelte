@@ -5,6 +5,7 @@
   import { api, toError, type Account, type CommandError, type TransferInfo } from "./api";
   import BlobBrowser from "./BlobBrowser.svelte";
   import PromptDialog from "./PromptDialog.svelte";
+  import type { Commands } from "./commands";
 
   let {
     paneKey,
@@ -83,6 +84,12 @@
   export function refresh() {
     if (container && browser) browser.refresh();
     else refreshContainers();
+  }
+
+  /** For the top button bar: the browser's commands, or just Refresh on the container list. */
+  export function commands(): Commands {
+    if (container && browser) return browser.commands();
+    return { refresh: { enabled: !!account && !listing, run: refreshContainers } };
   }
 
   export function transferCompleted(t: TransferInfo) {

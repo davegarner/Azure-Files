@@ -25,6 +25,7 @@
   import PromptDialog from "./PromptDialog.svelte";
   import PropertiesDialog from "./PropertiesDialog.svelte";
   import { clipboard } from "./clipboard.svelte";
+  import type { Command, Commands } from "./commands";
   import {
     contentChanged,
     drag,
@@ -887,6 +888,77 @@
     ];
   }
 
+  // ---------- button bar ----------
+
+  /** What the top button bar can do in this pane now (same rules as the menus). */
+  export function commands(): Commands {
+    const up: Command = {
+      enabled: true,
+      run: () => (prefix ? load(parentPrefix, false) : onback()),
+      reason: "",
+    };
+    const refreshCmd: Command = { enabled: !loading, run: refresh };
+    const nothing = selCount === 0 ? "Select files or folders first" : "";
+    if (showDeleted) {
+      const restorable = selDeletedFiles + selFolders.size;
+      return {
+        up,
+        refresh: refreshCmd,
+        restore: {
+          enabled: !working && restorable > 0,
+          run: () => runBulk("restore"),
+          label: `Restore${n(restorable)}`,
+          reason: restorable > 0 ? "" : "Select deleted items first",
+        },
+        purge: {
+          enabled: !working && !purgeBlockedReason && restorable > 0,
+          run: () => (confirmMode = "purge"),
+          reason: purgeBlockedReason || (restorable > 0 ? "" : "Select deleted items first"),
+        },
+      };
+    }
+    const single = selectedBlobs.length === 1 && selCount === 1;
+    const oneFile = single ? "" : "Select one file";
+    const toPane = (mode: PasteMode): Command => ({
+      enabled: canClip && !busy,
+      run: () => sendToNextPane(mode),
+      reason: nothing,
+    });
+    return {
+      up,
+      refresh: refreshCmd,
+      newFolder: { enabled: !busy, run: () => (prompt = "newFolder") },
+      upload: { enabled: !busy, run: pickFiles },
+      uploadFolder: { enabled: !busy, run: pickFolder },
+      download: { enabled: !busy && selCount > 0, run: downloadSelected, label: `Download${n(selCount)}`, reason: nothing },
+      cut: { enabled: canClip, run: () => copySelection("move"), reason: nothing },
+      copy: { enabled: canClip, run: () => copySelection("copy"), reason: nothing },
+      paste: {
+        enabled: !busy && clip !== null && pasteBlockedReason === "",
+        run: () => paste(),
+        label: `${clip?.mode === "move" ? "Move Here" : "Paste"}${n(clipCount)}`,
+        reason: pasteBlockedReason,
+      },
+      duplicate: { enabled: canClip && !busy, run: duplicate, reason: nothing },
+      ...(isMac ? { view: { enabled: single, run: quickLook, reason: oneFile } } : {}),
+      open: { enabled: canOpen, run: openSelection, reason: nothing },
+      rename: {
+        enabled: !busy && renameTarget !== null,
+        run: () => (prompt = "rename"),
+        reason: renameTarget ? "" : "Select one file or folder",
+      },
+      properties: { enabled: canShowProperties, run: showProperties, reason: renameTarget ? "" : "Select one file or folder" },
+      delete: {
+        enabled: !working && selCount > 0,
+        run: () => (confirmMode = "delete"),
+        label: `Delete${n(selCount)}`,
+        reason: nothing,
+      },
+      copyToPane: toPane("copy"),
+      moveToPane: toPane("move"),
+    };
+  }
+
   function rowContextMenu(e: MouseEvent, it: Item) {
     e.preventDefault();
     e.stopPropagation();
@@ -1046,29 +1118,7 @@
 </nav>
 
 <div class="actions">
-  {#if !showDeleted}
-    <button onclick={pickFiles} disabled={planning || working}>Upload files</button>
-    <button class="secondary" onclick={pickFolder} disabled={planning || working}>Upload folder</button>
-    <button class="secondary" onclick={() => (prompt = "newFolder")} disabled={planning || working}>New folder</button>
-    <button class="secondary" onclick={() => (prompt = "rename")} disabled={planning || working || !renameTarget}
-      title={renameTarget ? "" : "Select one file or folder to rename"}>Rename</button>
-    <button class="secondary" onclick={downloadSelected} disabled={planning || working || selCount === 0}>
-      Download{selCount > 0 ? ` (${selCount})` : ""}
-    </button>
-    <button class="secondary danger-text" onclick={() => (confirmMode = "delete")} disabled={working || selCount === 0}>
-      Delete{selCount > 0 ? ` (${selCount})` : ""}
-    </button>
-  {:else}
-    <button onclick={() => runBulk("restore")} disabled={working || selDeletedFiles + selFolders.size === 0}>
-      Restore{selDeletedFiles + selFolders.size > 0 ? ` (${selDeletedFiles + selFolders.size})` : ""}
-    </button>
-    <button class="secondary danger-text" onclick={() => (confirmMode = "purge")}
-      disabled={working || !!purgeBlockedReason || selDeletedFiles + selFolders.size === 0}
-      title={purgeBlockedReason}>
-      Delete permanently
-    </button>
-    {#if purgeBlockedReason}<span class="muted small">{purgeBlockedReason}</span>{/if}
-  {/if}
+  {#if showDeleted && purgeBlockedReason}<span class="muted small">{purgeBlockedReason}</span>{/if}
   <span class="spacer"></span>
   <label class="toggle-deleted" title={policy?.known && !policy.softDeleteEnabled ? "Soft delete is off for this account" : ""}>
     <input type="checkbox" checked={showDeleted} onchange={toggleDeleted} disabled={working} /> Show deleted

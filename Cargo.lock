@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "azure-blob-client"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "azure-blob-core",
  "drag",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "azure-blob-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",

@@ -7,6 +7,7 @@
   import { api, toError, type Account, type ChangedFile } from "$lib/api";
   import AddAccountDialog from "$lib/AddAccountDialog.svelte";
   import Pane from "$lib/Pane.svelte";
+  import CommandBar from "$lib/CommandBar.svelte";
   import TransferPanel from "$lib/TransferPanel.svelte";
   import SettingsDialog from "$lib/SettingsDialog.svelte";
   import SaveBackDialog from "$lib/SaveBackDialog.svelte";
@@ -170,6 +171,9 @@
     <button class="secondary" onclick={() => (showAdd = true)}>Add account</button>
     <button class="gear" title="Settings" aria-label="Settings" onclick={() => (showSettings = true)}>⚙︎</button>
   </header>
+  {#if accountsLoaded && accounts.length > 0}
+    <CommandBar commands={paneRefs[active]?.commands() ?? {}} multiPane={layout > 1} />
+  {/if}
 
   <main>
     {#if loadError}<p class="error">{loadError}</p>{/if}
@@ -288,8 +292,8 @@
   }
 
   .layout {
-    display: grid;
-    grid-template-rows: auto 1fr auto;
+    display: flex;
+    flex-direction: column;
     height: 100vh;
   }
   .layout.drag-copy,
@@ -357,6 +361,7 @@
     color: var(--text);
   }
   main {
+    flex: 1;
     min-height: 0;
     padding: 8px;
     display: flex;

@@ -13,13 +13,12 @@ use std::{
 };
 
 use azure_blob_core::transfers::{
-    self as core_tx, blob_exists, download_blob, expand_uploads, list_all_under, local_path_for, upload_file,
+    self as core_tx, download_blob, expand_uploads, list_all_under, local_path_for, upload_file,
     CancelToken, TransferError,
 };
-use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     settings::SettingsState,
@@ -28,7 +27,6 @@ use crate::{
 };
 
 const MAX_CONCURRENT: usize = 4;
-const EXISTS_CHECKS_IN_FLIGHT: usize = 8;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 pub const EVENT: &str = "transfer-update";
 
@@ -166,103 +164,112 @@ fn spawn_job(app: AppHandle, id: u64) {
         let Some(job) = jobs.get(&id) else { return };
         job.run
     };
+    let slots = app.state::<TransferManager>().slots.clone();
     tauri::async_runtime::spawn(async move {
-        let mgr = app.state::<TransferManager>();
-        let state = app.state::<AppState>();
-        let Ok(_permit) = mgr.slots.clone().acquire_owned().await else { return };
+        let Ok(permit) = slots.acquire_owned().await else { return };
+        // A running job's future is several KB. Boxing it only once a slot is
+        // free keeps each of the (possibly 100,000s of) waiting tasks small.
+        Box::pin(run_job(app, id, run, permit)).await;
+    });
+}
 
-        let (info, cancel) = {
-            let jobs = mgr.jobs.lock().expect("jobs lock");
-            let Some(job) = jobs.get(&id) else { return };
-            if job.run != run {
-                return; // retried while this task waited: the newer task runs it
-            }
-            (job.info.clone(), job.cancel.clone())
-        };
-        if cancel.is_cancelled() {
-            mgr.update(&app, id, |i| i.status = Status::Cancelled);
-            return;
+/// Run job `id` (holding one of the `MAX_CONCURRENT` slots) unless it was
+/// retried since this task was queued (`run` is then stale).
+async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermit) {
+    let mgr = app.state::<TransferManager>();
+    let state = app.state::<AppState>();
+
+    let (info, cancel) = {
+        let jobs = mgr.jobs.lock().expect("jobs lock");
+        let Some(job) = jobs.get(&id) else { return };
+        if job.run != run {
+            return; // retried while this task waited: the newer task runs it
         }
-        mgr.update(&app, id, |i| {
-            i.status = Status::Running;
-            i.done = 0;
-            i.error = None;
-        });
+        (job.info.clone(), job.cancel.clone())
+    };
+    if cancel.is_cancelled() {
+        mgr.update(&app, id, |i| i.status = Status::Cancelled);
+        return;
+    }
+    mgr.update(&app, id, |i| {
+        i.status = Status::Running;
+        i.done = 0;
+        i.error = None;
+    });
 
-        // Throttled progress events.
-        let done = Arc::new(AtomicU64::new(0));
-        let last_emit = Arc::new(Mutex::new(Instant::now()));
-        let progress: core_tx::ProgressFn = {
-            let (app, done, last_emit) = (app.clone(), done.clone(), last_emit.clone());
-            Arc::new(move |n| {
-                let now_done = done.fetch_add(n, Ordering::Relaxed) + n;
-                let mut last = last_emit.lock().expect("emit lock");
-                if last.elapsed() >= PROGRESS_EVERY {
-                    *last = Instant::now();
-                    drop(last);
-                    app.state::<TransferManager>().update(&app, id, |i| i.done = now_done);
-                }
-            })
+    // Throttled progress events.
+    let done = Arc::new(AtomicU64::new(0));
+    let last_emit = Arc::new(Mutex::new(Instant::now()));
+    let progress: core_tx::ProgressFn = {
+        let (app, done, last_emit) = (app.clone(), done.clone(), last_emit.clone());
+        Arc::new(move |n| {
+            let now_done = done.fetch_add(n, Ordering::Relaxed) + n;
+            let mut last = last_emit.lock().expect("emit lock");
+            if last.elapsed() >= PROGRESS_EVERY {
+                *last = Instant::now();
+                drop(last);
+                app.state::<TransferManager>().update(&app, id, |i| i.done = now_done);
+            }
+        })
+    };
+
+    let result: Result<u64, String> = async {
+        let client = state.client(&info.account_id).await.map_err(|e| e.message().to_string())?;
+        let local = PathBuf::from(&info.local_path);
+        let r = match info.kind {
+            Kind::Upload => upload_file(&client, &info.container, &info.blob_name, &local, progress, &cancel).await,
+            Kind::Download => download_blob(&client, &info.container, &info.blob_name, &local, progress, &cancel).await,
         };
+        r.map_err(|e| match e {
+            TransferError::Cancelled => "__cancelled__".to_string(),
+            e if e.is_auth() => format!("Sign-in required: {e}"),
+            e => e.to_string(),
+        })
+    }
+    .await;
 
-        let result: Result<u64, String> = async {
-            let client = state.client(&info.account_id).await.map_err(|e| e.message().to_string())?;
-            let local = PathBuf::from(&info.local_path);
-            let r = match info.kind {
-                Kind::Upload => upload_file(&client, &info.container, &info.blob_name, &local, progress, &cancel).await,
-                Kind::Download => download_blob(&client, &info.container, &info.blob_name, &local, progress, &cancel).await,
+    let final_done = done.load(Ordering::Relaxed);
+    let opened = app.state::<OpenedFiles>();
+    let open_error = match (&result, info.kind) {
+        (Ok(_), Kind::Download) => {
+            // Read now: Open may have been requested while downloading.
+            let (after, remote_ms) = {
+                let jobs = mgr.jobs.lock().expect("jobs lock");
+                jobs.get(&id).map(|j| (j.after.clone(), j.remote_ms)).unwrap_or((None, None))
             };
-            r.map_err(|e| match e {
-                TransferError::Cancelled => "__cancelled__".to_string(),
-                e if e.is_auth() => format!("Sign-in required: {e}"),
-                e => e.to_string(),
-            })
+            if matches!(after, Some(After::Open(_))) {
+                opened.track(&info.local_path, &info.account_id, &info.container, &info.blob_name, remote_ms, true);
+            }
+            after.and_then(|a| run_after(&a, &info.local_path).err()).map(|e| format!("Downloaded, but couldn't open it: {e}"))
         }
-        .await;
-
-        let final_done = done.load(Ordering::Relaxed);
-        let opened = app.state::<OpenedFiles>();
-        let open_error = match (&result, info.kind) {
-            (Ok(_), Kind::Download) => {
-                // Read now: Open may have been requested while downloading.
-                let (after, remote_ms) = {
-                    let jobs = mgr.jobs.lock().expect("jobs lock");
-                    jobs.get(&id).map(|j| (j.after.clone(), j.remote_ms)).unwrap_or((None, None))
-                };
-                if matches!(after, Some(After::Open(_))) {
-                    opened.track(&info.local_path, &info.account_id, &info.container, &info.blob_name, remote_ms, true);
-                }
-                after.and_then(|a| run_after(&a, &info.local_path).err()).map(|e| format!("Downloaded, but couldn't open it: {e}"))
+        (Ok(_), Kind::Upload) if opened.is_tracked(&info.local_path) => {
+            // Saved back from an opened file: the copy now matches the blob.
+            let remote_ms = async {
+                let client = state.client(&info.account_id).await.ok()?;
+                azure_blob_core::ops::blob_properties(&client, &info.container, &info.blob_name).await.ok()?.last_modified_ms
             }
-            (Ok(_), Kind::Upload) if opened.is_tracked(&info.local_path) => {
-                // Saved back from an opened file: the copy now matches the blob.
-                let remote_ms = async {
-                    let client = state.client(&info.account_id).await.ok()?;
-                    azure_blob_core::ops::blob_properties(&client, &info.container, &info.blob_name).await.ok()?.last_modified_ms
-                }
-                .await;
-                opened.mark_uploaded(&info.local_path, remote_ms);
-                None
-            }
-            _ => None,
-        };
-        mgr.update(&app, id, |i| match result {
-            Ok(bytes) => {
-                i.status = Status::Completed;
-                i.done = bytes;
-                i.total = i.total.max(bytes);
-                i.error = open_error;
-            }
-            Err(e) if e == "__cancelled__" => {
-                i.status = Status::Cancelled;
-                i.done = final_done;
-            }
-            Err(e) => {
-                i.status = Status::Failed;
-                i.done = final_done;
-                i.error = Some(e);
-            }
-        });
+            .await;
+            opened.mark_uploaded(&info.local_path, remote_ms);
+            None
+        }
+        _ => None,
+    };
+    mgr.update(&app, id, |i| match result {
+        Ok(bytes) => {
+            i.status = Status::Completed;
+            i.done = bytes;
+            i.total = i.total.max(bytes);
+            i.error = open_error;
+        }
+        Err(e) if e == "__cancelled__" => {
+            i.status = Status::Cancelled;
+            i.done = final_done;
+        }
+        Err(e) => {
+            i.status = Status::Failed;
+            i.done = final_done;
+            i.error = Some(e);
+        }
     });
 }
 
@@ -283,22 +290,20 @@ pub async fn plan_upload(
         .map_err(CommandError::internal)?
         .map_err(CommandError::internal)?;
 
-    let client_ref = &client;
-    let container_ref = &container;
-    futures::stream::iter(expanded)
-        .map(|u| async move {
-            let exists = blob_exists(client_ref, container_ref, &u.blob_name).await?;
-            Ok::<_, TransferError>(Item {
-                blob_name: u.blob_name,
-                local_path: u.local_path.to_string_lossy().into_owned(),
-                size: u.size,
-                exists,
-            })
-        })
-        .buffered(EXISTS_CHECKS_IN_FLIGHT)
-        .try_collect()
+    // One listing of the destination instead of a HEAD per file.
+    let names: Vec<String> = expanded.iter().map(|u| u.blob_name.clone()).collect();
+    let existing = azure_blob_core::listing::existing_names(&client, &container, &names)
         .await
-        .map_err(transfer_err)
+        .map_err(|e| transfer_err(TransferError::from(e)))?;
+    Ok(expanded
+        .into_iter()
+        .map(|u| Item {
+            exists: existing.contains(&u.blob_name),
+            blob_name: u.blob_name,
+            local_path: u.local_path.to_string_lossy().into_owned(),
+            size: u.size,
+        })
+        .collect())
 }
 
 /// `blob_names` are files; `folders` are prefixes (ending in "/") downloaded
@@ -597,7 +602,9 @@ fn transfer_err(e: TransferError) -> CommandError {
 
 // ---------- queue control ----------
 
-#[tauri::command]
+/// `async`: runs off the main thread (queueing a big folder emits an event
+/// per file and must not freeze the window).
+#[tauri::command(async)]
 pub fn start_transfers(
     app: AppHandle,
     mgr: State<'_, TransferManager>,
@@ -653,7 +660,7 @@ pub fn clear_finished(mgr: State<'_, TransferManager>) {
     mgr.jobs.lock().expect("jobs lock").retain(|_, j| matches!(j.info.status, Status::Queued | Status::Running));
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_transfers(mgr: State<'_, TransferManager>) -> Vec<TransferInfo> {
     let mut v: Vec<_> = mgr.jobs.lock().expect("jobs lock").values().map(|j| j.info.clone()).collect();
     v.sort_by_key(|i| i.id);

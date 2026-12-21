@@ -6,6 +6,9 @@ use azure_core::{
     error::ErrorKind,
     http::{Method, Request},
 };
+use std::collections::HashSet;
+
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::client::AccountClient;
@@ -236,7 +239,7 @@ pub async fn list_flat(
     let mut out = Vec::new();
     let mut marker: Option<String> = None;
     loop {
-        let page = flat_page(client, container, prefix, include_deleted, marker.as_deref()).await?;
+        let page = flat_page(client, container, prefix, include_deleted, marker.as_deref(), None).await?;
         out.extend(page.blobs);
         match page.next_marker {
             Some(m) => marker = Some(m),
@@ -252,12 +255,16 @@ async fn flat_page(
     prefix: &str,
     include_deleted: bool,
     marker: Option<&str>,
+    max_results: Option<u32>,
 ) -> azure_core::Result<ListPage> {
     let mut url = client.container_url(container);
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("restype", "container").append_pair("comp", "list");
         q.append_pair("include", if include_deleted { "deleted,metadata" } else { "metadata" });
+        if let Some(n) = max_results {
+            q.append_pair("maxresults", &n.to_string());
+        }
         if !prefix.is_empty() {
             q.append_pair("prefix", prefix);
         }
@@ -268,6 +275,81 @@ async fn flat_page(
     let text = send_list(client, url).await?;
     parse_list_blobs_xml(&text)
         .map_err(parse_error)
+}
+
+/// Below this many names, one HEAD each is cheaper than listing a folder of
+/// unknown size.
+const HEAD_ONLY_BELOW: usize = 50;
+/// Listing budget: one page (up to 5000 blobs) per this many names asked about.
+const NAMES_PER_LISTED_PAGE: usize = 1000;
+/// HEAD requests in flight when names are checked one by one.
+const HEADS_IN_FLIGHT: usize = 8;
+
+/// Which of `names` exist as live blobs (or, on hierarchical-namespace
+/// accounts, directories) in `container`: the same answer as one HEAD per
+/// name, in far fewer requests for large batches.
+///
+/// Many names: list the deepest folder containing them all, a page budget
+/// at a time, and look them up. Names the budget didn't reach (a huge
+/// destination folder), or every name if listing fails (e.g. a SAS that can
+/// read but not list), are then checked one by one, so this is never worse
+/// than checking each name.
+pub async fn existing_names(client: &AccountClient, container: &str, names: &[String]) -> azure_core::Result<HashSet<String>> {
+    let budget = (names.len() / NAMES_PER_LISTED_PAGE).max(1) as u32;
+    existing_names_with(client, container, names, budget, None).await
+}
+
+/// [`existing_names`] with an explicit page budget and page size (tests).
+#[doc(hidden)]
+pub async fn existing_names_with(
+    client: &AccountClient,
+    container: &str,
+    names: &[String],
+    max_pages: u32,
+    page_size: Option<u32>,
+) -> azure_core::Result<HashSet<String>> {
+    let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut found: HashSet<String> = HashSet::new();
+    if wanted.len() >= HEAD_ONLY_BELOW {
+        let prefix = common_folder(names);
+        let mut marker: Option<String> = None;
+        for _ in 0..max_pages {
+            let Ok(page) = flat_page(client, container, prefix, false, marker.as_deref(), page_size).await else {
+                break; // can't list here: check each name instead
+            };
+            found.extend(page.blobs.into_iter().filter(|b| wanted.contains(b.name.as_str())).map(|b| b.name));
+            match page.next_marker {
+                Some(m) => marker = Some(m),
+                // Listed everything under the folder: names not seen don't exist.
+                None => return Ok(found),
+            }
+        }
+    }
+    // Owned names: borrowed ones trip a compiler limitation (Send) in callers.
+    let unresolved: Vec<String> = wanted.into_iter().filter(|n| !found.contains(*n)).map(str::to_owned).collect();
+    let checks: Vec<azure_core::Result<Option<String>>> = futures::stream::iter(unresolved)
+        .map(|n| async move {
+            let exists = client.service.blob_container_client(container).blob_client(&n).exists().await?;
+            Ok(exists.then_some(n))
+        })
+        .buffer_unordered(HEADS_IN_FLIGHT)
+        .collect()
+        .await;
+    for c in checks {
+        found.extend(c?);
+    }
+    Ok(found)
+}
+
+/// Deepest folder prefix shared by every name: ["a/b/x", "a/b/c/y"] -> "a/b/".
+fn common_folder(names: &[String]) -> &str {
+    let Some(first) = names.first() else { return "" };
+    let mut len = first.len();
+    for n in &names[1..] {
+        len = first.bytes().zip(n.bytes()).take(len).take_while(|(a, b)| a == b).count();
+    }
+    // Cut at a '/' (one byte), never inside a multi-byte character.
+    first.as_bytes()[..len].iter().rposition(|&b| b == b'/').map_or("", |i| &first[..=i])
 }
 
 /// Totals for everything under a folder prefix (recursive).
@@ -308,7 +390,7 @@ pub async fn folder_stats(
     let mut stats = FolderStats::default();
     let mut marker: Option<String> = None;
     for _ in 0..max_pages {
-        let page = flat_page(client, container, prefix, false, marker.as_deref()).await?;
+        let page = flat_page(client, container, prefix, false, marker.as_deref(), None).await?;
         page.blobs.iter().for_each(|b| stats.add(b));
         match page.next_marker {
             Some(m) => marker = Some(m),
@@ -364,6 +446,18 @@ async fn send_list(client: &AccountClient, url: url::Url) -> azure_core::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_folder_cuts_at_a_slash() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(common_folder(&v(&["a/b/x", "a/b/c/y"])), "a/b/");
+        assert_eq!(common_folder(&v(&["a/bx", "a/by"])), "a/");
+        assert_eq!(common_folder(&v(&["x", "y"])), "");
+        assert_eq!(common_folder(&v(&["only/one.txt"])), "only/");
+        assert_eq!(common_folder(&v(&[])), "");
+        // Names that diverge inside a multi-byte character must not panic.
+        assert_eq!(common_folder(&v(&["d/é.txt", "d/è.txt"])), "d/");
+    }
 
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <EnumerationResults ServiceEndpoint="https://a.blob.core.windows.net/" ContainerName="c">

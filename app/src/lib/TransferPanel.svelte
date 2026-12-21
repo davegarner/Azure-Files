@@ -5,18 +5,30 @@
 
   let { oncompleted }: { oncompleted?: (t: TransferInfo) => void } = $props();
 
-  let transfers = $state<Map<number, TransferInfo>>(new Map());
+  // Latest state per transfer, kept outside the reactive graph: progress events
+  // arrive many times a second per running job, so they are folded into
+  // `pending` and applied to `list` at most once per animation frame.
+  const latest = new Map<number, TransferInfo>();
+  const pending = new Map<number, TransferInfo>();
+  let frame = 0;
+  // Newest first. Replaced (not mutated) on each flush so unchanged rows keep
+  // their identity and Svelte only re-renders the rows that moved.
+  let list = $state.raw<TransferInfo[]>([]);
   let expanded = $state(true);
   // Speed estimate per transfer: last (done, timeMs) sample.
   const samples = new Map<number, { done: number; at: number; bps: number }>();
   let unlisten: (() => void) | null = null;
+  let destroyed = false;
 
-  const list = $derived([...transfers.values()].sort((a, b) => b.id - a.id));
-  const active = $derived(list.filter((t) => t.status === "queued" || t.status === "running").length);
+  const active = $derived(list.filter(isLive).length);
   const finished = $derived(list.length - active);
 
+  function isLive(t: TransferInfo) {
+    return t.status === "queued" || t.status === "running";
+  }
+
   function apply(t: TransferInfo) {
-    const prev = transfers.get(t.id);
+    const prev = latest.get(t.id);
     const now = performance.now();
     const s = samples.get(t.id);
     if (t.status === "running" && s && now > s.at) {
@@ -25,23 +37,61 @@
     } else {
       samples.set(t.id, { done: t.done, at: now, bps: 0 });
     }
-    transfers.set(t.id, t);
-    transfers = new Map(transfers);
+    latest.set(t.id, t);
+    pending.set(t.id, t);
+    if (!frame) frame = requestAnimationFrame(flush);
     if (t.status === "completed" && prev?.status !== "completed") oncompleted?.(t);
-    if (t.status !== "completed" && t.status !== "cancelled" && t.status !== "failed") expanded = true;
+    if (isLive(t)) expanded = true;
+  }
+
+  // Index of `id` in a newest-first list, or where it would be inserted.
+  function slot(rows: TransferInfo[], id: number) {
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (rows[mid].id > id) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function flush() {
+    frame = 0;
+    if (destroyed || pending.size === 0) return;
+    const next = list.slice();
+    for (const t of pending.values()) {
+      const i = slot(next, t.id);
+      if (next[i]?.id === t.id) next[i] = t;
+      else next.splice(i, 0, t);
+    }
+    pending.clear();
+    list = next;
   }
 
   onMount(async () => {
-    unlisten = await api.onTransferUpdate(apply);
-    for (const t of await api.listTransfers()) apply(t);
+    const stop = await api.onTransferUpdate(apply);
+    if (destroyed) return stop();
+    unlisten = stop;
+    const initial = await api.listTransfers();
+    if (!destroyed) for (const t of initial) apply(t);
   });
-  onDestroy(() => unlisten?.());
+  onDestroy(() => {
+    destroyed = true;
+    unlisten?.();
+    if (frame) cancelAnimationFrame(frame);
+  });
 
   async function clearFinished() {
     await api.clearFinished();
-    transfers = new Map([...transfers].filter(([, t]) => t.status === "queued" || t.status === "running"));
-    // Speed samples of cleared transfers are never needed again.
-    for (const id of samples.keys()) if (!transfers.has(id)) samples.delete(id);
+    flush();
+    list = list.filter(isLive);
+    for (const id of latest.keys()) {
+      if (isLive(latest.get(id)!)) continue;
+      // Speed samples of cleared transfers are never needed again.
+      latest.delete(id);
+      samples.delete(id);
+    }
   }
 
   function leaf(name: string) {

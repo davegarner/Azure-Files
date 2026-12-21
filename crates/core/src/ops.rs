@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::{
     client::AccountClient,
     dfs,
-    listing::{list_flat, list_snapshots_and_versions},
+    listing::{existing_names, list_flat, list_snapshots_and_versions},
 };
 
 /// Concurrent requests for bulk operations.
@@ -509,15 +509,9 @@ pub async fn plan_rename(
         return Err("nothing to rename (the folder is empty)".into());
     }
 
-    let results: Vec<azure_core::Result<RenameItem>> = futures::stream::iter(pairs)
-        .map(|(from, to)| async move {
-            let exists = client.service.blob_container_client(container).blob_client(&to).exists().await?;
-            Ok(RenameItem { from, to, exists })
-        })
-        .buffered(BULK_PARALLEL)
-        .collect()
-        .await;
-    Ok(results.into_iter().collect::<azure_core::Result<Vec<_>>>()?)
+    let targets: Vec<String> = pairs.iter().map(|(_, to)| to.clone()).collect();
+    let existing = existing_names(client, container, &targets).await?;
+    Ok(pairs.into_iter().map(|(from, to)| RenameItem { exists: existing.contains(&to), from, to }).collect())
 }
 
 /// Flat namespace: copy each item then delete its source (a failed delete
@@ -656,17 +650,13 @@ pub async fn plan_paste(
         });
     }
 
-    let dest = client.service.blob_container_client(dest_container);
-    let dest = &dest;
-    let results: Vec<azure_core::Result<RenameItem>> = futures::stream::iter(pairs)
-        .map(|(from, to)| async move {
-            let exists = dest.blob_client(to.trim_end_matches('/')).exists().await?;
-            Ok(RenameItem { from, to, exists })
-        })
-        .buffered(BULK_PARALLEL)
-        .collect()
-        .await;
-    let items = results.into_iter().collect::<azure_core::Result<Vec<_>>>()?;
+    // A folder target ("x/") exists if a blob or directory named "x" does.
+    let targets: Vec<String> = pairs.iter().map(|(_, to)| to.trim_end_matches('/').to_string()).collect();
+    let existing = existing_names(client, dest_container, &targets).await?;
+    let items: Vec<RenameItem> = pairs
+        .into_iter()
+        .map(|(from, to)| RenameItem { exists: existing.contains(to.trim_end_matches('/')), from, to })
+        .collect();
     if atomic_move {
         if let Some(it) = items.iter().find(|i| i.exists && i.from.ends_with('/')) {
             return Err(OpError::Invalid(format!("a file or folder named {} already exists here", leaf(&it.to))));

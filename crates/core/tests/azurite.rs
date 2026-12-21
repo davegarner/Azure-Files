@@ -112,3 +112,35 @@ async fn folders_rename_and_delete() {
 
     ops::delete_container(&c, &container).await.unwrap();
 }
+
+/// existing_names gives the same answer as one HEAD per name, whichever way
+/// it gets there: full listing, listing cut short by its budget, or HEADs.
+#[tokio::test]
+#[ignore = "needs Azurite"]
+async fn existing_names_matches_head_per_name() {
+    use azure_blob_core::listing::existing_names_with;
+    use std::collections::HashSet;
+
+    let c = client();
+    let container = fresh_container(&c).await;
+    // 60 existing files in nested folders, plus a sibling folder outside the batch.
+    for i in 0..60 {
+        put(&c, &container, &format!("dest/sub{}/f{i}.txt", i % 3), b"x").await;
+    }
+    put(&c, &container, "other/f0.txt", b"x").await;
+    // Ask about the 60 plus 60 that don't exist, in the same folders.
+    let mut names: Vec<String> = (0..60).map(|i| format!("dest/sub{}/f{i}.txt", i % 3)).collect();
+    names.extend((0..60).map(|i| format!("dest/sub{}/new{i}.txt", i % 3)));
+    let expected: HashSet<String> = names[..60].iter().cloned().collect();
+
+    let full = existing_names_with(&c, &container, &names, 10, None).await.unwrap();
+    assert_eq!(full, expected, "complete listing");
+    let cut_short = existing_names_with(&c, &container, &names, 2, Some(7)).await.unwrap();
+    assert_eq!(cut_short, expected, "listing cut short, rest by HEAD");
+    let few = existing_names_with(&c, &container, &names[55..65], 10, None).await.unwrap();
+    assert_eq!(few, names[55..60].iter().cloned().collect::<HashSet<_>>(), "few names: HEAD only");
+    let none = existing_names_with(&c, &container, &(0..80).map(|i| format!("nowhere/{i}")).collect::<Vec<_>>(), 10, None)
+        .await
+        .unwrap();
+    assert!(none.is_empty(), "folder that doesn't exist");
+}

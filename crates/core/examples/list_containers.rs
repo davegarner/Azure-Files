@@ -8,7 +8,7 @@
 //! CONN_FILE=/path/to/conn.txt cargo run -p azure-blob-core --example list_containers
 //! ```
 
-use azure_blob_core::{client_from_conn_string, list_container_names, list_folder, ConnectionString};
+use azure_blob_core::{client_from_conn_string, ConnectionString, Storage};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,10 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cs = ConnectionString::parse(&std::fs::read_to_string(path)?)?;
     println!("account: {:?}", cs);
     let client = client_from_conn_string(&cs)?;
-    let names = list_container_names(&client).await?;
+    let names = client.list_roots().await?;
     for n in &names {
         println!("container: {n}");
-        let page = list_folder(&client, n, &prefix, None, 50, false).await?;
+        let page = client.list_folder(n, &prefix, None, 50, false).await?;
         for f in &page.folders {
             println!("  [dir]  {f}");
         }

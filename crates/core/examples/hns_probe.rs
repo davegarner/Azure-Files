@@ -8,10 +8,10 @@
 
 use azure_blob_core::{
     accounts::new_account_id,
-    client_from_conn_string, list_folder,
+    client_from_conn_string,
     ops::{self, BulkAction},
     transfers::list_all_under,
-    ConnectionString,
+    ConnectionString, Storage,
 };
 use azure_core::http::RequestContent;
 
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let r = ops::run_renames(&c, &container, plan).await;
     println!("rename: ok={} failed={:?}", r.succeeded, r.failed);
     let renamed = format!("{parent}hns-{id}-renamed/");
-    let root = list_folder(&c, &container, parent, None, 5000, false).await?;
+    let root = c.list_folder(&container, parent, None, 5000, false).await?;
     println!(
         "after rename: old visible={} new visible={}",
         root.folders.contains(&folder),
@@ -54,9 +54,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let r = ops::delete_selection(&c, &container, &[], &[renamed.clone()]).await?;
     println!("delete folder: ok={} failed={:?}", r.succeeded, r.failed);
-    let root = list_folder(&c, &container, parent, None, 5000, false).await?;
+    let root = c.list_folder(&container, parent, None, 5000, false).await?;
     println!("after delete: visible={}", root.folders.contains(&renamed));
-    let deleted_view = list_folder(&c, &container, parent, None, 5000, true).await?;
+    let deleted_view = c.list_folder(&container, parent, None, 5000, true).await?;
     let entry = deleted_view.blobs.iter().find(|b| format!("{}/", b.name) == renamed);
     println!("deleted view entry: {:?}", entry.map(|b| (b.deleted, b.is_directory, b.remaining_retention_days)));
 

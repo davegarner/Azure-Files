@@ -7,9 +7,9 @@
 //! ```
 
 use azure_blob_core::{
-    client_from_conn_string, list_folder,
-    ops::{bulk, delete_policy, BulkAction},
-    ConnectionString,
+    client_from_conn_string,
+    ops::{bulk, BulkAction},
+    ConnectionString, Storage, StorageError,
 };
 use azure_core::http::RequestContent;
 
@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let container = std::env::var("CONTAINER")?;
     let client = client_from_conn_string(&cs)?;
 
-    let policy = delete_policy(&client).await;
+    let policy = client.delete_policy().await;
     println!("policy: {policy:?}");
 
     let name = format!("_selftest/delete-probe-{}.txt", azure_blob_core::accounts::new_account_id());
@@ -33,8 +33,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = |deleted: bool| {
         let (client, container, name) = (&client, &container, &name);
         async move {
-            let page = list_folder(client, container, "_selftest/", None, 5000, deleted).await?;
-            Ok::<_, azure_core::Error>(page.blobs.into_iter().find(|b| &b.name == name).map(|b| (b.deleted, b.remaining_retention_days)))
+            let page = client.list_folder(container, "_selftest/", None, 5000, deleted).await?;
+            Ok::<_, StorageError>(page.blobs.into_iter().find(|b| &b.name == name).map(|b| (b.deleted, b.remaining_retention_days)))
         }
     };
     println!("after upload      : live={:?}", state(false).await?);

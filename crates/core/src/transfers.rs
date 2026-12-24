@@ -1,10 +1,9 @@
 //! Uploads and downloads with streaming progress and cancellation.
 //!
-//! - Upload: files <= `SINGLE_PUT_MAX` in one request; larger files are read
-//!   in `BLOCK_SIZE` blocks, staged `PARALLEL_BLOCKS` at a time, then
-//!   committed. Memory use is bounded to ~PARALLEL_BLOCKS * BLOCK_SIZE.
-//! - Download: the SDK's partitioned download is consumed as a stream and
-//!   written to `<dest>.part`, renamed over `<dest>` only on success.
+//! - Upload: each backend sends the file its own way ([`Storage::upload_file`]);
+//!   the pieces they share (block reads, content types, cancellation) are here.
+//! - Download: the backend's stream is written to `<dest>.part`, renamed over
+//!   `<dest>` only on success.
 //! - Local paths built from blob names are sanitised so a blob called
 //!   `../../x` can never escape the chosen download folder.
 
@@ -17,16 +16,13 @@ use std::{
     },
 };
 
-use azure_core::http::RequestContent;
-use azure_storage_blob::models::{BlockBlobClientCommitBlockListOptions, BlockBlobClientUploadOptions, BlockLookupList};
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::{client::AccountClient, listing::BlobEntry};
-
-pub const BLOCK_SIZE: usize = 8 * 1024 * 1024;
-pub const SINGLE_PUT_MAX: u64 = BLOCK_SIZE as u64;
-pub const PARALLEL_BLOCKS: usize = 4;
+use crate::{
+    listing::BlobEntry,
+    storage::{Storage, StorageError},
+};
 
 /// Called with the number of bytes just transferred (a delta).
 pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
@@ -53,27 +49,27 @@ pub enum TransferError {
     #[error("{path}: {source}")]
     Io { path: PathBuf, source: std::io::Error },
     #[error("{0}")]
-    Storage(#[from] azure_core::Error),
+    Storage(#[from] StorageError),
     #[error("unsafe blob name for a local path: {0}")]
     UnsafeName(String),
 }
 
 impl TransferError {
-    fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
+    pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
         move |source| TransferError::Io { path: path.to_path_buf(), source }
     }
 
     /// Storage auth failure (expired Entra session etc.).
     pub fn is_auth(&self) -> bool {
-        matches!(self, TransferError::Storage(e) if *e.kind() == azure_core::error::ErrorKind::Credential)
+        matches!(self, TransferError::Storage(e) if e.is_auth())
     }
 }
 
-fn check(cancel: &CancelToken) -> Result<(), TransferError> {
+pub(crate) fn check(cancel: &CancelToken) -> Result<(), TransferError> {
     if cancel.is_cancelled() { Err(TransferError::Cancelled) } else { Ok(()) }
 }
 
-/// Content type from file extension; Azure's default otherwise.
+/// Content type from file extension; `application/octet-stream` otherwise.
 pub fn guess_content_type(path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
@@ -103,11 +99,6 @@ pub fn guess_content_type(path: &Path) -> &'static str {
     }
 }
 
-/// Fixed-width block id: all ids in a blob must have equal length.
-pub fn block_id(index: usize) -> Vec<u8> {
-    format!("blk-{index:08}").into_bytes()
-}
-
 fn read_block(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, TransferError> {
     let mut f = std::fs::File::open(path).map_err(TransferError::io(path))?;
     f.seek(SeekFrom::Start(offset)).map_err(TransferError::io(path))?;
@@ -116,58 +107,10 @@ fn read_block(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, TransferE
     Ok(buf)
 }
 
-async fn read_block_async(path: PathBuf, offset: u64, len: usize) -> Result<Vec<u8>, TransferError> {
+pub(crate) async fn read_block_async(path: PathBuf, offset: u64, len: usize) -> Result<Vec<u8>, TransferError> {
     tokio::task::spawn_blocking(move || read_block(&path, offset, len))
         .await
         .map_err(|e| TransferError::Io { path: PathBuf::new(), source: std::io::Error::other(e) })?
-}
-
-/// Upload a local file to `container/blob_name` (overwrites). Returns bytes sent.
-pub async fn upload_file(
-    client: &AccountClient,
-    container: &str,
-    blob_name: &str,
-    path: &Path,
-    progress: ProgressFn,
-    cancel: &CancelToken,
-) -> Result<u64, TransferError> {
-    check(cancel)?;
-    let size = tokio::fs::metadata(path).await.map_err(TransferError::io(path))?.len();
-    let content_type = guess_content_type(path).to_string();
-    let block_client = client.service.blob_container_client(container).blob_client(blob_name).block_blob_client();
-
-    if size <= SINGLE_PUT_MAX {
-        let data = read_block_async(path.to_path_buf(), 0, size as usize).await?;
-        check(cancel)?;
-        let options = BlockBlobClientUploadOptions { blob_content_type: Some(content_type), ..Default::default() };
-        block_client.upload(RequestContent::from(data), Some(options)).await?;
-        progress(size);
-        return Ok(size);
-    }
-
-    let blocks = size.div_ceil(BLOCK_SIZE as u64) as usize;
-    let stage = |i: usize| {
-        let block_client = &block_client;
-        let progress = progress.clone();
-        let path = path.to_path_buf();
-        async move {
-            check(cancel)?;
-            let offset = i as u64 * BLOCK_SIZE as u64;
-            let len = (size - offset).min(BLOCK_SIZE as u64) as usize;
-            let data = read_block_async(path, offset, len).await?;
-            check(cancel)?;
-            block_client.stage_block(&block_id(i), len as u64, RequestContent::from(data), None).await?;
-            progress(len as u64);
-            Ok::<_, TransferError>(())
-        }
-    };
-    futures::stream::iter(0..blocks).map(stage).buffer_unordered(PARALLEL_BLOCKS).try_collect::<Vec<()>>().await?;
-
-    check(cancel)?;
-    let list = BlockLookupList { committed: None, latest: Some((0..blocks).map(block_id).collect()), uncommitted: None };
-    let options = BlockBlobClientCommitBlockListOptions { blob_content_type: Some(content_type), ..Default::default() };
-    block_client.commit_block_list(list.try_into()?, Some(options)).await?;
-    Ok(size)
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -178,7 +121,7 @@ fn part_path(dest: &Path) -> PathBuf {
 
 /// Download `container/blob_name` to `dest` via `<dest>.part`. Returns bytes.
 pub async fn download_blob(
-    client: &AccountClient,
+    s: &dyn Storage,
     container: &str,
     blob_name: &str,
     dest: &Path,
@@ -191,8 +134,7 @@ pub async fn download_blob(
     }
     let part = part_path(dest);
     let result = async {
-        let blob = client.service.blob_container_client(container).blob_client(blob_name);
-        let mut body = blob.download(None).await?.body;
+        let mut body = s.download_stream(container, blob_name).await?;
         let mut file = tokio::fs::File::create(&part).await.map_err(TransferError::io(&part))?;
         let mut total = 0u64;
         while let Some(chunk) = body.try_next().await? {
@@ -214,15 +156,11 @@ pub async fn download_blob(
     result
 }
 
-pub async fn blob_exists(client: &AccountClient, container: &str, blob_name: &str) -> Result<bool, TransferError> {
-    Ok(client.service.blob_container_client(container).blob_client(blob_name).exists().await?)
-}
-
 /// Every file blob under `prefix` (recursive, flat), for folder downloads.
 /// Hierarchical-namespace directory entries are skipped: they are folders,
 /// not files.
-pub async fn list_all_under(client: &AccountClient, container: &str, prefix: &str) -> Result<Vec<BlobEntry>, TransferError> {
-    let all = crate::listing::list_flat(client, container, prefix, false).await?;
+pub async fn list_all_under(s: &dyn Storage, container: &str, prefix: &str) -> Result<Vec<BlobEntry>, TransferError> {
+    let all = crate::listing::list_flat(s, container, prefix, false).await?;
     Ok(all.into_iter().filter(|b| !b.is_directory).collect())
 }
 
@@ -314,12 +252,6 @@ pub fn local_path_for(dest_dir: &Path, blob_name: &str, strip_prefix: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn block_ids_fixed_width() {
-        assert_eq!(block_id(0).len(), block_id(99_999).len());
-        assert_ne!(block_id(1), block_id(2));
-    }
 
     #[test]
     fn content_types() {

@@ -188,7 +188,7 @@ pub async fn save_back(
 
     if !force {
         let client = state.client(&account_id).await?;
-        match azure_blob_core::ops::blob_properties(&client, &container, &blob_name).await {
+        match client.properties(&container, &blob_name).await {
             Ok(p) => {
                 // 1 s slack: listing times and header times are rounded differently.
                 if let (Some(now), Some(then)) = (p.last_modified_ms, remote_ms) {
@@ -197,8 +197,8 @@ pub async fn save_back(
                     }
                 }
             }
-            // Deleted in Azure meanwhile: uploading recreates it.
-            Err(e) if e.http_status() == Some(azure_blob_core::StatusCode::NotFound) => {}
+            // Deleted remotely meanwhile: uploading recreates it.
+            Err(e) if e.kind() == azure_blob_core::ErrorKind::NotFound => {}
             Err(e) => return Err(CommandError::storage(e)),
         }
     }

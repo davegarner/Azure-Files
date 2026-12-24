@@ -27,6 +27,8 @@ pub enum SecretError {
 pub enum SecretKind {
     ConnectionString,
     RefreshToken,
+    /// S3 access key id and secret access key, as JSON.
+    S3Credentials,
 }
 
 impl SecretKind {
@@ -34,6 +36,7 @@ impl SecretKind {
         match self {
             SecretKind::ConnectionString => "connection-string",
             SecretKind::RefreshToken => "refresh-token",
+            SecretKind::S3Credentials => "s3-credentials",
         }
     }
 }
@@ -125,7 +128,8 @@ pub fn delete(account_id: &str, kind: SecretKind) -> Result<(), SecretError> {
 /// Remove every secret belonging to an account.
 pub fn delete_all(account_id: &str) -> Result<(), SecretError> {
     delete(account_id, SecretKind::ConnectionString)?;
-    delete(account_id, SecretKind::RefreshToken)
+    delete(account_id, SecretKind::RefreshToken)?;
+    delete(account_id, SecretKind::S3Credentials)
 }
 
 #[cfg(test)]

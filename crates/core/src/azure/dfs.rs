@@ -13,7 +13,7 @@ use azure_core::{
     http::{headers::HeaderName, Method, Request, Url},
 };
 
-use crate::client::AccountClient;
+use super::client::AccountClient;
 
 const CONTINUATION: HeaderName = HeaderName::from_static("x-ms-continuation");
 

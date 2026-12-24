@@ -11,6 +11,35 @@ use serde::{Deserialize, Serialize};
 
 const FILE_VERSION: u32 = 1;
 
+/// Which kind of storage an account is. Files written before other kinds
+/// existed have no `provider` and are Azure Blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    #[default]
+    AzureBlob,
+    /// Amazon S3, or an S3-compatible service at a custom endpoint.
+    S3,
+}
+
+impl Provider {
+    /// Name as stored in the account file and sent to the UI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::AzureBlob => "azure_blob",
+            Provider::S3 => "s3",
+        }
+    }
+
+    /// Check a name for a new container against this provider's rules.
+    pub fn validate_root_name(self, name: &str) -> Result<(), String> {
+        match self {
+            Provider::AzureBlob => crate::azure::blob::validate_container_name(name),
+            Provider::S3 => crate::s3::validate_bucket_name(name),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthConfig {
@@ -18,6 +47,15 @@ pub enum AuthConfig {
     ConnectionString,
     /// Entra ID sign-in; refresh token in keychain.
     Entra { tenant_id: String, client_id: String },
+    /// S3 access key pair in keychain. `endpoint` is set for S3-compatible
+    /// services; `bucket` limits the account to one bucket.
+    S3 {
+        region: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bucket: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,8 +63,10 @@ pub struct Account {
     /// Stable random id; keychain key prefix.
     pub id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub provider: Provider,
     pub account_name: String,
-    /// Blob endpoint, e.g. `https://acct.blob.core.windows.net/`.
+    /// Service endpoint, e.g. `https://acct.blob.core.windows.net/`.
     pub blob_endpoint: String,
     pub auth: AuthConfig,
 }
@@ -156,6 +196,7 @@ mod tests {
             display_name: name.into(),
             account_name: "acct".into(),
             blob_endpoint: "https://acct.blob.core.windows.net/".into(),
+            provider: Provider::AzureBlob,
             auth,
         }
     }
@@ -179,6 +220,36 @@ mod tests {
         let mut s = reloaded;
         assert_eq!(s.remove(&a.id).unwrap(), a);
         assert_eq!(AccountStore::load(&path).unwrap().list(), &[b]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn file_without_provider_loads_as_azure_blob() {
+        let path = temp_file("old");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = r#"{"version":1,"accounts":[{"id":"ab12","display_name":"Prod","account_name":"acct",
+            "blob_endpoint":"https://acct.blob.core.windows.net/","auth":{"type":"connection_string"}}]}"#;
+        fs::write(&path, old).unwrap();
+        let s = AccountStore::load(&path).unwrap();
+        assert_eq!(s.list()[0].provider, Provider::AzureBlob);
+        assert_eq!(s.list()[0].display_name, "Prod");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn s3_account_roundtrips_without_secret_fields() {
+        let path = temp_file("s3");
+        let mut s = AccountStore::load(&path).unwrap();
+        let mut a = acct("Archive", AuthConfig::S3 { region: "eu-west-2".into(), endpoint: None, bucket: Some("logs".into()) });
+        a.provider = Provider::S3;
+        s.add(a.clone()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"provider\": \"s3\"") && text.contains("\"type\": \"s3\""), "{text}");
+        assert!(!text.contains("endpoint\": null"), "unset options are left out: {text}");
+        for forbidden in ["key", "token", "secret", "password"] {
+            assert!(!text.to_lowercase().contains(forbidden), "found '{forbidden}' in {text}");
+        }
+        assert_eq!(AccountStore::load(&path).unwrap().list(), &[a]);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -7,12 +7,17 @@
   const LAST_TENANT = "lastTenantId";
   const LAST_CLIENT = "lastClientId";
 
-  let mode = $state<"entra" | "connection_string">("entra");
+  let mode = $state<"entra" | "connection_string" | "s3">("entra");
   let displayName = $state("");
   let connectionString = $state("");
   let accountName = $state("");
   let tenantId = $state(localStorage.getItem(LAST_TENANT) ?? "");
   let clientId = $state(localStorage.getItem(LAST_CLIENT) ?? "");
+  let accessKeyId = $state("");
+  let secretAccessKey = $state("");
+  let region = $state("");
+  let endpoint = $state("");
+  let bucket = $state("");
 
   let busy = $state(false);
   let error = $state("");
@@ -22,7 +27,9 @@
       displayName.trim() !== "" &&
       (mode === "connection_string"
         ? connectionString.trim() !== ""
-        : accountName.trim() !== "" && tenantId.trim() !== "" && clientId.trim() !== ""),
+        : mode === "s3"
+          ? accessKeyId.trim() !== "" && secretAccessKey.trim() !== ""
+          : accountName.trim() !== "" && tenantId.trim() !== "" && clientId.trim() !== ""),
   );
 
   async function submit(event: Event) {
@@ -33,6 +40,15 @@
       let account: Account;
       if (mode === "connection_string") {
         account = await api.addConnectionStringAccount(displayName, connectionString);
+      } else if (mode === "s3") {
+        account = await api.addS3Account(
+          displayName,
+          accessKeyId,
+          secretAccessKey,
+          region,
+          endpoint.trim() || null,
+          bucket.trim() || null,
+        );
       } else {
         account = await api.addEntraAccount(displayName, accountName, tenantId, clientId);
         localStorage.setItem(LAST_TENANT, tenantId.trim());
@@ -57,6 +73,8 @@
       <button type="button" role="tab" aria-selected={mode === "connection_string"}
         class:active={mode === "connection_string"} onclick={() => (mode = "connection_string")} disabled={busy}
         >Account key / connection string</button>
+      <button type="button" role="tab" aria-selected={mode === "s3"} class:active={mode === "s3"}
+        onclick={() => (mode = "s3")} disabled={busy}>Amazon S3</button>
     </div>
 
     <label>Display name
@@ -74,6 +92,26 @@
         <input bind:value={clientId} placeholder="00000000-0000-0000-0000-000000000000" disabled={busy} />
       </label>
       <p class="hint">Your browser opens to sign in. You need a Storage Blob Data role on the account.</p>
+    {:else if mode === "s3"}
+      <label>Access key ID
+        <input bind:value={accessKeyId} autocomplete="off" placeholder="AKIA…" disabled={busy} />
+      </label>
+      <label>Secret access key
+        <input type="password" autocomplete="off" bind:value={secretAccessKey} disabled={busy} />
+      </label>
+      <label>Region
+        <input bind:value={region} placeholder="us-east-1" disabled={busy} />
+      </label>
+      <label>Endpoint <span class="optional">(optional)</span>
+        <input bind:value={endpoint} placeholder="Leave empty for Amazon S3" disabled={busy} />
+      </label>
+      <label>Bucket <span class="optional">(optional)</span>
+        <input bind:value={bucket} placeholder="Leave empty to list all buckets" disabled={busy} />
+      </label>
+      <p class="hint">
+        Set an endpoint for S3-compatible storage such as MinIO or Cloudflare R2. Name a bucket if the key
+        isn't allowed to list buckets. The key is stored in your system keychain, never in a file.
+      </p>
     {:else}
       <label>Connection string
         <input type="password" autocomplete="off" bind:value={connectionString}
@@ -139,6 +177,18 @@
     flex-direction: column;
     gap: 4px;
     font-size: 0.9rem;
+  }
+  .optional {
+    color: var(--muted);
+    font-weight: normal;
+  }
+  label:has(.optional) {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 6px;
+  }
+  label:has(.optional) input {
+    grid-column: 1 / -1;
   }
   .hint {
     margin: 0;

@@ -7,18 +7,18 @@ use std::{
 };
 
 use azure_blob_core::{
-    accounts::{new_account_id, Account, AccountStore, AuthConfig},
-    list_container_names,
+    accounts::{new_account_id, Account, AccountStore, AuthConfig, Provider},
+    client_from_conn_string, client_from_entra,
+    s3::{self, S3Config},
     secrets::{self, SecretKind},
-    client_from_conn_string, client_from_entra, AccountClient, AzureError, AzureErrorKind, FolderStats, ListPage,
-    ConnectionString, EntraConfig, EntraCredential,
+    ConnectionString, EntraConfig, EntraCredential, FolderStats, ListPage, Storage, StorageError,
 };
 use serde::Serialize;
 use tauri::State;
 
 /// A client being built (or built) for one account; building it may refresh
 /// an Entra token, so each account builds alone without blocking others.
-type ClientCell = Arc<tokio::sync::OnceCell<Arc<AccountClient>>>;
+type ClientCell = Arc<tokio::sync::OnceCell<Arc<dyn Storage>>>;
 
 pub struct AppState {
     store: Mutex<AccountStore>,
@@ -34,7 +34,7 @@ impl AppState {
     }
 
     /// The connected client for an account (built from stored secrets on first use).
-    pub(crate) async fn client(&self, account_id: &str) -> Result<Arc<AccountClient>, CommandError> {
+    pub(crate) async fn client(&self, account_id: &str) -> Result<Arc<dyn Storage>, CommandError> {
         let account = self.account(account_id)?;
         client_for(self, &account).await
     }
@@ -44,7 +44,7 @@ impl AppState {
     }
 
     /// Use `client` for the account from now on (after sign-in / add).
-    fn set_client(&self, account_id: &str, client: Arc<AccountClient>) {
+    fn set_client(&self, account_id: &str, client: Arc<dyn Storage>) {
         let cell = Arc::new(tokio::sync::OnceCell::new_with(Some(client)));
         self.clients.lock().expect("clients lock").insert(account_id.to_string(), cell);
     }
@@ -81,13 +81,13 @@ impl CommandError {
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
-    pub(crate) fn storage(e: AzureError) -> Self {
-        if *e.kind() == AzureErrorKind::Credential {
+    pub(crate) fn storage(e: StorageError) -> Self {
+        if e.is_auth() {
             return Self::sign_in(e.to_string());
         }
         Self { code: "storage", message: e.to_string() }
     }
-    /// Invalid requests keep their message; Azure failures are mapped like
+    /// Invalid requests keep their message; backend failures are mapped like
     /// any storage error (an expired sign-in asks the user to sign in).
     pub(crate) fn op(e: azure_blob_core::ops::OpError) -> Self {
         match e {
@@ -105,6 +105,7 @@ impl CommandError {
 pub struct AccountView {
     id: String,
     display_name: String,
+    provider: &'static str,
     account_name: String,
     auth_type: &'static str,
     tenant_id: Option<String>,
@@ -116,10 +117,12 @@ impl From<&Account> for AccountView {
         let (auth_type, tenant_id, client_id) = match &a.auth {
             AuthConfig::ConnectionString => ("connection_string", None, None),
             AuthConfig::Entra { tenant_id, client_id } => ("entra", Some(tenant_id.clone()), Some(client_id.clone())),
+            AuthConfig::S3 { .. } => ("access_key", None, None),
         };
         Self {
             id: a.id.clone(),
             display_name: a.display_name.clone(),
+            provider: a.provider.as_str(),
             account_name: a.account_name.clone(),
             auth_type,
             tenant_id,
@@ -154,25 +157,59 @@ async fn interactive_sign_in(tenant_id: &str, client_id: &str) -> Result<EntraCr
     .map_err(|e| CommandError::sign_in(e.to_string()))
 }
 
-fn entra_client(endpoint: &str, cred: EntraCredential) -> Result<Arc<AccountClient>, CommandError> {
+fn entra_client(endpoint: &str, cred: EntraCredential) -> Result<Arc<dyn Storage>, CommandError> {
     let url = url::Url::parse(endpoint).map_err(CommandError::internal)?;
-    client_from_entra(url, Arc::new(cred)).map(Arc::new).map_err(CommandError::storage)
+    let client = client_from_entra(url, Arc::new(cred)).map_err(|e| CommandError::storage(e.into()))?;
+    Ok(Arc::new(client))
 }
 
 /// Cached client, or build one from stored secrets. Concurrent callers for
 /// the same account share one build; a failed build is retried next call.
-pub(crate) async fn client_for(state: &AppState, account: &Account) -> Result<Arc<AccountClient>, CommandError> {
+pub(crate) async fn client_for(state: &AppState, account: &Account) -> Result<Arc<dyn Storage>, CommandError> {
     state.client_cell(&account.id).get_or_try_init(|| build_client(account)).await.cloned()
 }
 
-async fn build_client(account: &Account) -> Result<Arc<AccountClient>, CommandError> {
-    let client = match &account.auth {
+async fn build_client(account: &Account) -> Result<Arc<dyn Storage>, CommandError> {
+    match account.provider {
+        Provider::AzureBlob => build_azure_client(account).await,
+        Provider::S3 => build_s3_client(account),
+    }
+}
+
+/// The two halves of an S3 access key, as kept in the keychain.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct S3Keys {
+    access_key_id: String,
+    secret_access_key: String,
+}
+
+fn build_s3_client(account: &Account) -> Result<Arc<dyn Storage>, CommandError> {
+    let AuthConfig::S3 { region, endpoint, bucket } = &account.auth else {
+        return Err(CommandError::internal("this S3 account has no S3 settings; remove and re-add it"));
+    };
+    let secret = secrets::get(&account.id, SecretKind::S3Credentials)
+        .map_err(CommandError::internal)?
+        .ok_or_else(|| CommandError::internal("access key missing from keychain; remove and re-add the account"))?;
+    let keys: S3Keys = serde_json::from_str(&secret)
+        .map_err(|_| CommandError::internal("stored access key is unreadable; remove and re-add the account"))?;
+    s3::client_from_config(&S3Config {
+        access_key_id: keys.access_key_id,
+        secret_access_key: keys.secret_access_key,
+        region: region.clone(),
+        endpoint: endpoint.clone(),
+        bucket: bucket.clone(),
+    })
+    .map_err(CommandError::storage)
+}
+
+async fn build_azure_client(account: &Account) -> Result<Arc<dyn Storage>, CommandError> {
+    let client: Arc<dyn Storage> = match &account.auth {
         AuthConfig::ConnectionString => {
             let secret = secrets::get(&account.id, SecretKind::ConnectionString)
                 .map_err(CommandError::internal)?
                 .ok_or_else(|| CommandError::internal("connection string missing from keychain; remove and re-add the account"))?;
             let cs = ConnectionString::parse(&secret).map_err(CommandError::internal)?;
-            Arc::new(client_from_conn_string(&cs).map_err(CommandError::storage)?)
+            Arc::new(client_from_conn_string(&cs).map_err(|e| CommandError::storage(e.into()))?)
         }
         AuthConfig::Entra { tenant_id, client_id } => {
             let rt = secrets::get(&account.id, SecretKind::RefreshToken)
@@ -185,6 +222,9 @@ async fn build_client(account: &Account) -> Result<Arc<AccountClient>, CommandEr
             secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await)
                 .map_err(CommandError::internal)?;
             entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?
+        }
+        AuthConfig::S3 { .. } => {
+            return Err(CommandError::internal("this Azure account has S3 settings; remove and re-add it"));
         }
     };
     Ok(client)
@@ -216,13 +256,14 @@ pub async fn add_connection_string_account(
         return Err(CommandError::invalid("display name is required"));
     }
     let cs = ConnectionString::parse(&connection_string).map_err(|e| CommandError::invalid(e.to_string()))?;
-    let client = Arc::new(client_from_conn_string(&cs).map_err(CommandError::storage)?);
+    let client: Arc<dyn Storage> = Arc::new(client_from_conn_string(&cs).map_err(|e| CommandError::storage(e.into()))?);
     // Prove the credentials work before saving anything.
-    list_container_names(&client).await.map_err(CommandError::storage)?;
+    client.list_roots().await.map_err(CommandError::storage)?;
 
     let account = Account {
         id: new_account_id(),
         display_name,
+        provider: Provider::AzureBlob,
         account_name: cs.account_name.clone(),
         blob_endpoint: cs.blob_endpoint.to_string(),
         auth: AuthConfig::ConnectionString,
@@ -258,15 +299,73 @@ pub async fn add_entra_account(
     let account = Account {
         id: new_account_id(),
         display_name,
+        provider: Provider::AzureBlob,
         account_name: account_name.clone(),
         blob_endpoint: entra_endpoint(&account_name),
         auth: AuthConfig::Entra { tenant_id, client_id },
     };
     let client = entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?;
     // Prove access (RBAC data role) before saving anything.
-    list_container_names(&client).await.map_err(CommandError::storage)?;
+    client.list_roots().await.map_err(CommandError::storage)?;
 
     persist_new(&state, &account, SecretKind::RefreshToken, &refresh_token)?;
+    state.set_client(&account.id, client);
+    Ok(AccountView::from(&account))
+}
+
+/// Add an Amazon S3 account, or an S3-compatible one when `endpoint` is given.
+/// `bucket` limits it to one bucket, for keys that may not list buckets.
+#[tauri::command]
+pub async fn add_s3_account(
+    state: State<'_, AppState>,
+    display_name: String,
+    access_key_id: String,
+    secret_access_key: String,
+    region: String,
+    endpoint: Option<String>,
+    bucket: Option<String>,
+) -> Result<AccountView, CommandError> {
+    let trimmed = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let display_name = display_name.trim().to_string();
+    let keys = S3Keys { access_key_id: access_key_id.trim().to_string(), secret_access_key: secret_access_key.trim().to_string() };
+    let (endpoint, bucket) = (trimmed(endpoint), trimmed(bucket));
+    let region = trimmed(Some(region)).unwrap_or_else(|| s3::DEFAULT_REGION.to_string());
+    if display_name.is_empty() {
+        return Err(CommandError::invalid("display name is required"));
+    }
+    if keys.access_key_id.is_empty() || keys.secret_access_key.is_empty() {
+        return Err(CommandError::invalid("access key ID and secret access key are required"));
+    }
+    let host = match &endpoint {
+        Some(e) => Some(s3::endpoint_host(e).ok_or_else(|| CommandError::invalid("endpoint must be an http or https address"))?),
+        None => None,
+    };
+    if let Some(b) = &bucket {
+        Provider::S3.validate_root_name(b).map_err(CommandError::invalid)?;
+    }
+
+    let config = S3Config {
+        access_key_id: keys.access_key_id.clone(),
+        secret_access_key: keys.secret_access_key.clone(),
+        region: region.clone(),
+        endpoint: endpoint.clone(),
+        bucket: bucket.clone(),
+    };
+    let client = s3::client_from_config(&config).map_err(CommandError::storage)?;
+    // Prove the key works before saving anything.
+    client.list_roots().await.map_err(CommandError::storage)?;
+
+    let account = Account {
+        id: new_account_id(),
+        display_name,
+        provider: Provider::S3,
+        // What the account list shows next to the name.
+        account_name: host.clone().unwrap_or_else(|| format!("Amazon S3 {region}")),
+        blob_endpoint: endpoint.clone().unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com/")),
+        auth: AuthConfig::S3 { region, endpoint, bucket },
+    };
+    let secret = serde_json::to_string(&keys).map_err(CommandError::internal)?;
+    persist_new(&state, &account, SecretKind::S3Credentials, &secret)?;
     state.set_client(&account.id, client);
     Ok(AccountView::from(&account))
 }
@@ -300,13 +399,13 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
 #[tauri::command]
 pub async fn list_containers(state: State<'_, AppState>, account_id: String) -> Result<Vec<String>, CommandError> {
     let client = state.client(&account_id).await?;
-    let result = list_container_names(&client).await;
+    let result = client.list_roots().await;
     storage_result(&state, &account_id, result).await
 }
 
 /// Map a storage result; on auth failure drop the cached client so the next
 /// call (after sign-in) rebuilds it.
-async fn storage_result<T>(state: &AppState, account_id: &str, result: Result<T, AzureError>) -> Result<T, CommandError> {
+async fn storage_result<T>(state: &AppState, account_id: &str, result: Result<T, StorageError>) -> Result<T, CommandError> {
     match result {
         Ok(v) => Ok(v),
         Err(e) => {
@@ -330,15 +429,7 @@ pub async fn list_folder(
     include_deleted: Option<bool>,
 ) -> Result<ListPage, CommandError> {
     let client = state.client(&account_id).await?;
-    let result = azure_blob_core::list_folder(
-        &client,
-        &container,
-        &prefix,
-        marker.as_deref(),
-        500,
-        include_deleted.unwrap_or(false),
-    )
-    .await;
+    let result = client.list_folder(&container, &prefix, marker.as_deref(), 500, include_deleted.unwrap_or(false)).await;
     storage_result(&state, &account_id, result).await
 }
 
@@ -357,6 +448,6 @@ pub async fn folder_stats(
         return Err(CommandError::invalid("Folder prefix must end with '/'."));
     }
     let client = state.client(&account_id).await?;
-    let result = azure_blob_core::folder_stats(&client, &container, &prefix, FOLDER_STATS_MAX_PAGES).await;
+    let result = azure_blob_core::folder_stats(&*client, &container, &prefix, FOLDER_STATS_MAX_PAGES).await;
     storage_result(&state, &account_id, result).await
 }

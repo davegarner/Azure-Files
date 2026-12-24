@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use azure_blob_core::{
     accounts::new_account_id,
-    client_from_conn_string, list_container_names, list_folder,
+    client_from_conn_string,
     ops::{self, BulkAction},
-    transfers::{download_blob, upload_file, CancelToken},
-    AccountClient, ConnectionString,
+    transfers::{download_blob, CancelToken},
+    AccountClient, ConnectionString, Storage,
 };
 
 fn client() -> AccountClient {
@@ -21,7 +21,7 @@ fn client() -> AccountClient {
 
 async fn fresh_container(c: &AccountClient) -> String {
     let name = format!("t{}", new_account_id());
-    ops::create_container(c, &name).await.expect("create container (is Azurite running?)");
+    c.create_root(&name).await.expect("create container (is Azurite running?)");
     name
 }
 
@@ -30,12 +30,12 @@ async fn put(c: &AccountClient, container: &str, name: &str, data: &[u8]) {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("f");
     std::fs::write(&path, data).unwrap();
-    upload_file(c, container, name, &path, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    c.upload_file(container, name, &path, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
 
 async fn names(c: &AccountClient, container: &str, prefix: &str) -> (Vec<String>, Vec<String>) {
-    let p = list_folder(c, container, prefix, None, 5000, false).await.unwrap();
+    let p = c.list_folder(container, prefix, None, 5000, false).await.unwrap();
     (p.folders, p.blobs.into_iter().map(|b| b.name).collect())
 }
 
@@ -44,9 +44,9 @@ async fn names(c: &AccountClient, container: &str, prefix: &str) -> (Vec<String>
 async fn container_lifecycle() {
     let c = client();
     let name = fresh_container(&c).await;
-    assert!(list_container_names(&c).await.unwrap().contains(&name));
-    ops::delete_container(&c, &name).await.unwrap();
-    assert!(!list_container_names(&c).await.unwrap().contains(&name));
+    assert!(c.list_roots().await.unwrap().contains(&name));
+    c.delete_root(&name).await.unwrap();
+    assert!(!c.list_roots().await.unwrap().contains(&name));
 }
 
 #[tokio::test]
@@ -63,7 +63,7 @@ async fn upload_download_roundtrip_small_and_multiblock() {
         assert_eq!(std::fs::read(&dest).unwrap(), data, "size {size}");
         let _ = std::fs::remove_file(dest);
     }
-    ops::delete_container(&c, &container).await.unwrap();
+    c.delete_root(&container).await.unwrap();
 }
 
 #[tokio::test]
@@ -110,7 +110,7 @@ async fn folders_rename_and_delete() {
     assert_eq!((r.succeeded, r.failed.len()), (2, 0));
     assert_eq!(names(&c, &container, "").await.0, vec!["empty/"]);
 
-    ops::delete_container(&c, &container).await.unwrap();
+    c.delete_root(&container).await.unwrap();
 }
 
 /// existing_names gives the same answer as one HEAD per name, whichever way

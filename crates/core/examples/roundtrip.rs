@@ -13,8 +13,8 @@ use std::sync::{
 
 use azure_blob_core::{
     client_from_conn_string,
-    transfers::{download_blob, upload_file, CancelToken},
-    ConnectionString,
+    transfers::{download_blob, CancelToken},
+    ConnectionString, Storage,
 };
 use sha2::{Digest, Sha256};
 
@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sent = Arc::new(AtomicU64::new(0));
     let s2 = sent.clone();
     let t = std::time::Instant::now();
-    upload_file(&client, &container, &blob, &src, Arc::new(move |n| { s2.fetch_add(n, Ordering::Relaxed); }), &CancelToken::new()).await?;
+    client.upload_file(&container, &blob, &src, Arc::new(move |n| { s2.fetch_add(n, Ordering::Relaxed); }), &CancelToken::new()).await?;
     println!("uploaded {} bytes (progress reported {}) in {:.1}s", data.len(), sent.load(Ordering::Relaxed), t.elapsed().as_secs_f64());
 
     let dst = dir.join("download.bin");

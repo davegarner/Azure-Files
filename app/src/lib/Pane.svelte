@@ -45,6 +45,9 @@
   let containerNotice = $state("");
 
   const account = $derived(accounts.find((a) => a.id === accountId) ?? null);
+  /** What this account calls its top-level roots. */
+  const rootWord = $derived(account?.provider === "s3" ? "bucket" : "container");
+  const RootWord = $derived(rootWord[0].toUpperCase() + rootWord.slice(1));
 
   // The account vanished (removed) or none chosen yet: use the first one.
   $effect(() => {
@@ -124,7 +127,7 @@
       return toError(e).message;
     }
     containerPrompt = null;
-    containerNotice = `Created container ${name}.`;
+    containerNotice = `Created ${rootWord} ${name}.`;
     await refreshContainers();
   }
 
@@ -137,7 +140,7 @@
       return toError(e).message;
     }
     containerPrompt = null;
-    containerNotice = `Deleted container ${name}.`;
+    containerNotice = `Deleted ${rootWord} ${name}.`;
     await refreshContainers();
   }
 </script>
@@ -170,7 +173,7 @@
     {#if !account}
       <p class="muted">No account.</p>
     {:else if listing}
-      <p class="muted">Loading containers…</p>
+      <p class="muted">Loading {rootWord}s…</p>
     {:else if listError?.code === "sign_in_required"}
       <div class="notice">
         <p>Sign-in required. {listError.message}</p>
@@ -198,15 +201,15 @@
       {/key}
     {:else if containers}
       <div class="list-head">
-        <h2>{containers.length} container{containers.length === 1 ? "" : "s"}</h2>
-        <button class="secondary small" onclick={() => (containerPrompt = { kind: "create" })}>New container</button>
+        <h2>{containers.length} {rootWord}{containers.length === 1 ? "" : "s"}</h2>
+        <button class="secondary small" onclick={() => (containerPrompt = { kind: "create" })}>New {rootWord}</button>
       </div>
       {#if containerNotice}<p class="muted">{containerNotice}</p>{/if}
       <ul class="list">
         {#each containers as c}
           <li class="container-row">
             <button class="row-link" onclick={() => onchange({ container: c, prefix: "" })}>🗄️ {c}</button>
-            <button class="icon-btn" title={`Delete container ${c}`} aria-label={`Delete container ${c}`}
+            <button class="icon-btn" title={`Delete ${rootWord} ${c}`} aria-label={`Delete ${rootWord} ${c}`}
               onclick={() => (containerPrompt = { kind: "delete", name: c })}>🗑</button>
           </li>
         {/each}
@@ -217,8 +220,8 @@
 
 {#if containerPrompt?.kind === "create"}
   <PromptDialog
-    title="New container"
-    label="Container name"
+    title={`New ${rootWord}`}
+    label={`${RootWord} name`}
     placeholder="e.g. backups-2026"
     confirmText="Create"
     hint="3–63 characters: lowercase letters, digits and single hyphens; must start and end with a letter or digit."
@@ -227,12 +230,14 @@
   />
 {:else if containerPrompt?.kind === "delete"}
   <PromptDialog
-    title={`Delete container ${containerPrompt.name}?`}
+    title={`Delete ${rootWord} ${containerPrompt.name}?`}
     label={`Type ${containerPrompt.name} to confirm`}
-    confirmText="Delete container"
+    confirmText={`Delete ${rootWord}`}
     danger
     mustEqual={containerPrompt.name}
-    hint="Deletes the container and every blob in it. Containers are not covered by blob soft delete unless container soft delete is enabled on the account."
+    hint={account?.provider === "s3"
+      ? "S3 only deletes a bucket that is already empty. Delete its contents first."
+      : "Deletes the container and every blob in it. Containers are not covered by blob soft delete unless container soft delete is enabled on the account."}
     onsubmit={deleteContainer}
     oncancel={() => (containerPrompt = null)}
   />

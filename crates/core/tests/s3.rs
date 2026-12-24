@@ -1,0 +1,251 @@
+//! Integration tests against an S3-compatible server. Ignored by default.
+//!
+//! ```sh
+//! uvx --from 'moto[server]' moto_server -H 127.0.0.1 -p 5566 &
+//! cargo test -p azure-blob-core --test s3 -- --ignored --test-threads=1
+//! ```
+//! `S3_TEST_ENDPOINT` points the tests at another server (e.g. MinIO, with
+//! `S3_TEST_KEY` / `S3_TEST_SECRET`).
+
+use std::{collections::HashSet, sync::Arc};
+
+use azure_blob_core::{
+    accounts::new_account_id,
+    listing::{existing_names_with, folder_stats},
+    ops::{self, BulkAction, PasteMode},
+    s3::{S3Client, S3Config},
+    transfers::{download_blob, CancelToken},
+    ErrorKind, Storage,
+};
+
+fn config() -> S3Config {
+    let var = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
+    S3Config {
+        access_key_id: var("S3_TEST_KEY", "testing"),
+        secret_access_key: var("S3_TEST_SECRET", "testing"),
+        region: "us-east-1".into(),
+        endpoint: Some(var("S3_TEST_ENDPOINT", "http://127.0.0.1:5566")),
+        bucket: None,
+    }
+}
+
+fn client() -> S3Client {
+    S3Client::new(&config()).unwrap()
+}
+
+async fn fresh_bucket(c: &S3Client) -> String {
+    let name = format!("t{}", new_account_id());
+    c.create_root(&name).await.expect("create bucket (is the S3 test server running?)");
+    name
+}
+
+/// Buckets must be empty before S3 deletes them.
+async fn remove_bucket(c: &S3Client, bucket: &str) {
+    let all = ops::expand_targets(c, bucket, &[], &["".into()], false).await.unwrap();
+    assert!(ops::bulk(c, bucket, all, BulkAction::Delete).await.failed.is_empty());
+    c.delete_root(bucket).await.unwrap();
+}
+
+async fn put(c: &S3Client, bucket: &str, name: &str, data: &[u8]) {
+    let dir = std::env::temp_dir().join(format!("abc-s3-{}", new_account_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.txt");
+    std::fs::write(&path, data).unwrap();
+    c.upload_file(bucket, name, &path, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn get(c: &S3Client, bucket: &str, name: &str) -> Vec<u8> {
+    let dest = std::env::temp_dir().join(format!("abc-s3-dl-{}", new_account_id()));
+    download_blob(c, bucket, name, &dest, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    let data = std::fs::read(&dest).unwrap();
+    let _ = std::fs::remove_file(dest);
+    data
+}
+
+async fn names(c: &S3Client, bucket: &str, prefix: &str) -> (Vec<String>, Vec<String>) {
+    let p = c.list_folder(bucket, prefix, None, 1000, false).await.unwrap();
+    (p.folders, p.blobs.into_iter().map(|b| b.name).collect())
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn bucket_lifecycle_and_single_bucket_accounts() {
+    let c = client();
+    let name = fresh_bucket(&c).await;
+    assert!(c.list_roots().await.unwrap().contains(&name));
+
+    // An account limited to one bucket shows just that bucket, and fails
+    // to connect if the bucket isn't there.
+    let only = S3Client::new(&S3Config { bucket: Some(name.clone()), ..config() }).unwrap();
+    assert_eq!(only.list_roots().await.unwrap(), vec![name.clone()]);
+    let missing = S3Client::new(&S3Config { bucket: Some(format!("{name}-nope")), ..config() }).unwrap();
+    assert_eq!(missing.list_roots().await.unwrap_err().kind(), ErrorKind::NotFound);
+
+    c.delete_root(&name).await.unwrap();
+    assert!(!c.list_roots().await.unwrap().contains(&name));
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn upload_download_roundtrip_small_and_multipart() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    for size in [0usize, 5, 2 * 8 * 1024 * 1024 + 7] {
+        let mut data = vec![0u8; size];
+        getrandom::fill(&mut data).unwrap();
+        put(&c, &bucket, "dir/blob one.txt", &data).await;
+        assert!(get(&c, &bucket, "dir/blob one.txt").await == data, "size {size}");
+        let p = c.properties(&bucket, "dir/blob one.txt").await.unwrap();
+        assert_eq!((p.size, p.content_type.as_deref()), (Some(size as u64), Some("text/plain")), "size {size}");
+        assert!(p.last_modified_ms.is_some());
+        assert!(p.url.ends_with(&format!("/{bucket}/dir/blob%20one.txt")), "{}", p.url);
+    }
+    assert!(c.exists(&bucket, "dir/blob one.txt").await.unwrap());
+    assert!(!c.exists(&bucket, "dir/nothing").await.unwrap());
+    assert_eq!(c.properties(&bucket, "dir/nothing").await.unwrap_err().kind(), ErrorKind::NotFound);
+    remove_bucket(&c, &bucket).await;
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn cancelled_upload_stops() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    let dir = std::env::temp_dir().join(format!("abc-s3-{}", new_account_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.bin");
+    std::fs::write(&path, vec![7u8; 3 * 8 * 1024 * 1024]).unwrap();
+    let cancel = CancelToken::new();
+    let on_progress = cancel.clone();
+    let r = c.upload_file(&bucket, "big.bin", &path, Arc::new(move |_| on_progress.cancel()), &cancel).await;
+    assert!(matches!(r, Err(azure_blob_core::transfers::TransferError::Cancelled)), "{r:?}");
+    assert!(!c.exists(&bucket, "big.bin").await.unwrap(), "a cancelled upload leaves no object");
+    let _ = std::fs::remove_dir_all(dir);
+    remove_bucket(&c, &bucket).await;
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn folders_rename_paste_and_delete() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    put(&c, &bucket, "docs/a.txt", b"a").await;
+    put(&c, &bucket, "docs/sub/b c.txt", b"b").await;
+    put(&c, &bucket, "top.txt", b"t").await;
+
+    // New folder placeholder.
+    assert_eq!(ops::create_folder(&c, &bucket, "", "empty").await.unwrap(), "empty/");
+    assert!(ops::create_folder(&c, &bucket, "", "empty").await.is_err(), "duplicate folder must fail");
+    assert_eq!(names(&c, &bucket, "").await, (vec!["docs/".to_string(), "empty/".to_string()], vec!["top.txt".to_string()]));
+
+    // Rename a file.
+    let plan = ops::plan_rename(&c, &bucket, "top.txt", "renamed.txt").await.unwrap();
+    assert!(!plan[0].exists);
+    let r = ops::run_renames(&c, &bucket, plan).await;
+    assert_eq!((r.succeeded, r.failed.len()), (1, 0));
+    assert_eq!(names(&c, &bucket, "").await.1, vec!["renamed.txt"]);
+    assert_eq!(get(&c, &bucket, "renamed.txt").await, b"t");
+
+    // Rename a folder (recursive), then detect a conflict.
+    let plan = ops::plan_rename(&c, &bucket, "docs/", "papers").await.unwrap();
+    assert_eq!(plan.iter().map(|i| i.to.as_str()).collect::<Vec<_>>(), vec!["papers/a.txt", "papers/sub/b c.txt"]);
+    assert_eq!(ops::run_renames(&c, &bucket, plan).await.succeeded, 2);
+    assert_eq!(names(&c, &bucket, "").await.0, vec!["empty/", "papers/"]);
+    assert_eq!(get(&c, &bucket, "papers/sub/b c.txt").await, b"b");
+    put(&c, &bucket, "x.txt", b"x").await;
+    assert!(ops::plan_rename(&c, &bucket, "x.txt", "renamed.txt").await.unwrap()[0].exists);
+
+    // Copy a folder into another bucket, then duplicate a file in place.
+    let other = fresh_bucket(&c).await;
+    let plan = ops::plan_paste(&c, &bucket, &[], &["papers/".into()], &other, "in/", PasteMode::Copy).await.unwrap();
+    let r = ops::run_paste(&c, &bucket, &other, plan, &["papers/".into()], PasteMode::Copy).await;
+    assert_eq!((r.succeeded, r.failed.len()), (2, 0));
+    assert_eq!(names(&c, &other, "in/papers/").await, (vec!["in/papers/sub/".to_string()], vec!["in/papers/a.txt".to_string()]));
+    let plan = ops::plan_paste(&c, &bucket, &["x.txt".into()], &[], &bucket, "", PasteMode::Copy).await.unwrap();
+    assert_eq!(plan[0].to, "x copy.txt");
+    assert_eq!(ops::run_paste(&c, &bucket, &bucket, plan, &[], PasteMode::Copy).await.succeeded, 1);
+
+    // Move a file between buckets.
+    let plan = ops::plan_paste(&c, &bucket, &["x.txt".into()], &[], &other, "", PasteMode::Move).await.unwrap();
+    assert_eq!(ops::run_paste(&c, &bucket, &other, plan, &[], PasteMode::Move).await.succeeded, 1);
+    assert!(!c.exists(&bucket, "x.txt").await.unwrap() && c.exists(&other, "x.txt").await.unwrap());
+
+    // Delete a folder.
+    let r = ops::delete_selection(&c, &bucket, &[], &["papers/".into()]).await.unwrap();
+    assert_eq!((r.succeeded, r.failed.len()), (2, 0));
+    assert_eq!(names(&c, &bucket, "").await.0, vec!["empty/"]);
+
+    // Deletes are final here, and the app is told so.
+    let policy = c.delete_policy().await;
+    assert!(policy.known && !policy.soft_delete_enabled && !policy.allow_permanent_delete);
+
+    remove_bucket(&c, &bucket).await;
+    remove_bucket(&c, &other).await;
+}
+
+/// Folder markers ("photos/" zero-byte objects, as the S3 console makes)
+/// are folders: not listed as a file, not counted, and gone when the folder
+/// is deleted.
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn console_style_folder_markers() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    c.create_empty_file(&bucket, "photos/").await.unwrap();
+    put(&c, &bucket, "photos/a.txt", b"12345").await;
+
+    assert_eq!(names(&c, &bucket, "").await, (vec!["photos/".to_string()], vec![]));
+    assert_eq!(names(&c, &bucket, "photos/").await, (vec![], vec!["photos/a.txt".to_string()]));
+    let stats = folder_stats(&c, &bucket, "photos/", 5).await.unwrap();
+    assert_eq!((stats.files, stats.bytes), (1, 5));
+
+    let r = ops::delete_selection(&c, &bucket, &[], &["photos/".into()]).await.unwrap();
+    assert_eq!((r.succeeded, r.failed.len()), (2, 0));
+    assert_eq!(names(&c, &bucket, "").await, (vec![], vec![]));
+    c.delete_root(&bucket).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn listing_pages_and_existing_names() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    for i in 0..60 {
+        put(&c, &bucket, &format!("dest/sub{}/f{i}.txt", i % 3), b"x").await;
+    }
+    // Paging: 7 at a time until the marker runs out.
+    let mut seen = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let page = c.list_flat_page(&bucket, "dest/", false, marker.as_deref(), Some(7)).await.unwrap();
+        assert!(page.blobs.len() <= 7);
+        seen.extend(page.blobs.into_iter().map(|b| b.name));
+        match page.next_marker {
+            Some(m) => marker = Some(m),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 60);
+
+    let mut asked: Vec<String> = (0..60).map(|i| format!("dest/sub{}/f{i}.txt", i % 3)).collect();
+    asked.extend((0..60).map(|i| format!("dest/sub{}/new{i}.txt", i % 3)));
+    let expected: HashSet<String> = asked[..60].iter().cloned().collect();
+    assert_eq!(existing_names_with(&c, &bucket, &asked, 10, None).await.unwrap(), expected, "complete listing");
+    assert_eq!(existing_names_with(&c, &bucket, &asked, 2, Some(7)).await.unwrap(), expected, "cut short, rest by HEAD");
+    remove_bucket(&c, &bucket).await;
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn large_objects_copy_in_parts() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    let mut data = vec![0u8; 11 * 1024 * 1024 + 3];
+    getrandom::fill(&mut data).unwrap();
+    put(&c, &bucket, "big.txt", &data).await;
+    c.copy_with_part_size(&bucket, "big.txt", &bucket, "copy of big.txt", 5 * 1024 * 1024).await.unwrap();
+    assert!(get(&c, &bucket, "copy of big.txt").await == data);
+    assert_eq!(c.properties(&bucket, "copy of big.txt").await.unwrap().content_type.as_deref(), Some("text/plain"));
+    remove_bucket(&c, &bucket).await;
+}

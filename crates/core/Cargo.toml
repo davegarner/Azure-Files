@@ -1,15 +1,17 @@
 [package]
 name = "azure-blob-core"
-description = "Azure Blob Storage client core: auth, listing, transfers"
+description = "Storage client core: backend interface, Azure Blob and S3 backends, listing, transfers"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+aws-sdk-s3.workspace = true
 azure_core.workspace = true
 azure_storage_blob.workspace = true
 base64.workspace = true
+bytes.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hmac.workspace = true

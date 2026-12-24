@@ -13,7 +13,7 @@ use std::{
 };
 
 use azure_blob_core::transfers::{
-    self as core_tx, download_blob, expand_uploads, list_all_under, local_path_for, upload_file,
+    self as core_tx, download_blob, expand_uploads, list_all_under, local_path_for,
     CancelToken, TransferError,
 };
 use serde::{Deserialize, Serialize};
@@ -217,8 +217,8 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
         let client = state.client(&info.account_id).await.map_err(|e| e.message().to_string())?;
         let local = PathBuf::from(&info.local_path);
         let r = match info.kind {
-            Kind::Upload => upload_file(&client, &info.container, &info.blob_name, &local, progress, &cancel).await,
-            Kind::Download => download_blob(&client, &info.container, &info.blob_name, &local, progress, &cancel).await,
+            Kind::Upload => client.upload_file(&info.container, &info.blob_name, &local, progress, &cancel).await,
+            Kind::Download => download_blob(&*client, &info.container, &info.blob_name, &local, progress, &cancel).await,
         };
         r.map_err(|e| match e {
             TransferError::Cancelled => "__cancelled__".to_string(),
@@ -246,7 +246,7 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
             // Saved back from an opened file: the copy now matches the blob.
             let remote_ms = async {
                 let client = state.client(&info.account_id).await.ok()?;
-                azure_blob_core::ops::blob_properties(&client, &info.container, &info.blob_name).await.ok()?.last_modified_ms
+                client.properties(&info.container, &info.blob_name).await.ok()?.last_modified_ms
             }
             .await;
             opened.mark_uploaded(&info.local_path, remote_ms);
@@ -292,7 +292,7 @@ pub async fn plan_upload(
 
     // One listing of the destination instead of a HEAD per file.
     let names: Vec<String> = expanded.iter().map(|u| u.blob_name.clone()).collect();
-    let existing = azure_blob_core::listing::existing_names(&client, &container, &names)
+    let existing = azure_blob_core::listing::existing_names(&*client, &container, &names)
         .await
         .map_err(|e| transfer_err(TransferError::from(e)))?;
     Ok(expanded
@@ -324,7 +324,7 @@ pub async fn plan_download(
 
     let mut blobs: Vec<(String, u64)> = blob_names.into_iter().zip(blob_sizes.into_iter().chain(std::iter::repeat(0))).collect();
     for f in &folders {
-        for b in list_all_under(&client, &container, f).await.map_err(transfer_err)? {
+        for b in list_all_under(&*client, &container, f).await.map_err(transfer_err)? {
             if !b.name.ends_with('/') {
                 blobs.push((b.name, b.size));
             }

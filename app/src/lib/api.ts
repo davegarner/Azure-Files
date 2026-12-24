@@ -2,11 +2,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type AuthType = "connection_string" | "entra";
+export type AuthType = "connection_string" | "entra" | "access_key";
+/** Kind of storage behind an account. */
+export type Provider = "azure_blob" | "s3";
 
 export interface Account {
   id: string;
   displayName: string;
+  provider: Provider;
   accountName: string;
   authType: AuthType;
   tenantId: string | null;
@@ -190,6 +193,15 @@ export const api = {
     invoke<Account>("add_connection_string_account", { displayName, connectionString }),
   addEntraAccount: (displayName: string, accountName: string, tenantId: string, clientId: string) =>
     invoke<Account>("add_entra_account", { displayName, accountName, tenantId, clientId }),
+  /** `endpoint` = an S3-compatible service; `bucket` = show only that bucket. */
+  addS3Account: (
+    displayName: string,
+    accessKeyId: string,
+    secretAccessKey: string,
+    region: string,
+    endpoint: string | null,
+    bucket: string | null,
+  ) => invoke<Account>("add_s3_account", { displayName, accessKeyId, secretAccessKey, region, endpoint, bucket }),
   signIn: (accountId: string) => invoke<void>("sign_in", { accountId }),
   removeAccount: (accountId: string) => invoke<void>("remove_account", { accountId }),
   listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),

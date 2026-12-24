@@ -1,29 +1,16 @@
-//! Blob management: delete (respecting the account's soft-delete policy),
-//! restore (undelete) and permanent delete ("purge").
-//!
-//! Azure facts this module is built around (Delete Blob REST docs):
-//! - Soft-delete is an account setting; a normal delete is soft when enabled.
-//! - `deletetype=permanent` only works on soft-deleted *snapshots or versions*,
-//!   and only when the account allows permanent delete. A soft-deleted base
-//!   blob cannot be purged before its retention period ends.
+//! What the user can do to files and folders, written once for every
+//! backend: bulk delete / restore / permanent delete, rename, paste (copy or
+//! move), duplicate, new folder. Each plans against [`Storage`] and adapts to
+//! whether the backend has real folders.
 
 use std::future::Future;
 
-use azure_core::{
-    error::ErrorKind,
-    http::{Method, Request, RequestContent},
-};
-use azure_storage_blob::models::{
-    BlobClientDeleteOptions, BlobClientGetPropertiesResultHeaders, BlobClientStartCopyFromUrlResultHeaders, CopyStatus,
-    DeleteSnapshotsOptionType,
-};
 use futures::StreamExt;
 use serde::Serialize;
 
 use crate::{
-    client::AccountClient,
-    dfs,
-    listing::{existing_names, list_flat, list_snapshots_and_versions},
+    listing::{existing_names, list_flat},
+    storage::{self, ErrorKind, Storage, StorageError},
 };
 
 /// Concurrent requests for bulk operations.
@@ -40,76 +27,27 @@ pub struct DeletePolicy {
     pub allow_permanent_delete: bool,
 }
 
-pub async fn delete_policy(client: &AccountClient) -> DeletePolicy {
-    let unknown = DeletePolicy { known: false, soft_delete_enabled: false, retention_days: None, allow_permanent_delete: false };
-    let Ok(rsp) = client.service.get_properties(None).await else { return unknown };
-    let Ok(props) = rsp.into_model() else { return unknown };
-    let p = props.delete_retention_policy.unwrap_or_default();
-    let enabled = p.enabled.unwrap_or(false);
-    DeletePolicy {
-        known: true,
-        soft_delete_enabled: enabled,
-        retention_days: if enabled { p.days.and_then(|d| u32::try_from(d).ok()) } else { None },
-        allow_permanent_delete: enabled && p.allow_permanent_delete.unwrap_or(false),
-    }
-}
-
-/// Delete a blob and its snapshots (soft when the account has soft-delete).
-pub async fn delete_blob(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<()> {
-    let options = BlobClientDeleteOptions { delete_snapshots: Some(DeleteSnapshotsOptionType::Include), ..Default::default() };
-    client.service.blob_container_client(container).blob_client(name).delete(Some(options)).await?;
-    Ok(())
-}
-
-pub async fn undelete_blob(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<()> {
-    client.service.blob_container_client(container).blob_client(name).undelete(None).await?;
-    Ok(())
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PurgeOutcome {
     /// Soft-deleted snapshots/versions permanently removed.
     pub purged: u32,
-    /// The base blob is soft-deleted and Azure cannot purge it early.
+    /// The base blob is soft-deleted and the service cannot purge it early.
     pub base_still_soft_deleted: bool,
-}
-
-/// Permanently delete every soft-deleted snapshot and version of `name`.
-pub async fn purge_blob(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<PurgeOutcome> {
-    let mut outcome = PurgeOutcome::default();
-    for b in list_snapshots_and_versions(client, container, name).await? {
-        if !b.entry.deleted {
-            continue;
-        }
-        let (key, value) = match (&b.snapshot, &b.version_id) {
-            (Some(s), _) => ("snapshot", s),
-            (None, Some(v)) => ("versionid", v),
-            (None, None) => {
-                outcome.base_still_soft_deleted = true;
-                continue;
-            }
-        };
-        let mut url = client.service.blob_container_client(container).blob_client(name).url().clone();
-        url.query_pairs_mut().append_pair(key, value).append_pair("deletetype", "permanent");
-        client.send_raw(&mut Request::new(url, Method::Delete), &[202]).await?;
-        outcome.purged += 1;
-    }
-    Ok(outcome)
 }
 
 /// Blob names targeted by an action: `blobs` plus everything under each
 /// folder prefix. `deleted` selects soft-deleted (true) or live (false) blobs.
 pub async fn expand_targets(
-    client: &AccountClient,
+    s: &dyn Storage,
     container: &str,
     blobs: &[String],
     folders: &[String],
     deleted: bool,
-) -> azure_core::Result<Vec<String>> {
+) -> storage::Result<Vec<String>> {
     let mut names: Vec<String> = blobs.to_vec();
     for f in folders {
-        let entries = list_flat(client, container, f, deleted).await?;
+        let entries = list_flat(s, container, f, deleted).await?;
         // Live HNS directory entries are folders, not blobs to act on. A
         // *deleted* directory entry is kept: undeleting it restores its tree.
         names.extend(
@@ -128,18 +66,18 @@ pub async fn expand_targets(
 /// one recursive directory delete (soft-deleted as a unit when soft delete is
 /// on). Flat namespace: every blob under each folder is deleted.
 pub async fn delete_selection(
-    client: &AccountClient,
+    s: &dyn Storage,
     container: &str,
     blobs: &[String],
     folders: &[String],
-) -> azure_core::Result<BulkResult> {
-    if !client.is_hns(container).await? {
-        let names = expand_targets(client, container, blobs, folders, false).await?;
-        return Ok(bulk(client, container, names, BulkAction::Delete).await);
+) -> storage::Result<BulkResult> {
+    if !s.has_real_folders(container).await? {
+        let names = expand_targets(s, container, blobs, folders, false).await?;
+        return Ok(bulk(s, container, names, BulkAction::Delete).await);
     }
-    let mut out = bulk(client, container, blobs.to_vec(), BulkAction::Delete).await;
+    let mut out = bulk(s, container, blobs.to_vec(), BulkAction::Delete).await;
     let dirs = run_each(folders.to_vec(), |f| async move {
-        let r = dfs::delete_path(client, container, &f, true).await;
+        let r = s.delete_directory(container, &f).await;
         (f, r)
     })
     .await;
@@ -169,18 +107,18 @@ pub struct BulkFailure {
 }
 
 impl BulkFailure {
-    fn new(name: String, error: String, e: &azure_core::Error) -> Self {
-        Self { name, error, auth: is_auth_error(e) }
+    fn new(name: String, error: String, e: &StorageError) -> Self {
+        Self { name, error, auth: e.is_auth() }
     }
 
-    fn from_error(name: String, e: &azure_core::Error) -> Self {
+    fn from_error(name: String, e: &StorageError) -> Self {
         Self::new(name, e.to_string(), e)
     }
 }
 
 impl BulkResult {
     /// Count one item's outcome.
-    fn record(&mut self, name: String, r: azure_core::Result<()>) {
+    fn record(&mut self, name: String, r: storage::Result<()>) {
         match r {
             Ok(()) => self.succeeded += 1,
             Err(e) => self.failed.push(BulkFailure::from_error(name, &e)),
@@ -188,7 +126,7 @@ impl BulkResult {
     }
 
     /// Every item failed with the same error (e.g. the account couldn't be checked).
-    fn all_failed(names: impl IntoIterator<Item = String>, e: &azure_core::Error) -> Self {
+    fn all_failed(names: impl IntoIterator<Item = String>, e: &StorageError) -> Self {
         let mut out = Self { failed: names.into_iter().map(|n| BulkFailure::from_error(n, e)).collect(), ..Self::default() };
         out.sort_failures();
         out
@@ -206,19 +144,14 @@ impl BulkResult {
     }
 }
 
-/// Credential failures mean "sign in again" rather than "this item failed".
-fn is_auth_error(e: &azure_core::Error) -> bool {
-    *e.kind() == ErrorKind::Credential
-}
-
 /// Run `op` on every item, `BULK_PARALLEL` at a time, never stopping early;
 /// each call returns the item's name and outcome. Failures are sorted by name.
 async fn run_each<T, F, Fut>(items: Vec<T>, op: F) -> BulkResult
 where
     F: FnMut(T) -> Fut,
-    Fut: Future<Output = (String, azure_core::Result<()>)>,
+    Fut: Future<Output = (String, storage::Result<()>)>,
 {
-    let results: Vec<(String, azure_core::Result<()>)> =
+    let results: Vec<(String, storage::Result<()>)> =
         futures::stream::iter(items).map(op).buffer_unordered(BULK_PARALLEL).collect().await;
     let mut out = BulkResult::default();
     for (name, r) in results {
@@ -236,13 +169,13 @@ pub enum BulkAction {
 }
 
 /// Run `action` on every name, `BULK_PARALLEL` at a time; never stops early.
-pub async fn bulk(client: &AccountClient, container: &str, names: Vec<String>, action: BulkAction) -> BulkResult {
-    let results: Vec<(String, azure_core::Result<Option<PurgeOutcome>>)> = futures::stream::iter(names)
+pub async fn bulk(s: &dyn Storage, container: &str, names: Vec<String>, action: BulkAction) -> BulkResult {
+    let results: Vec<(String, storage::Result<Option<PurgeOutcome>>)> = futures::stream::iter(names)
         .map(|name| async move {
             let r = match action {
-                BulkAction::Delete => delete_blob(client, container, &name).await.map(|_| None),
-                BulkAction::Restore => undelete_blob(client, container, &name).await.map(|_| None),
-                BulkAction::Purge => purge_blob(client, container, &name).await.map(Some),
+                BulkAction::Delete => s.delete(container, &name).await.map(|_| None),
+                BulkAction::Restore => s.undelete(container, &name).await.map(|_| None),
+                BulkAction::Purge => s.purge(container, &name).await.map(Some),
             };
             (name, r)
         })
@@ -271,57 +204,23 @@ pub async fn bulk(client: &AccountClient, container: &str, names: Vec<String>, a
 
 // ---------- rename / copy ----------
 
-const COPY_POLL: std::time::Duration = std::time::Duration::from_millis(500);
-const COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-/// Server-side copy within one container; waits for a pending copy to finish.
-pub async fn copy_blob(client: &AccountClient, container: &str, from: &str, to: &str) -> azure_core::Result<()> {
-    copy_blob_between(client, container, from, container, to).await
-}
-
-/// Server-side copy between containers of the same account.
-pub async fn copy_blob_between(
-    client: &AccountClient,
-    src_container: &str,
-    from: &str,
-    dest_container: &str,
-    to: &str,
-) -> azure_core::Result<()> {
-    // The source URL carries the SAS when the account uses SAS auth.
-    let source = client.service.blob_container_client(src_container).blob_client(from).url().to_string();
-    let dest = client.service.blob_container_client(dest_container).blob_client(to);
-    let rsp = dest.start_copy_from_url(source, None).await?;
-    let mut status = rsp.copy_status()?;
-    let started = std::time::Instant::now();
-    while status == Some(CopyStatus::Pending) {
-        if started.elapsed() > COPY_TIMEOUT {
-            return Err(azure_core::Error::with_message(ErrorKind::Other, format!("copy of {from} timed out")));
-        }
-        tokio::time::sleep(COPY_POLL).await;
-        status = dest.get_properties(None).await?.copy_status()?;
-    }
-    match status {
-        Some(CopyStatus::Success) | None => Ok(()),
-        Some(other) => Err(azure_core::Error::with_message(ErrorKind::Other, format!("copy of {from} ended as {other:?}"))),
-    }
-}
-
 /// Copy `from` to `to`, then delete `from`. If the delete fails after a good
 /// copy, the error says so: the data then exists under both names.
 async fn move_blob(
-    client: &AccountClient,
+    s: &dyn Storage,
     src_container: &str,
     from: &str,
     dest_container: &str,
     to: &str,
-) -> azure_core::Result<()> {
-    copy_blob_between(client, src_container, from, dest_container, to).await?;
-    delete_blob(client, src_container, from).await.map_err(|e| {
-        azure_core::Error::with_message(ErrorKind::Other, format!("copied to {to} but could not delete the original: {e}"))
-    })
+) -> storage::Result<()> {
+    s.copy(src_container, from, dest_container, to).await?;
+    s.delete(src_container, from)
+        .await
+        .map_err(|e| StorageError::other(format!("copied to {to} but could not delete the original: {e}")))
 }
 
-/// What the Properties dialog shows for one blob (Get Blob Properties).
+/// What the Properties dialog shows for one blob. Backends fill in what
+/// they have.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobProperties {
@@ -349,38 +248,6 @@ pub struct BlobProperties {
     pub metadata: std::collections::BTreeMap<String, String>,
 }
 
-/// Read a blob's system properties and metadata.
-pub async fn blob_properties(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<BlobProperties> {
-    use base64::{engine::general_purpose::STANDARD as B64, Engine};
-    let blob = client.service.blob_container_client(container).blob_client(name);
-    let mut url = blob.url().clone();
-    url.set_query(None);
-    let rsp = blob.get_properties(None).await?;
-    let ms = |t: Option<azure_core::time::OffsetDateTime>| t.map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64);
-    Ok(BlobProperties {
-        name: name.to_string(),
-        url: url.to_string(),
-        size: rsp.content_length()?,
-        content_type: rsp.content_type()?,
-        content_encoding: rsp.content_encoding()?,
-        content_language: rsp.content_language()?,
-        content_disposition: rsp.content_disposition()?,
-        cache_control: rsp.cache_control()?,
-        content_md5: rsp.content_md5()?.map(|b| B64.encode(b)),
-        etag: rsp.etag()?.map(|e| e.to_string()),
-        created_ms: ms(rsp.creation_time()?),
-        last_modified_ms: ms(rsp.last_modified()?),
-        blob_type: rsp.blob_type()?.map(|t| t.to_string()),
-        access_tier: rsp.access_tier()?,
-        access_tier_inferred: rsp.access_tier_inferred()?,
-        lease_state: rsp.lease_state()?.map(|s| s.to_string()),
-        lease_status: rsp.lease_status()?.map(|s| s.to_string()),
-        server_encrypted: rsp.is_server_encrypted()?,
-        version_id: rsp.version_id()?,
-        metadata: rsp.metadata()?.into_iter().collect(),
-    })
-}
-
 /// One blob to move, and whether the destination already exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -397,8 +264,8 @@ pub struct RenameItem {
 pub enum OpError {
     /// The request can't be done as asked (bad name, folder into itself…).
     Invalid(String),
-    /// Azure failed; kept whole so callers can tell an expired sign-in apart.
-    Storage(azure_core::Error),
+    /// The backend failed; kept whole so callers can tell an expired sign-in apart.
+    Storage(StorageError),
 }
 
 impl std::fmt::Display for OpError {
@@ -419,8 +286,8 @@ impl std::error::Error for OpError {
     }
 }
 
-impl From<azure_core::Error> for OpError {
-    fn from(e: azure_core::Error) -> Self {
+impl From<StorageError> for OpError {
+    fn from(e: StorageError) -> Self {
         Self::Storage(e)
     }
 }
@@ -458,7 +325,7 @@ pub fn validate_segment(name: &str) -> Result<(), String> {
 /// Plan renaming a blob or a folder (prefix ending in "/") to `new_name`
 /// within the same parent folder.
 pub async fn plan_rename(
-    client: &AccountClient,
+    s: &dyn Storage,
     container: &str,
     from: &str,
     new_name: &str,
@@ -477,15 +344,9 @@ pub async fn plan_rename(
     }
 
     // Hierarchical namespace: one atomic rename of the file or directory.
-    if client.is_hns(container).await? {
+    if s.has_real_folders(container).await? {
         let dest = target.trim_end_matches('/');
-        let exists = client
-            .service
-            .blob_container_client(container)
-            .blob_client(dest)
-            .exists()
-            .await
-            ?;
+        let exists = s.exists(container, dest).await?;
         if exists && is_folder {
             return Err(OpError::Invalid(format!("a file or folder named {new_name} already exists here")));
         }
@@ -493,9 +354,8 @@ pub async fn plan_rename(
     }
 
     let pairs: Vec<(String, String)> = if is_folder {
-        list_flat(client, container, from, false)
-            .await
-            ?
+        list_flat(s, container, from, false)
+            .await?
             .into_iter()
             .map(|e| {
                 let to = format!("{target}{}", &e.name[from.len()..]);
@@ -510,7 +370,7 @@ pub async fn plan_rename(
     }
 
     let targets: Vec<String> = pairs.iter().map(|(_, to)| to.clone()).collect();
-    let existing = existing_names(client, container, &targets).await?;
+    let existing = existing_names(s, container, &targets).await?;
     Ok(pairs.into_iter().map(|(from, to)| RenameItem { exists: existing.contains(&to), from, to }).collect())
 }
 
@@ -518,16 +378,16 @@ pub async fn plan_rename(
 /// after a good copy is reported; the data then exists under both names).
 /// Hierarchical namespace: atomic DFS rename (overwrites only items the user
 /// confirmed, i.e. `exists == true`).
-pub async fn run_renames(client: &AccountClient, container: &str, items: Vec<RenameItem>) -> BulkResult {
-    let hns = match client.is_hns(container).await {
+pub async fn run_renames(s: &dyn Storage, container: &str, items: Vec<RenameItem>) -> BulkResult {
+    let hns = match s.has_real_folders(container).await {
         Ok(h) => h,
         Err(e) => return BulkResult::all_failed(items.into_iter().map(|it| it.from), &e),
     };
     run_each(items, |it| async move {
         let r = if hns {
-            dfs::rename(client, container, &it.from, &it.to, it.exists).await
+            s.rename_path(container, &it.from, &it.to, it.exists).await
         } else {
-            move_blob(client, container, &it.from, container, &it.to).await
+            move_blob(s, container, &it.from, container, &it.to).await
         };
         (it.from, r)
     })
@@ -570,13 +430,12 @@ pub fn copy_name(name: &str, n: u32) -> String {
 }
 
 /// True if a blob named `key` exists, or (for "x/") anything under it does.
-async fn name_taken(client: &AccountClient, container: &str, key: &str) -> azure_core::Result<bool> {
-    let containers = client.service.blob_container_client(container);
-    if containers.blob_client(key.trim_end_matches('/')).exists().await? {
+async fn name_taken(s: &dyn Storage, container: &str, key: &str) -> storage::Result<bool> {
+    if s.exists(container, key.trim_end_matches('/')).await? {
         return Ok(true);
     }
     if key.ends_with('/') {
-        let page = crate::listing::list_folder(client, container, key, None, 1, false).await?;
+        let page = s.list_folder(container, key, None, 1, false).await?;
         return Ok(!page.folders.is_empty() || !page.blobs.is_empty());
     }
     Ok(false)
@@ -591,7 +450,7 @@ const MAX_COPY_NAMES: u32 = 1000;
 /// selected item; everything else is planned blob by blob.
 #[allow(clippy::too_many_arguments)]
 pub async fn plan_paste(
-    client: &AccountClient,
+    s: &dyn Storage,
     src_container: &str,
     blobs: &[String],
     folders: &[String],
@@ -602,7 +461,7 @@ pub async fn plan_paste(
     let same_container = src_container == dest_container;
     let atomic_move = mode == PasteMode::Move
         && same_container
-        && client.is_hns(src_container).await?;
+        && s.has_real_folders(src_container).await?;
     let tops = blobs.iter().map(|b| (b.as_str(), false)).chain(folders.iter().map(|f| (f.as_str(), true)));
 
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -622,7 +481,7 @@ pub async fn plan_paste(
             let mut found = None;
             for n in 1..=MAX_COPY_NAMES {
                 let candidate = format!("{dest_prefix}{}", copy_name(&format!("{}{slash}", leaf(key)), n));
-                if !name_taken(client, dest_container, &candidate).await? {
+                if !name_taken(s, dest_container, &candidate).await? {
                     found = Some(candidate);
                     break;
                 }
@@ -634,7 +493,7 @@ pub async fn plan_paste(
             pairs.push((key.to_string(), target));
         } else {
             // HNS directory entries are folders; files inside recreate them.
-            for e in list_flat(client, src_container, key, false).await? {
+            for e in list_flat(s, src_container, key, false).await? {
                 if !e.is_directory {
                     let to = format!("{target}{}", &e.name[key.len()..]);
                     pairs.push((e.name, to));
@@ -652,7 +511,7 @@ pub async fn plan_paste(
 
     // A folder target ("x/") exists if a blob or directory named "x" does.
     let targets: Vec<String> = pairs.iter().map(|(_, to)| to.trim_end_matches('/').to_string()).collect();
-    let existing = existing_names(client, dest_container, &targets).await?;
+    let existing = existing_names(s, dest_container, &targets).await?;
     let items: Vec<RenameItem> = pairs
         .into_iter()
         .map(|(from, to)| RenameItem { exists: existing.contains(to.trim_end_matches('/')), from, to })
@@ -670,7 +529,7 @@ pub async fn plan_paste(
 /// delete the source; on HNS accounts the emptied source `folders` are then
 /// removed too, unless one of their files failed.
 pub async fn run_paste(
-    client: &AccountClient,
+    s: &dyn Storage,
     src_container: &str,
     dest_container: &str,
     items: Vec<RenameItem>,
@@ -681,18 +540,18 @@ pub async fn run_paste(
     // emptied source folders); a copy is blob by blob either way.
     let hns = match mode {
         PasteMode::Copy => false,
-        PasteMode::Move => match client.is_hns(src_container).await {
+        PasteMode::Move => match s.has_real_folders(src_container).await {
             Ok(h) => h,
             Err(e) => return BulkResult::all_failed(items.into_iter().map(|it| it.from), &e),
         },
     };
     if mode == PasteMode::Move && hns && src_container == dest_container {
-        return run_renames(client, src_container, items).await;
+        return run_renames(s, src_container, items).await;
     }
     let mut out = run_each(items, |it| async move {
         let r = match mode {
-            PasteMode::Move => move_blob(client, src_container, &it.from, dest_container, &it.to).await,
-            PasteMode::Copy => copy_blob_between(client, src_container, &it.from, dest_container, &it.to).await,
+            PasteMode::Move => move_blob(s, src_container, &it.from, dest_container, &it.to).await,
+            PasteMode::Copy => s.copy(src_container, &it.from, dest_container, &it.to).await,
         };
         (it.from, r)
     })
@@ -702,7 +561,7 @@ pub async fn run_paste(
             if out.failed.iter().any(|x| x.name.starts_with(f.as_str())) {
                 continue;
             }
-            if let Err(e) = dfs::delete_path(client, src_container, f, true).await {
+            if let Err(e) = s.delete_directory(src_container, f).await {
                 let error = format!("files moved, but the original folder could not be removed: {e}");
                 out.failed.push(BulkFailure::new(f.clone(), error, &e));
             }
@@ -712,64 +571,41 @@ pub async fn run_paste(
     out
 }
 
-// ---------- folders and containers ----------
+// ---------- folders ----------
 
 /// Name of the empty placeholder blob that makes a virtual folder visible.
 pub const FOLDER_PLACEHOLDER: &str = ".keep";
 
 /// Create a folder; returns the new folder prefix. Hierarchical namespace:
 /// a real directory. Flat namespace: `<parent><name>/.keep` placeholder.
-pub async fn create_folder(client: &AccountClient, container: &str, parent: &str, name: &str) -> Result<String, OpError> {
+pub async fn create_folder(s: &dyn Storage, container: &str, parent: &str, name: &str) -> Result<String, OpError> {
     validate_segment(name)?;
     let prefix = format!("{parent}{}/", name.trim());
-    if client.is_hns(container).await? {
-        return match dfs::create_directory(client, container, &prefix).await {
+    if s.has_real_folders(container).await? {
+        return match s.create_directory(container, &prefix).await {
             Ok(()) => Ok(prefix),
-            Err(e) if e.http_status() == Some(azure_core::http::StatusCode::Conflict)
-                || e.http_status() == Some(azure_core::http::StatusCode::PreconditionFailed) =>
-            {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 Err(OpError::Invalid(format!("a file or folder named {} already exists", name.trim())))
             }
             Err(e) => Err(e.into()),
         };
     }
-    let blob = client.service.blob_container_client(container).blob_client(&format!("{prefix}{FOLDER_PLACEHOLDER}"));
-    if blob.exists().await? {
+    let placeholder = format!("{prefix}{FOLDER_PLACEHOLDER}");
+    if s.exists(container, &placeholder).await? {
         return Err(OpError::Invalid(format!("folder {} already exists", name.trim())));
     }
-    blob.upload(RequestContent::from(Vec::<u8>::new()), None).await?;
+    s.create_empty_file(container, &placeholder).await?;
     Ok(prefix)
-}
-
-/// Azure container naming rules.
-pub fn validate_container_name(name: &str) -> Result<(), String> {
-    let ok_len = (3..=63).contains(&name.len());
-    let ok_chars = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    let ok_ends = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && name.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
-    if ok_len && ok_chars && ok_ends && !name.contains("--") {
-        Ok(())
-    } else {
-        Err("container names are 3-63 characters: lowercase letters, digits and single hyphens, starting and ending with a letter or digit".into())
-    }
-}
-
-pub async fn create_container(client: &AccountClient, name: &str) -> azure_core::Result<()> {
-    client.service.blob_container_client(name).create(None).await?;
-    Ok(())
-}
-
-pub async fn delete_container(client: &AccountClient, name: &str) -> azure_core::Result<()> {
-    client.service.blob_container_client(name).delete(None).await?;
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn err(kind: ErrorKind, msg: &str) -> azure_core::Error {
-        azure_core::Error::with_message(kind, msg.to_string())
+    use crate::azure::client::AccountClient;
+
+    fn err(kind: ErrorKind, msg: &str) -> StorageError {
+        StorageError::new(kind, msg)
     }
 
     #[tokio::test]
@@ -777,7 +613,7 @@ mod tests {
         let names = vec!["c", "a", "b", "d"];
         let out = run_each(names, |n| async move {
             let r = match n {
-                "a" => Err(err(ErrorKind::Credential, "expired")),
+                "a" => Err(err(ErrorKind::Auth, "expired")),
                 "c" => Err(err(ErrorKind::Other, "boom")),
                 _ => Ok(()),
             };
@@ -801,7 +637,7 @@ mod tests {
             _scopes: &[&str],
             _options: Option<azure_core::credentials::TokenRequestOptions<'_>>,
         ) -> azure_core::Result<azure_core::credentials::AccessToken> {
-            Err(err(ErrorKind::Credential, "session expired"))
+            Err(azure_core::Error::with_message(azure_core::error::ErrorKind::Credential, "session expired"))
         }
     }
 
@@ -815,7 +651,7 @@ mod tests {
         match r {
             // The kind is what makes the app ask for sign-in (the pipeline's
             // retry layer replaces the message, as for every Azure call).
-            Err(OpError::Storage(e)) => assert_eq!(*e.kind(), ErrorKind::Credential, "{e}"),
+            Err(OpError::Storage(e)) => assert_eq!(e.kind(), ErrorKind::Auth, "{e}"),
             other => panic!("expected a credential error, got {other:?}"),
         }
     }
@@ -839,7 +675,7 @@ mod tests {
 
     #[test]
     fn all_failed_reports_every_item_with_the_error_kind() {
-        let out = BulkResult::all_failed(["b".to_string(), "a".to_string()], &err(ErrorKind::Credential, "expired"));
+        let out = BulkResult::all_failed(["b".to_string(), "a".to_string()], &err(ErrorKind::Auth, "expired"));
         assert_eq!(out.succeeded, 0);
         assert_eq!(out.failed.iter().map(|f| (f.name.as_str(), f.auth)).collect::<Vec<_>>(), [("a", true), ("b", true)]);
     }
@@ -874,16 +710,6 @@ mod tests {
         assert_eq!((leaf("a/b/"), parent("a/b/")), ("b", "a/"));
         assert_eq!((leaf("c.txt"), parent("c.txt")), ("c.txt", ""));
         assert_eq!((leaf("top/"), parent("top/")), ("top", ""));
-    }
-
-    #[test]
-    fn container_names() {
-        for ok in ["abc", "my-container-1", "a1b"] {
-            assert!(validate_container_name(ok).is_ok(), "{ok}");
-        }
-        for bad in ["ab", "Abc", "-abc", "abc-", "a--b", "a_b", &"a".repeat(64)] {
-            assert!(validate_container_name(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]

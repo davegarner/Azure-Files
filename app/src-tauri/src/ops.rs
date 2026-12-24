@@ -26,7 +26,7 @@ fn bulk_outcome(result: BulkResult) -> Result<BulkResult, CommandError> {
 #[tauri::command]
 pub async fn get_delete_policy(state: State<'_, AppState>, account_id: String) -> Result<DeletePolicy, CommandError> {
     let client = state.client(&account_id).await?;
-    Ok(ops::delete_policy(&client).await)
+    Ok(client.delete_policy().await)
 }
 
 /// Apply `action` to `blobs` and everything under `folders` (prefixes).
@@ -46,7 +46,7 @@ pub async fn bulk_action(
         Action::Restore => BulkAction::Restore,
         Action::Purge => {
             // Re-check here: the UI may be stale and Azure answers 409 otherwise.
-            let policy = ops::delete_policy(&client).await;
+            let policy = client.delete_policy().await;
             if !policy.allow_permanent_delete {
                 return Err(CommandError::invalid(
                     "This account does not allow permanent delete. Soft-deleted blobs are removed by Azure when the retention period ends.",
@@ -57,12 +57,12 @@ pub async fn bulk_action(
     };
     let result = if action == BulkAction::Delete {
         // Folder-aware: one recursive directory delete per folder on HNS accounts.
-        ops::delete_selection(&client, &container, &blobs, &folders).await.map_err(CommandError::storage)?
+        ops::delete_selection(&*client, &container, &blobs, &folders).await.map_err(CommandError::storage)?
     } else {
-        let names = ops::expand_targets(&client, &container, &blobs, &folders, true)
+        let names = ops::expand_targets(&*client, &container, &blobs, &folders, true)
             .await
             .map_err(CommandError::storage)?;
-        ops::bulk(&client, &container, names, action).await
+        ops::bulk(&*client, &container, names, action).await
     };
     bulk_outcome(result)
 }
@@ -75,7 +75,7 @@ pub async fn get_blob_properties(
     name: String,
 ) -> Result<ops::BlobProperties, CommandError> {
     let client = state.client(&account_id).await?;
-    ops::blob_properties(&client, &container, &name).await.map_err(CommandError::storage)
+    client.properties(&container, &name).await.map_err(CommandError::storage)
 }
 
 // ---------- rename / folders / containers ----------
@@ -90,7 +90,7 @@ pub async fn plan_rename(
     new_name: String,
 ) -> Result<Vec<ops::RenameItem>, CommandError> {
     let client = state.client(&account_id).await?;
-    ops::plan_rename(&client, &container, &from, &new_name).await.map_err(CommandError::op)
+    ops::plan_rename(&*client, &container, &from, &new_name).await.map_err(CommandError::op)
 }
 
 #[tauri::command]
@@ -101,7 +101,7 @@ pub async fn run_renames(
     items: Vec<ops::RenameItem>,
 ) -> Result<BulkResult, CommandError> {
     let client = state.client(&account_id).await?;
-    bulk_outcome(ops::run_renames(&client, &container, items).await)
+    bulk_outcome(ops::run_renames(&*client, &container, items).await)
 }
 
 /// Plan pasting items from `src_container` into `dest_prefix` (same account).
@@ -118,7 +118,7 @@ pub async fn plan_paste(
     mode: ops::PasteMode,
 ) -> Result<Vec<ops::RenameItem>, CommandError> {
     let client = state.client(&account_id).await?;
-    ops::plan_paste(&client, &src_container, &blobs, &folders, &dest_container, &dest_prefix, mode)
+    ops::plan_paste(&*client, &src_container, &blobs, &folders, &dest_container, &dest_prefix, mode)
         .await
         .map_err(CommandError::op)
 }
@@ -135,7 +135,7 @@ pub async fn run_paste(
     mode: ops::PasteMode,
 ) -> Result<BulkResult, CommandError> {
     let client = state.client(&account_id).await?;
-    bulk_outcome(ops::run_paste(&client, &src_container, &dest_container, items, &folders, mode).await)
+    bulk_outcome(ops::run_paste(&*client, &src_container, &dest_container, items, &folders, mode).await)
 }
 
 #[tauri::command]
@@ -147,18 +147,18 @@ pub async fn create_folder(
     name: String,
 ) -> Result<String, CommandError> {
     let client = state.client(&account_id).await?;
-    ops::create_folder(&client, &container, &parent, &name).await.map_err(CommandError::op)
+    ops::create_folder(&*client, &container, &parent, &name).await.map_err(CommandError::op)
 }
 
 #[tauri::command]
 pub async fn create_container(state: State<'_, AppState>, account_id: String, name: String) -> Result<(), CommandError> {
-    ops::validate_container_name(&name).map_err(CommandError::invalid)?;
+    state.account(&account_id)?.provider.validate_root_name(&name).map_err(CommandError::invalid)?;
     let client = state.client(&account_id).await?;
-    ops::create_container(&client, &name).await.map_err(CommandError::storage)
+    client.create_root(&name).await.map_err(CommandError::storage)
 }
 
 #[tauri::command]
 pub async fn delete_container(state: State<'_, AppState>, account_id: String, name: String) -> Result<(), CommandError> {
     let client = state.client(&account_id).await?;
-    ops::delete_container(&client, &name).await.map_err(CommandError::storage)
+    client.delete_root(&name).await.map_err(CommandError::storage)
 }

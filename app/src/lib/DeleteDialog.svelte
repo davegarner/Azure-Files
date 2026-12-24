@@ -20,7 +20,7 @@
   } = $props();
 
   // Irreversible cases need an explicit acknowledgement.
-  const irreversible = $derived(mode === "purge" || !policy?.known || !policy.softDeleteEnabled);
+  const irreversible = $derived(mode === "purge" || !policy?.known || !(policy.softDeleteEnabled || policy.recycleBin));
   let acknowledged = $state(false);
 
   const what = $derived(
@@ -40,6 +40,9 @@
       {:else if !policy?.known}
         <p>Delete {what}?</p>
         <p class="warn">Couldn't read this account's soft-delete setting, so these items may not be recoverable.</p>
+      {:else if policy.recycleBin}
+        <p>Delete {what}?</p>
+        <p class="ok">They go to the recycle bin, where you can restore them from OneDrive or SharePoint on the web.</p>
       {:else if policy.softDeleteEnabled}
         <p>Delete {what}?</p>
         <p class="ok">Soft delete is on: you can restore them for {policy.retentionDays ?? "?"} day{policy.retentionDays === 1 ? "" : "s"} using <em>Show deleted</em>.</p>

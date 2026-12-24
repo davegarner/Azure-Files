@@ -25,6 +25,9 @@ pub struct DeletePolicy {
     pub soft_delete_enabled: bool,
     pub retention_days: Option<u32>,
     pub allow_permanent_delete: bool,
+    /// Deleted items go to the service's own recycle bin: recoverable there,
+    /// though not from this app.
+    pub recycle_bin: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]

@@ -7,7 +7,11 @@
   const LAST_TENANT = "lastTenantId";
   const LAST_CLIENT = "lastClientId";
 
-  let mode = $state<"entra" | "connection_string" | "s3">("entra");
+  type Kind = "azure" | "s3" | "onedrive" | "sharepoint";
+  let kind = $state<Kind>("azure");
+  /** How to reach an Azure storage account. */
+  let azureAuth = $state<"entra" | "connection_string">("entra");
+
   let displayName = $state("");
   let connectionString = $state("");
   let accountName = $state("");
@@ -18,39 +22,45 @@
   let region = $state("");
   let endpoint = $state("");
   let bucket = $state("");
+  let siteUrl = $state("");
 
   let busy = $state(false);
   let error = $state("");
 
+  /** Signs in through the browser with an Entra app registration. */
+  const usesEntra = $derived(kind === "onedrive" || kind === "sharepoint" || (kind === "azure" && azureAuth === "entra"));
+  const filled = (...values: string[]) => values.every((v) => v.trim() !== "");
   const canSubmit = $derived(
     !busy &&
-      displayName.trim() !== "" &&
-      (mode === "connection_string"
-        ? connectionString.trim() !== ""
-        : mode === "s3"
-          ? accessKeyId.trim() !== "" && secretAccessKey.trim() !== ""
-          : accountName.trim() !== "" && tenantId.trim() !== "" && clientId.trim() !== ""),
+      filled(displayName) &&
+      (kind === "s3"
+        ? filled(accessKeyId, secretAccessKey)
+        : kind === "onedrive"
+          ? filled(tenantId, clientId)
+          : kind === "sharepoint"
+            ? filled(tenantId, clientId, siteUrl)
+            : azureAuth === "connection_string"
+              ? filled(connectionString)
+              : filled(accountName, tenantId, clientId)),
   );
+
+  async function add(): Promise<Account> {
+    if (kind === "s3") {
+      return api.addS3Account(displayName, accessKeyId, secretAccessKey, region, endpoint.trim() || null, bucket.trim() || null);
+    }
+    if (kind === "onedrive") return api.addGraphAccount(displayName, tenantId, clientId, null);
+    if (kind === "sharepoint") return api.addGraphAccount(displayName, tenantId, clientId, siteUrl);
+    if (azureAuth === "connection_string") return api.addConnectionStringAccount(displayName, connectionString);
+    return api.addEntraAccount(displayName, accountName, tenantId, clientId);
+  }
 
   async function submit(event: Event) {
     event.preventDefault();
     busy = true;
     error = "";
     try {
-      let account: Account;
-      if (mode === "connection_string") {
-        account = await api.addConnectionStringAccount(displayName, connectionString);
-      } else if (mode === "s3") {
-        account = await api.addS3Account(
-          displayName,
-          accessKeyId,
-          secretAccessKey,
-          region,
-          endpoint.trim() || null,
-          bucket.trim() || null,
-        );
-      } else {
-        account = await api.addEntraAccount(displayName, accountName, tenantId, clientId);
+      const account = await add();
+      if (usesEntra) {
         localStorage.setItem(LAST_TENANT, tenantId.trim());
         localStorage.setItem(LAST_CLIENT, clientId.trim());
       }
@@ -63,36 +73,43 @@
   }
 </script>
 
+{#snippet entraIds()}
+  <label>Tenant ID
+    <input bind:value={tenantId} placeholder="00000000-0000-0000-0000-000000000000" disabled={busy} />
+  </label>
+  <label>Client (application) ID
+    <input bind:value={clientId} placeholder="00000000-0000-0000-0000-000000000000" disabled={busy} />
+  </label>
+{/snippet}
+
 <div class="backdrop" role="presentation">
   <form class="dialog" onsubmit={submit} aria-labelledby="add-title">
     <h2 id="add-title">Add storage account</h2>
 
-    <div class="tabs" role="tablist">
-      <button type="button" role="tab" aria-selected={mode === "entra"} class:active={mode === "entra"}
-        onclick={() => (mode = "entra")} disabled={busy}>Microsoft Entra ID</button>
-      <button type="button" role="tab" aria-selected={mode === "connection_string"}
-        class:active={mode === "connection_string"} onclick={() => (mode = "connection_string")} disabled={busy}
-        >Account key / connection string</button>
-      <button type="button" role="tab" aria-selected={mode === "s3"} class:active={mode === "s3"}
-        onclick={() => (mode = "s3")} disabled={busy}>Amazon S3</button>
-    </div>
+    <label>Storage type
+      <select bind:value={kind} disabled={busy}>
+        <option value="azure">Azure Blob Storage</option>
+        <option value="s3">Amazon S3</option>
+        <option value="onedrive">OneDrive</option>
+        <option value="sharepoint">SharePoint Online</option>
+      </select>
+    </label>
+
+    {#if kind === "azure"}
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={azureAuth === "entra"} class:active={azureAuth === "entra"}
+          onclick={() => (azureAuth = "entra")} disabled={busy}>Microsoft Entra ID</button>
+        <button type="button" role="tab" aria-selected={azureAuth === "connection_string"}
+          class:active={azureAuth === "connection_string"} onclick={() => (azureAuth = "connection_string")}
+          disabled={busy}>Account key / connection string</button>
+      </div>
+    {/if}
 
     <label>Display name
       <input bind:value={displayName} placeholder="e.g. Production" disabled={busy} />
     </label>
 
-    {#if mode === "entra"}
-      <label>Storage account name
-        <input bind:value={accountName} placeholder="mystorageaccount" disabled={busy} />
-      </label>
-      <label>Tenant ID
-        <input bind:value={tenantId} placeholder="00000000-0000-0000-0000-000000000000" disabled={busy} />
-      </label>
-      <label>Client (application) ID
-        <input bind:value={clientId} placeholder="00000000-0000-0000-0000-000000000000" disabled={busy} />
-      </label>
-      <p class="hint">Your browser opens to sign in. You need a Storage Blob Data role on the account.</p>
-    {:else if mode === "s3"}
+    {#if kind === "s3"}
       <label>Access key ID
         <input bind:value={accessKeyId} autocomplete="off" placeholder="AKIA…" disabled={busy} />
       </label>
@@ -112,6 +129,27 @@
         Set an endpoint for S3-compatible storage such as MinIO or Cloudflare R2. Name a bucket if the key
         isn't allowed to list buckets. The key is stored in your system keychain, never in a file.
       </p>
+    {:else if kind === "onedrive"}
+      {@render entraIds()}
+      <p class="hint">
+        Your browser opens to sign in. The app registration needs the Microsoft Graph delegated permission
+        Files.ReadWrite.All.
+      </p>
+    {:else if kind === "sharepoint"}
+      <label>Site address
+        <input bind:value={siteUrl} placeholder="https://contoso.sharepoint.com/sites/Team" disabled={busy} />
+      </label>
+      {@render entraIds()}
+      <p class="hint">
+        Your browser opens to sign in. The app registration needs the Microsoft Graph delegated permissions
+        Files.ReadWrite.All and Sites.Read.All. The site's document libraries appear as its top-level folders.
+      </p>
+    {:else if azureAuth === "entra"}
+      <label>Storage account name
+        <input bind:value={accountName} placeholder="mystorageaccount" disabled={busy} />
+      </label>
+      {@render entraIds()}
+      <p class="hint">Your browser opens to sign in. You need a Storage Blob Data role on the account.</p>
     {:else}
       <label>Connection string
         <input type="password" autocomplete="off" bind:value={connectionString}
@@ -125,7 +163,7 @@
     <div class="actions">
       <button type="button" class="secondary" onclick={oncancel} disabled={busy}>Cancel</button>
       <button type="submit" disabled={!canSubmit}>
-        {busy ? (mode === "entra" ? "Waiting for sign-in…" : "Connecting…") : "Add account"}
+        {busy ? (usesEntra ? "Waiting for sign-in…" : "Connecting…") : "Add account"}
       </button>
     </div>
   </form>
@@ -177,6 +215,14 @@
     flex-direction: column;
     gap: 4px;
     font-size: 0.9rem;
+  }
+  select {
+    font: inherit;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: inherit;
   }
   .optional {
     color: var(--muted);

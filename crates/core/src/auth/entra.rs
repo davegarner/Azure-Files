@@ -1,6 +1,7 @@
 //! Entra ID interactive sign-in: OAuth 2.0 authorization code + PKCE with a
 //! loopback redirect, exposed as an azure_core `TokenCredential` that
-//! refreshes itself with the refresh token.
+//! refreshes itself with the refresh token. The same sign-in serves Azure
+//! Storage and Microsoft Graph; [`EntraConfig::scope`] says which.
 //!
 //! azure_identity 1.0 has no interactive/browser credential, hence this module.
 //! The app registration must be a public client with redirect URI
@@ -25,6 +26,11 @@ use tokio::{
 use url::Url;
 
 pub const STORAGE_SCOPE: &str = "https://storage.azure.com/user_impersonation offline_access";
+/// Microsoft Graph: the signed-in user's OneDrive files.
+pub const ONEDRIVE_SCOPE: &str = "https://graph.microsoft.com/Files.ReadWrite.All offline_access";
+/// Microsoft Graph: files in SharePoint sites the user can reach, and looking a site up by address.
+pub const SHAREPOINT_SCOPE: &str =
+    "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.Read.All offline_access";
 const AUTHORITY: &str = "https://login.microsoftonline.com";
 /// Refresh this long before the access token expires.
 const REFRESH_MARGIN: Duration = Duration::minutes(5);
@@ -54,9 +60,16 @@ pub enum EntraError {
 pub struct EntraConfig {
     pub tenant_id: String,
     pub client_id: String,
+    /// What to ask access for: one of the `*_SCOPE` constants.
+    pub scope: &'static str,
 }
 
 impl EntraConfig {
+    /// Sign-in for Azure Storage.
+    pub fn storage(tenant_id: impl Into<String>, client_id: impl Into<String>) -> Self {
+        Self { tenant_id: tenant_id.into(), client_id: client_id.into(), scope: STORAGE_SCOPE }
+    }
+
     fn endpoint(&self, kind: &str) -> String {
         format!("{AUTHORITY}/{}/oauth2/v2.0/{kind}", self.tenant_id)
     }
@@ -92,7 +105,7 @@ pub fn authorize_url(cfg: &EntraConfig, redirect_uri: &str, state: &str, challen
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("response_mode", "query")
-        .append_pair("scope", STORAGE_SCOPE)
+        .append_pair("scope", cfg.scope)
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
@@ -204,7 +217,7 @@ impl EntraCredential {
                 ("code", code.as_str()),
                 ("redirect_uri", redirect_uri.as_str()),
                 ("code_verifier", pkce.verifier.as_str()),
-                ("scope", STORAGE_SCOPE),
+                ("scope", cfg.scope),
             ],
         )
         .await?;
@@ -230,6 +243,27 @@ impl EntraCredential {
     pub async fn refresh_token(&self) -> String {
         self.state.lock().await.refresh_token.clone()
     }
+
+    /// A valid access token and when it expires, refreshing first if it is
+    /// about to run out.
+    async fn current_token(&self) -> Result<(String, OffsetDateTime), EntraError> {
+        let mut st = self.state.lock().await;
+        if OffsetDateTime::now_utc() + REFRESH_MARGIN >= st.expires_on {
+            let old_rt = st.refresh_token.clone();
+            *st = refresh(&self.http, &self.cfg, &st.refresh_token).await?;
+            if st.refresh_token != old_rt {
+                if let Some(listener) = &self.on_refresh {
+                    listener(&st.refresh_token);
+                }
+            }
+        }
+        Ok((st.access_token.clone(), st.expires_on))
+    }
+
+    /// A valid access token for the configured scope.
+    pub async fn access_token(&self) -> Result<String, EntraError> {
+        Ok(self.current_token().await?.0)
+    }
 }
 
 async fn refresh(http: &reqwest::Client, cfg: &EntraConfig, refresh_token: &str) -> Result<TokenState, EntraError> {
@@ -240,7 +274,7 @@ async fn refresh(http: &reqwest::Client, cfg: &EntraConfig, refresh_token: &str)
             ("client_id", cfg.client_id.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
-            ("scope", STORAGE_SCOPE),
+            ("scope", cfg.scope),
         ],
     )
     .await
@@ -283,19 +317,11 @@ impl TokenCredential for EntraCredential {
         _scopes: &[&str],
         _options: Option<TokenRequestOptions<'_>>,
     ) -> azure_core::Result<AccessToken> {
-        let mut st = self.state.lock().await;
-        if OffsetDateTime::now_utc() + REFRESH_MARGIN >= st.expires_on {
-            let old_rt = st.refresh_token.clone();
-            *st = refresh(&self.http, &self.cfg, &st.refresh_token)
-                .await
-                .map_err(|e| azure_core::Error::with_message(ErrorKind::Credential, e.to_string()))?;
-            if st.refresh_token != old_rt {
-                if let Some(listener) = &self.on_refresh {
-                    listener(&st.refresh_token);
-                }
-            }
-        }
-        Ok(AccessToken::new(st.access_token.clone(), st.expires_on))
+        let (token, expires_on) = self
+            .current_token()
+            .await
+            .map_err(|e| azure_core::Error::with_message(ErrorKind::Credential, e.to_string()))?;
+        Ok(AccessToken::new(token, expires_on))
     }
 }
 
@@ -319,7 +345,7 @@ mod tests {
 
     #[test]
     fn authorize_url_has_required_params() {
-        let cfg = EntraConfig { tenant_id: "tid".into(), client_id: "cid".into() };
+        let cfg = EntraConfig::storage("tid", "cid");
         let url = authorize_url(&cfg, "http://localhost:1234", "st", "ch");
         assert_eq!(url.as_str().split('?').next().unwrap(), "https://login.microsoftonline.com/tid/oauth2/v2.0/authorize");
         let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();

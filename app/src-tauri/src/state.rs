@@ -9,9 +9,11 @@ use std::{
 use azure_blob_core::{
     accounts::{new_account_id, Account, AccountStore, AuthConfig, Provider},
     client_from_conn_string, client_from_entra,
+    graph::{DriveSet, GraphClient},
     s3::{self, S3Config},
     secrets::{self, SecretKind},
-    ConnectionString, EntraConfig, EntraCredential, FolderStats, ListPage, Storage, StorageError,
+    ConnectionString, EntraConfig, EntraCredential, FolderStats, ListPage, Storage, StorageError, ONEDRIVE_SCOPE,
+    SHAREPOINT_SCOPE,
 };
 use serde::Serialize;
 use tauri::State;
@@ -118,6 +120,7 @@ impl From<&Account> for AccountView {
             AuthConfig::ConnectionString => ("connection_string", None, None),
             AuthConfig::Entra { tenant_id, client_id } => ("entra", Some(tenant_id.clone()), Some(client_id.clone())),
             AuthConfig::S3 { .. } => ("access_key", None, None),
+            AuthConfig::Graph { tenant_id, client_id, .. } => ("entra", Some(tenant_id.clone()), Some(client_id.clone())),
         };
         Self {
             id: a.id.clone(),
@@ -148,8 +151,7 @@ fn refresh_saver(account_id: String) -> azure_blob_core::RefreshListener {
     })
 }
 
-async fn interactive_sign_in(tenant_id: &str, client_id: &str) -> Result<EntraCredential, CommandError> {
-    let cfg = EntraConfig { tenant_id: tenant_id.to_string(), client_id: client_id.to_string() };
+async fn interactive_sign_in(cfg: EntraConfig) -> Result<EntraCredential, CommandError> {
     EntraCredential::sign_in_interactive(cfg, |url| {
         tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(std::io::Error::other)
     })
@@ -173,7 +175,41 @@ async fn build_client(account: &Account) -> Result<Arc<dyn Storage>, CommandErro
     match account.provider {
         Provider::AzureBlob => build_azure_client(account).await,
         Provider::S3 => build_s3_client(account),
+        Provider::OneDrive | Provider::SharePoint => build_graph_client(account).await,
     }
+}
+
+/// Sign-in settings for a Microsoft Graph account: OneDrive asks for the
+/// user's files, SharePoint also for looking sites up.
+fn graph_config(provider: Provider, tenant_id: &str, client_id: &str) -> EntraConfig {
+    let scope = if provider == Provider::SharePoint { SHAREPOINT_SCOPE } else { ONEDRIVE_SCOPE };
+    EntraConfig { tenant_id: tenant_id.to_string(), client_id: client_id.to_string(), scope }
+}
+
+fn graph_client(account_id: &str, cred: EntraCredential, drives: DriveSet) -> Arc<dyn Storage> {
+    let cred = cred.with_refresh_listener(refresh_saver(account_id.to_string()));
+    Arc::new(GraphClient::new(Arc::new(cred), drives))
+}
+
+async fn build_graph_client(account: &Account) -> Result<Arc<dyn Storage>, CommandError> {
+    let AuthConfig::Graph { tenant_id, client_id, site_id, .. } = &account.auth else {
+        return Err(CommandError::internal("this account has no Microsoft sign-in settings; remove and re-add it"));
+    };
+    let drives = match (account.provider, site_id) {
+        (Provider::SharePoint, Some(id)) => DriveSet::Site { site_id: id.clone() },
+        (Provider::SharePoint, None) => {
+            return Err(CommandError::internal("this SharePoint account has no site; remove and re-add it"));
+        }
+        _ => DriveSet::Mine,
+    };
+    let rt = secrets::get(&account.id, SecretKind::RefreshToken)
+        .map_err(CommandError::internal)?
+        .ok_or_else(|| CommandError::sign_in("not signed in"))?;
+    let cred = EntraCredential::from_refresh_token(graph_config(account.provider, tenant_id, client_id), &rt)
+        .await
+        .map_err(|e| CommandError::sign_in(format!("session expired: {e}")))?;
+    secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await).map_err(CommandError::internal)?;
+    Ok(graph_client(&account.id, cred, drives))
 }
 
 /// The two halves of an S3 access key, as kept in the keychain.
@@ -215,7 +251,7 @@ async fn build_azure_client(account: &Account) -> Result<Arc<dyn Storage>, Comma
             let rt = secrets::get(&account.id, SecretKind::RefreshToken)
                 .map_err(CommandError::internal)?
                 .ok_or_else(|| CommandError::sign_in("not signed in"))?;
-            let cfg = EntraConfig { tenant_id: tenant_id.clone(), client_id: client_id.clone() };
+            let cfg = EntraConfig::storage(tenant_id.clone(), client_id.clone());
             let cred = EntraCredential::from_refresh_token(cfg, &rt)
                 .await
                 .map_err(|e| CommandError::sign_in(format!("session expired: {e}")))?;
@@ -223,8 +259,8 @@ async fn build_azure_client(account: &Account) -> Result<Arc<dyn Storage>, Comma
                 .map_err(CommandError::internal)?;
             entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?
         }
-        AuthConfig::S3 { .. } => {
-            return Err(CommandError::internal("this Azure account has S3 settings; remove and re-add it"));
+        AuthConfig::S3 { .. } | AuthConfig::Graph { .. } => {
+            return Err(CommandError::internal("this Azure account has another kind of sign-in; remove and re-add it"));
         }
     };
     Ok(client)
@@ -294,7 +330,7 @@ pub async fn add_entra_account(
         return Err(CommandError::invalid("tenant ID and client ID are required"));
     }
 
-    let cred = interactive_sign_in(&tenant_id, &client_id).await?;
+    let cred = interactive_sign_in(EntraConfig::storage(tenant_id.clone(), client_id.clone())).await?;
     let refresh_token = cred.refresh_token().await;
     let account = Account {
         id: new_account_id(),
@@ -370,16 +406,86 @@ pub async fn add_s3_account(
     Ok(AccountView::from(&account))
 }
 
+/// Add a OneDrive account, or (with `site_url`) the document libraries of a
+/// SharePoint Online site. Signs in with Entra ID for Microsoft Graph.
+#[tauri::command]
+pub async fn add_graph_account(
+    state: State<'_, AppState>,
+    display_name: String,
+    tenant_id: String,
+    client_id: String,
+    site_url: Option<String>,
+) -> Result<AccountView, CommandError> {
+    let display_name = display_name.trim().to_string();
+    let (tenant_id, client_id) = (tenant_id.trim().to_string(), client_id.trim().to_string());
+    let site_url = site_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if display_name.is_empty() {
+        return Err(CommandError::invalid("display name is required"));
+    }
+    if tenant_id.is_empty() || client_id.is_empty() {
+        return Err(CommandError::invalid("tenant ID and client ID are required"));
+    }
+    let provider = if site_url.is_some() { Provider::SharePoint } else { Provider::OneDrive };
+
+    let cred = Arc::new(interactive_sign_in(graph_config(provider, &tenant_id, &client_id)).await?);
+    let refresh_token = cred.refresh_token().await;
+    // Find the site while signed in; its id is what the account keeps.
+    let site = match &site_url {
+        Some(url) => Some(
+            GraphClient::new(cred.clone(), DriveSet::Mine).resolve_site(url).await.map_err(|e| {
+                CommandError::invalid(format!("Couldn't find a SharePoint site at that address: {e}"))
+            })?,
+        ),
+        None => None,
+    };
+    let drives = match &site {
+        Some(s) => DriveSet::Site { site_id: s.id.clone() },
+        None => DriveSet::Mine,
+    };
+    // Prove access before saving anything.
+    GraphClient::new(cred.clone(), drives.clone()).list_roots().await.map_err(CommandError::storage)?;
+
+    let account = Account {
+        id: new_account_id(),
+        display_name,
+        provider,
+        // What the account list shows next to the name.
+        account_name: match &site {
+            Some(s) => s.display_name.clone().unwrap_or_else(|| "SharePoint".to_string()),
+            None => "OneDrive".to_string(),
+        },
+        blob_endpoint: site_url.clone().unwrap_or_else(|| "https://graph.microsoft.com/".to_string()),
+        auth: AuthConfig::Graph { tenant_id: tenant_id.clone(), client_id: client_id.clone(), site_id: site.map(|s| s.id), site_url },
+    };
+    persist_new(&state, &account, SecretKind::RefreshToken, &refresh_token)?;
+    // A fresh session that saves its own token rotations from here on.
+    state.drop_client(&account.id);
+    Ok(AccountView::from(&account))
+}
+
 /// Re-run interactive sign-in for an existing Entra account.
 #[tauri::command]
 pub async fn sign_in(state: State<'_, AppState>, account_id: String) -> Result<(), CommandError> {
     let account = state.account(&account_id)?;
-    let AuthConfig::Entra { tenant_id, client_id } = &account.auth else {
-        return Err(CommandError::invalid("account does not use Entra sign-in"));
+    let client = match &account.auth {
+        AuthConfig::Entra { tenant_id, client_id } => {
+            let cred = interactive_sign_in(EntraConfig::storage(tenant_id.clone(), client_id.clone())).await?;
+            secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await)
+                .map_err(CommandError::internal)?;
+            entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?
+        }
+        AuthConfig::Graph { tenant_id, client_id, site_id, .. } => {
+            let cred = interactive_sign_in(graph_config(account.provider, tenant_id, client_id)).await?;
+            secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await)
+                .map_err(CommandError::internal)?;
+            let drives = match site_id {
+                Some(id) => DriveSet::Site { site_id: id.clone() },
+                None => DriveSet::Mine,
+            };
+            graph_client(&account.id, cred, drives)
+        }
+        _ => return Err(CommandError::invalid("account does not use Entra sign-in")),
     };
-    let cred = interactive_sign_in(tenant_id, client_id).await?;
-    secrets::set(&account.id, SecretKind::RefreshToken, &cred.refresh_token().await).map_err(CommandError::internal)?;
-    let client = entra_client(&account.blob_endpoint, cred.with_refresh_listener(refresh_saver(account.id.clone())))?;
     state.set_client(&account.id, client);
     Ok(())
 }

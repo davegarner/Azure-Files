@@ -88,6 +88,7 @@ pub fn run() {
             state::add_connection_string_account,
             state::add_entra_account,
             state::add_s3_account,
+            state::add_graph_account,
             state::sign_in,
             state::remove_account,
             state::list_containers,

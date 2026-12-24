@@ -36,7 +36,13 @@ pub const SINGLE_PUT_MAX: u64 = BLOCK_SIZE as u64;
 pub const PARALLEL_BLOCKS: usize = 4;
 
 pub async fn delete_policy(client: &AccountClient) -> DeletePolicy {
-    let unknown = DeletePolicy { known: false, soft_delete_enabled: false, retention_days: None, allow_permanent_delete: false };
+    let unknown = DeletePolicy {
+        known: false,
+        soft_delete_enabled: false,
+        retention_days: None,
+        allow_permanent_delete: false,
+        recycle_bin: false,
+    };
     let Ok(rsp) = client.service.get_properties(None).await else { return unknown };
     let Ok(props) = rsp.into_model() else { return unknown };
     let p = props.delete_retention_policy.unwrap_or_default();
@@ -46,6 +52,7 @@ pub async fn delete_policy(client: &AccountClient) -> DeletePolicy {
         soft_delete_enabled: enabled,
         retention_days: if enabled { p.days.and_then(|d| u32::try_from(d).ok()) } else { None },
         allow_permanent_delete: enabled && p.allow_permanent_delete.unwrap_or(false),
+        recycle_bin: false,
     }
 }
 

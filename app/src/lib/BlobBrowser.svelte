@@ -1143,7 +1143,7 @@
 <div class="actions">
   {#if showDeleted && purgeBlockedReason}<span class="muted small">{purgeBlockedReason}</span>{/if}
   <span class="spacer"></span>
-  <label class="toggle-deleted" title={policy?.known && !policy.softDeleteEnabled ? "Soft delete is off for this account" : ""}>
+  <label class="toggle-deleted" title={policy?.recycleBin ? "Deleted items are in the recycle bin on the web" : policy?.known && !policy.softDeleteEnabled ? "Soft delete is off for this account" : ""}>
     <input type="checkbox" checked={showDeleted} onchange={toggleDeleted} disabled={working} /> Show deleted
   </label>
 </div>

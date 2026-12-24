@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type AuthType = "connection_string" | "entra" | "access_key";
 /** Kind of storage behind an account. */
-export type Provider = "azure_blob" | "s3";
+export type Provider = "azure_blob" | "s3" | "onedrive" | "sharepoint";
 
 export interface Account {
   id: string;
@@ -43,6 +43,8 @@ export interface DeletePolicy {
   softDeleteEnabled: boolean;
   retentionDays: number | null;
   allowPermanentDelete: boolean;
+  /** Deleted items go to the service's recycle bin (restored there, not here). */
+  recycleBin: boolean;
 }
 
 export type BulkActionKind = "delete" | "restore" | "purge";
@@ -202,6 +204,9 @@ export const api = {
     endpoint: string | null,
     bucket: string | null,
   ) => invoke<Account>("add_s3_account", { displayName, accessKeyId, secretAccessKey, region, endpoint, bucket }),
+  /** OneDrive, or with `siteUrl` the document libraries of a SharePoint site. */
+  addGraphAccount: (displayName: string, tenantId: string, clientId: string, siteUrl: string | null) =>
+    invoke<Account>("add_graph_account", { displayName, tenantId, clientId, siteUrl }),
   signIn: (accountId: string) => invoke<void>("sign_in", { accountId }),
   removeAccount: (accountId: string) => invoke<void>("remove_account", { accountId }),
   listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),

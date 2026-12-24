@@ -20,6 +20,12 @@ pub enum Provider {
     AzureBlob,
     /// Amazon S3, or an S3-compatible service at a custom endpoint.
     S3,
+    /// The signed-in user's OneDrive (Microsoft Graph).
+    #[serde(rename = "onedrive")]
+    OneDrive,
+    /// Document libraries of one SharePoint Online site (Microsoft Graph).
+    #[serde(rename = "sharepoint")]
+    SharePoint,
 }
 
 impl Provider {
@@ -28,6 +34,8 @@ impl Provider {
         match self {
             Provider::AzureBlob => "azure_blob",
             Provider::S3 => "s3",
+            Provider::OneDrive => "onedrive",
+            Provider::SharePoint => "sharepoint",
         }
     }
 
@@ -36,6 +44,9 @@ impl Provider {
         match self {
             Provider::AzureBlob => crate::azure::blob::validate_container_name(name),
             Provider::S3 => crate::s3::validate_bucket_name(name),
+            Provider::OneDrive | Provider::SharePoint => {
+                Err("drives and document libraries can't be created from this app".into())
+            }
         }
     }
 }
@@ -55,6 +66,16 @@ pub enum AuthConfig {
         endpoint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bucket: Option<String>,
+    },
+    /// Entra ID sign-in for Microsoft Graph; refresh token in keychain.
+    /// `site_id` / `site_url` name the SharePoint site (unset for OneDrive).
+    Graph {
+        tenant_id: String,
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site_url: Option<String>,
     },
 }
 
@@ -250,6 +271,30 @@ mod tests {
             assert!(!text.to_lowercase().contains(forbidden), "found '{forbidden}' in {text}");
         }
         assert_eq!(AccountStore::load(&path).unwrap().list(), &[a]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn graph_accounts_roundtrip() {
+        let path = temp_file("graph");
+        let mut s = AccountStore::load(&path).unwrap();
+        let graph = |site: Option<&str>| AuthConfig::Graph {
+            tenant_id: "t".into(),
+            client_id: "c".into(),
+            site_id: site.map(|_| "host,1,2".into()),
+            site_url: site.map(str::to_owned),
+        };
+        let mut mine = acct("Mine", graph(None));
+        mine.provider = Provider::OneDrive;
+        let mut team = acct("Team", graph(Some("https://contoso.sharepoint.com/sites/Team")));
+        team.provider = Provider::SharePoint;
+        s.add(mine.clone()).unwrap();
+        s.add(team.clone()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"provider\": \"onedrive\"") && text.contains("\"provider\": \"sharepoint\""), "{text}");
+        assert!(text.contains("\"type\": \"graph\""), "{text}");
+        assert_eq!(AccountStore::load(&path).unwrap().list(), &[mine, team]);
+        assert!(Provider::SharePoint.validate_root_name("docs").is_err());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

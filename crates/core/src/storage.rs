@@ -144,7 +144,13 @@ pub trait Storage: Send + Sync {
 
     /// Whether deletes are recoverable. Default: they are not.
     async fn delete_policy(&self) -> DeletePolicy {
-        DeletePolicy { known: true, soft_delete_enabled: false, retention_days: None, allow_permanent_delete: false }
+        DeletePolicy {
+            known: true,
+            soft_delete_enabled: false,
+            retention_days: None,
+            allow_permanent_delete: false,
+            recycle_bin: false,
+        }
     }
 
     /// Delete one file (recoverably, where [`Storage::delete_policy`] says so).

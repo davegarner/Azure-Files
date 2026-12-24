@@ -46,7 +46,12 @@
 
   const account = $derived(accounts.find((a) => a.id === accountId) ?? null);
   /** What this account calls its top-level roots. */
-  const rootWord = $derived(account?.provider === "s3" ? "bucket" : "container");
+  const rootWord = $derived(
+    { azure_blob: "container", s3: "bucket", onedrive: "drive", sharepoint: "library" }[account?.provider ?? "azure_blob"],
+  );
+  const rootWords = $derived(rootWord === "library" ? "libraries" : `${rootWord}s`);
+  /** Drives and libraries are managed in OneDrive / SharePoint, not here. */
+  const canManageRoots = $derived(account?.provider !== "onedrive" && account?.provider !== "sharepoint");
   const RootWord = $derived(rootWord[0].toUpperCase() + rootWord.slice(1));
 
   // The account vanished (removed) or none chosen yet: use the first one.
@@ -173,7 +178,7 @@
     {#if !account}
       <p class="muted">No account.</p>
     {:else if listing}
-      <p class="muted">Loading {rootWord}s…</p>
+      <p class="muted">Loading {rootWords}…</p>
     {:else if listError?.code === "sign_in_required"}
       <div class="notice">
         <p>Sign-in required. {listError.message}</p>
@@ -201,16 +206,20 @@
       {/key}
     {:else if containers}
       <div class="list-head">
-        <h2>{containers.length} {rootWord}{containers.length === 1 ? "" : "s"}</h2>
-        <button class="secondary small" onclick={() => (containerPrompt = { kind: "create" })}>New {rootWord}</button>
+        <h2>{containers.length} {containers.length === 1 ? rootWord : rootWords}</h2>
+        {#if canManageRoots}
+          <button class="secondary small" onclick={() => (containerPrompt = { kind: "create" })}>New {rootWord}</button>
+        {/if}
       </div>
       {#if containerNotice}<p class="muted">{containerNotice}</p>{/if}
       <ul class="list">
         {#each containers as c}
           <li class="container-row">
             <button class="row-link" onclick={() => onchange({ container: c, prefix: "" })}>🗄️ {c}</button>
-            <button class="icon-btn" title={`Delete ${rootWord} ${c}`} aria-label={`Delete ${rootWord} ${c}`}
-              onclick={() => (containerPrompt = { kind: "delete", name: c })}>🗑</button>
+            {#if canManageRoots}
+              <button class="icon-btn" title={`Delete ${rootWord} ${c}`} aria-label={`Delete ${rootWord} ${c}`}
+                onclick={() => (containerPrompt = { kind: "delete", name: c })}>🗑</button>
+            {/if}
           </li>
         {/each}
       </ul>

@@ -5,53 +5,14 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { BUILD_LABEL } from "$lib/build";
   import { api, toError, type Account, type ChangedFile } from "$lib/api";
-  import AddAccountDialog from "$lib/AddAccountDialog.svelte";
-  import Pane from "$lib/Pane.svelte";
-  import CommandBar from "$lib/CommandBar.svelte";
-  import TransferPanel from "$lib/TransferPanel.svelte";
-  import SettingsDialog from "$lib/SettingsDialog.svelte";
-  import SaveBackDialog from "$lib/SaveBackDialog.svelte";
-  import { drag, getPane } from "$lib/workspace.svelte";
-
-  type Layout = 1 | 2 | 3 | 4;
-  interface PaneState {
-    accountId: string | null;
-    container: string | null;
-    prefix: string;
-  }
-  const MAX_PANES = 4;
-  const STORAGE_KEY = "workspace.v1";
-  const LAYOUTS: { n: Layout; icon: string; title: string }[] = [
-    { n: 1, icon: "▢", title: "One pane" },
-    { n: 2, icon: "◫", title: "Two panes side by side" },
-    { n: 3, icon: "⫼", title: "Three columns" },
-    { n: 4, icon: "⊞", title: "Four panes (2 × 2)" },
-  ];
-
-  const emptyPane = (): PaneState => ({ accountId: null, container: null, prefix: "" });
-
-  /** Saved layout, or defaults when missing/unreadable. */
-  function loadWorkspace(): { layout: Layout; active: number; panes: PaneState[] } {
-    const fallback = { layout: 1 as Layout, active: 0, panes: Array.from({ length: MAX_PANES }, emptyPane) };
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return fallback;
-      const s = JSON.parse(raw);
-      const layout = [1, 2, 3, 4].includes(s.layout) ? (s.layout as Layout) : 1;
-      const panes: PaneState[] = Array.from({ length: MAX_PANES }, (_, i) => {
-        const p = s.panes?.[i];
-        return {
-          accountId: typeof p?.accountId === "string" ? p.accountId : null,
-          container: typeof p?.container === "string" ? p.container : null,
-          prefix: typeof p?.prefix === "string" ? p.prefix : "",
-        };
-      });
-      const active = Number.isInteger(s.active) && s.active >= 0 && s.active < layout ? s.active : 0;
-      return { layout, active, panes };
-    } catch {
-      return fallback;
-    }
-  }
+  import AddAccountDialog from "$lib/accounts/AddAccountDialog.svelte";
+  import Pane from "$lib/workspace/Pane.svelte";
+  import CommandBar from "$lib/workspace/CommandBar.svelte";
+  import TransferPanel from "$lib/transfers/TransferPanel.svelte";
+  import SettingsDialog from "$lib/settings/SettingsDialog.svelte";
+  import SaveBackDialog from "$lib/transfers/SaveBackDialog.svelte";
+  import { drag, getPane } from "$lib/shared/panes.svelte";
+  import { emptyPane, LAYOUTS, loadWorkspace, saveWorkspace, type Layout, type PaneState } from "$lib/workspace/layout";
 
   const saved0 = loadWorkspace();
   let layout = $state<Layout>(saved0.layout);
@@ -59,7 +20,7 @@
   let panes = $state<PaneState[]>(saved0.panes);
 
   $effect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ layout, active, panes }));
+    saveWorkspace({ layout, active, panes });
   });
 
   let accounts = $state<Account[]>([]);

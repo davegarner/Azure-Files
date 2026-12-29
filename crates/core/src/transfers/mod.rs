@@ -1,0 +1,56 @@
+//! Moving file contents, with progress and cancellation. [`plan`] works out
+//! what to transfer; uploads are sent by each backend its own way
+//! ([`Storage::upload_file`]); downloads are written here, to `<dest>.part`,
+//! renamed over `<dest>` only on success.
+
+pub mod plan;
+
+use std::path::{Path, PathBuf};
+
+use futures::TryStreamExt;
+use tokio::io::AsyncWriteExt;
+
+use crate::storage::{check, CancelToken, ProgressFn, Storage, TransferError};
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut p = dest.as_os_str().to_owned();
+    p.push(".part");
+    PathBuf::from(p)
+}
+
+/// Download `container/blob_name` to `dest` via `<dest>.part`. Returns bytes.
+pub async fn download_blob(
+    s: &dyn Storage,
+    container: &str,
+    blob_name: &str,
+    dest: &Path,
+    progress: ProgressFn,
+    cancel: &CancelToken,
+) -> Result<u64, TransferError> {
+    check(cancel)?;
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await.map_err(TransferError::io(dir))?;
+    }
+    let part = part_path(dest);
+    let result = async {
+        let mut body = s.download_stream(container, blob_name).await?;
+        let mut file = tokio::fs::File::create(&part).await.map_err(TransferError::io(&part))?;
+        let mut total = 0u64;
+        while let Some(chunk) = body.try_next().await? {
+            check(cancel)?;
+            file.write_all(&chunk).await.map_err(TransferError::io(&part))?;
+            total += chunk.len() as u64;
+            progress(chunk.len() as u64);
+        }
+        file.flush().await.map_err(TransferError::io(&part))?;
+        file.sync_all().await.map_err(TransferError::io(&part))?;
+        drop(file);
+        tokio::fs::rename(&part, dest).await.map_err(TransferError::io(dest))?;
+        Ok(total)
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part).await; // never leave partial files behind
+    }
+    result
+}

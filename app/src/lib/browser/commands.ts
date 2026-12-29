@@ -1,0 +1,77 @@
+import type { PasteMode } from "$lib/api";
+import { clipboard } from "$lib/shared/clipboard.svelte";
+import type { Command, Commands } from "$lib/shared/commands";
+import { isMac } from "$lib/shared/platform";
+import type { Browser } from "./browser.svelte";
+
+/** " (3)" after a label; nothing for one item. */
+const counted = (label: string, count: number) => (count > 1 ? `${label} (${count})` : label);
+
+/** What can be done in this browser now: the button bar, menus and keys all go by this. */
+export function browserCommands(b: Browser): Commands {
+  const { listing } = b;
+  const navigation: Commands = {
+    up: { enabled: true, run: () => void (b.up() || b.props.onback()), reason: "" },
+    refresh: { enabled: !listing.loading, run: listing.refresh },
+  };
+  return { ...navigation, ...(listing.showDeleted ? deletedCommands(b) : liveCommands(b)) };
+}
+
+function deletedCommands({ status, selection, edit }: Browser): Commands {
+  const restorable = selection.deletedCount + selection.folders.size;
+  const nothing = restorable > 0 ? "" : "Select deleted items first";
+  return {
+    restore: {
+      enabled: !status.working && restorable > 0,
+      run: () => void edit.bulk("restore"),
+      label: counted("Restore", restorable),
+      reason: nothing,
+    },
+    purge: {
+      enabled: !status.working && !edit.purgeBlockedReason && restorable > 0,
+      run: () => (edit.confirm = "purge"),
+      reason: edit.purgeBlockedReason || nothing,
+    },
+  };
+}
+
+function liveCommands({ status, selection, edit, copy, transfer, open }: Browser): Commands {
+  const { busy, working } = status;
+  const { count, canCopy, single, isOneFile } = selection;
+  const clip = clipboard.clip;
+  const clipCount = clip ? clip.blobs.length + clip.folders.length : 0;
+  const nothing = count === 0 ? "Select files or folders first" : "";
+  const notSingle = single ? "" : "Select one file or folder";
+  const toPane = (mode: PasteMode): Command => ({
+    enabled: canCopy && !busy,
+    run: () => copy.toNextPane(mode),
+    reason: nothing,
+  });
+  return {
+    newFolder: { enabled: !busy, run: () => (edit.prompt = "newFolder") },
+    upload: { enabled: !busy, run: transfer.pickFiles },
+    uploadFolder: { enabled: !busy, run: transfer.pickFolder },
+    download: { enabled: !busy && count > 0, run: transfer.downloadSelected, label: counted("Download", count), reason: nothing },
+    cut: { enabled: canCopy, run: () => copy.toClipboard("move"), reason: nothing },
+    copy: { enabled: canCopy, run: () => copy.toClipboard("copy"), reason: nothing },
+    paste: {
+      enabled: !busy && clip !== null && copy.blockedReason === "",
+      run: () => void copy.paste(),
+      label: counted(clip?.mode === "move" ? "Move Here" : "Paste", clipCount),
+      reason: copy.blockedReason,
+    },
+    duplicate: { enabled: canCopy && !busy, run: copy.duplicate, reason: nothing },
+    ...(isMac ? { view: { enabled: isOneFile, run: open.quickLook, reason: isOneFile ? "" : "Select one file" } } : {}),
+    open: { enabled: selection.canOpen, run: open.selected, reason: nothing },
+    rename: { enabled: !busy && single !== null, run: () => (edit.prompt = "rename"), reason: notSingle },
+    properties: { enabled: edit.canShowProperties, run: edit.showProperties, reason: notSingle },
+    delete: {
+      enabled: !working && count > 0,
+      run: () => (edit.confirm = "delete"),
+      label: counted("Delete", count),
+      reason: nothing,
+    },
+    copyToPane: toPane("copy"),
+    moveToPane: toPane("move"),
+  };
+}

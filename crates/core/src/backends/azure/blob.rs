@@ -1,0 +1,263 @@
+//! Blob operations through the Azure SDK: delete (respecting the account's
+//! soft-delete policy), restore (undelete), permanent delete ("purge"),
+//! server-side copy, properties and block upload.
+//!
+//! Azure facts the delete side is built around (Delete Blob REST docs):
+//! - Soft-delete is an account setting; a normal delete is soft when enabled.
+//! - `deletetype=permanent` only works on soft-deleted *snapshots or versions*,
+//!   and only when the account allows permanent delete. A soft-deleted base
+//!   blob cannot be purged before its retention period ends.
+//!
+//! Upload: files <= `SINGLE_PUT_MAX` go in one request; larger files are read
+//! in `BLOCK_SIZE` blocks, staged `PARALLEL_BLOCKS` at a time, then committed.
+//! Memory use is bounded to ~PARALLEL_BLOCKS * BLOCK_SIZE.
+
+use std::path::Path;
+
+use azure_core::{
+    error::ErrorKind,
+    http::{Method, Request, RequestContent},
+};
+use azure_storage_blob::models::{
+    BlobClientDeleteOptions, BlobClientGetPropertiesResultHeaders, BlobClientStartCopyFromUrlResultHeaders,
+    BlockBlobClientCommitBlockListOptions, BlockBlobClientUploadOptions, BlockLookupList, CopyStatus,
+    DeleteSnapshotsOptionType,
+};
+use futures::{StreamExt, TryStreamExt};
+
+use super::{client::AccountClient, listing::list_snapshots_and_versions};
+use crate::{
+    backends::upload::{guess_content_type, read_block_async},
+    storage::{check, BlobProperties, CancelToken, DeletePolicy, ProgressFn, PurgeOutcome, TransferError},
+};
+
+pub const BLOCK_SIZE: usize = 8 * 1024 * 1024;
+pub const SINGLE_PUT_MAX: u64 = BLOCK_SIZE as u64;
+pub const PARALLEL_BLOCKS: usize = 4;
+
+pub async fn delete_policy(client: &AccountClient) -> DeletePolicy {
+    let unknown = DeletePolicy {
+        known: false,
+        soft_delete_enabled: false,
+        retention_days: None,
+        allow_permanent_delete: false,
+        recycle_bin: false,
+    };
+    let Ok(rsp) = client.service.get_properties(None).await else { return unknown };
+    let Ok(props) = rsp.into_model() else { return unknown };
+    let p = props.delete_retention_policy.unwrap_or_default();
+    let enabled = p.enabled.unwrap_or(false);
+    DeletePolicy {
+        known: true,
+        soft_delete_enabled: enabled,
+        retention_days: if enabled { p.days.and_then(|d| u32::try_from(d).ok()) } else { None },
+        allow_permanent_delete: enabled && p.allow_permanent_delete.unwrap_or(false),
+        recycle_bin: false,
+    }
+}
+
+/// Delete a blob and its snapshots (soft when the account has soft-delete).
+pub async fn delete_blob(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<()> {
+    let options = BlobClientDeleteOptions { delete_snapshots: Some(DeleteSnapshotsOptionType::Include), ..Default::default() };
+    client.service.blob_container_client(container).blob_client(name).delete(Some(options)).await?;
+    Ok(())
+}
+
+pub async fn undelete_blob(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<()> {
+    client.service.blob_container_client(container).blob_client(name).undelete(None).await?;
+    Ok(())
+}
+
+/// Permanently delete every soft-deleted snapshot and version of `name`.
+pub async fn purge_blob(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<PurgeOutcome> {
+    let mut outcome = PurgeOutcome::default();
+    for b in list_snapshots_and_versions(client, container, name).await? {
+        if !b.entry.deleted {
+            continue;
+        }
+        let (key, value) = match (&b.snapshot, &b.version_id) {
+            (Some(s), _) => ("snapshot", s),
+            (None, Some(v)) => ("versionid", v),
+            (None, None) => {
+                outcome.base_still_soft_deleted = true;
+                continue;
+            }
+        };
+        let mut url = client.service.blob_container_client(container).blob_client(name).url().clone();
+        url.query_pairs_mut().append_pair(key, value).append_pair("deletetype", "permanent");
+        client.send_raw(&mut Request::new(url, Method::Delete), &[202]).await?;
+        outcome.purged += 1;
+    }
+    Ok(outcome)
+}
+
+pub async fn blob_exists(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<bool> {
+    client.service.blob_container_client(container).blob_client(name).exists().await
+}
+
+/// Create (or replace with) a zero-byte blob.
+pub async fn put_empty(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<()> {
+    let blob = client.service.blob_container_client(container).blob_client(name);
+    blob.upload(RequestContent::from(Vec::<u8>::new()), None).await?;
+    Ok(())
+}
+
+const COPY_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+const COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Server-side copy between containers of the same account; waits for a
+/// pending copy to finish.
+pub async fn copy_blob_between(
+    client: &AccountClient,
+    src_container: &str,
+    from: &str,
+    dest_container: &str,
+    to: &str,
+) -> azure_core::Result<()> {
+    // The source URL carries the SAS when the account uses SAS auth.
+    let source = client.service.blob_container_client(src_container).blob_client(from).url().to_string();
+    let dest = client.service.blob_container_client(dest_container).blob_client(to);
+    let rsp = dest.start_copy_from_url(source, None).await?;
+    let mut status = rsp.copy_status()?;
+    let started = std::time::Instant::now();
+    while status == Some(CopyStatus::Pending) {
+        if started.elapsed() > COPY_TIMEOUT {
+            return Err(azure_core::Error::with_message(ErrorKind::Other, format!("copy of {from} timed out")));
+        }
+        tokio::time::sleep(COPY_POLL).await;
+        status = dest.get_properties(None).await?.copy_status()?;
+    }
+    match status {
+        Some(CopyStatus::Success) | None => Ok(()),
+        Some(other) => Err(azure_core::Error::with_message(ErrorKind::Other, format!("copy of {from} ended as {other:?}"))),
+    }
+}
+
+/// Read a blob's system properties and metadata (Get Blob Properties).
+pub async fn blob_properties(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<BlobProperties> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let blob = client.service.blob_container_client(container).blob_client(name);
+    let mut url = blob.url().clone();
+    url.set_query(None);
+    let rsp = blob.get_properties(None).await?;
+    let ms = |t: Option<azure_core::time::OffsetDateTime>| t.map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64);
+    Ok(BlobProperties {
+        name: name.to_string(),
+        url: url.to_string(),
+        size: rsp.content_length()?,
+        content_type: rsp.content_type()?,
+        content_encoding: rsp.content_encoding()?,
+        content_language: rsp.content_language()?,
+        content_disposition: rsp.content_disposition()?,
+        cache_control: rsp.cache_control()?,
+        content_md5: rsp.content_md5()?.map(|b| B64.encode(b)),
+        etag: rsp.etag()?.map(|e| e.to_string()),
+        created_ms: ms(rsp.creation_time()?),
+        last_modified_ms: ms(rsp.last_modified()?),
+        blob_type: rsp.blob_type()?.map(|t| t.to_string()),
+        access_tier: rsp.access_tier()?,
+        access_tier_inferred: rsp.access_tier_inferred()?,
+        lease_state: rsp.lease_state()?.map(|s| s.to_string()),
+        lease_status: rsp.lease_status()?.map(|s| s.to_string()),
+        server_encrypted: rsp.is_server_encrypted()?,
+        version_id: rsp.version_id()?,
+        metadata: rsp.metadata()?.into_iter().collect(),
+    })
+}
+
+/// Azure container naming rules.
+pub fn validate_container_name(name: &str) -> Result<(), String> {
+    let ok_len = (3..=63).contains(&name.len());
+    let ok_chars = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let ok_ends = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+    if ok_len && ok_chars && ok_ends && !name.contains("--") {
+        Ok(())
+    } else {
+        Err("container names are 3-63 characters: lowercase letters, digits and single hyphens, starting and ending with a letter or digit".into())
+    }
+}
+
+pub async fn create_container(client: &AccountClient, name: &str) -> azure_core::Result<()> {
+    client.service.blob_container_client(name).create(None).await?;
+    Ok(())
+}
+
+pub async fn delete_container(client: &AccountClient, name: &str) -> azure_core::Result<()> {
+    client.service.blob_container_client(name).delete(None).await?;
+    Ok(())
+}
+
+/// Fixed-width block id: all ids in a blob must have equal length.
+pub fn block_id(index: usize) -> Vec<u8> {
+    format!("blk-{index:08}").into_bytes()
+}
+
+/// Upload a local file to `container/blob_name` (overwrites). Returns bytes sent.
+pub async fn upload_file(
+    client: &AccountClient,
+    container: &str,
+    blob_name: &str,
+    path: &Path,
+    progress: ProgressFn,
+    cancel: &CancelToken,
+) -> Result<u64, TransferError> {
+    check(cancel)?;
+    let size = tokio::fs::metadata(path).await.map_err(TransferError::io(path))?.len();
+    let content_type = guess_content_type(path).to_string();
+    let block_client = client.service.blob_container_client(container).blob_client(blob_name).block_blob_client();
+
+    if size <= SINGLE_PUT_MAX {
+        let data = read_block_async(path.to_path_buf(), 0, size as usize).await?;
+        check(cancel)?;
+        let options = BlockBlobClientUploadOptions { blob_content_type: Some(content_type), ..Default::default() };
+        block_client.upload(RequestContent::from(data), Some(options)).await?;
+        progress(size);
+        return Ok(size);
+    }
+
+    let blocks = size.div_ceil(BLOCK_SIZE as u64) as usize;
+    let stage = |i: usize| {
+        let block_client = &block_client;
+        let progress = progress.clone();
+        let path = path.to_path_buf();
+        async move {
+            check(cancel)?;
+            let offset = i as u64 * BLOCK_SIZE as u64;
+            let len = (size - offset).min(BLOCK_SIZE as u64) as usize;
+            let data = read_block_async(path, offset, len).await?;
+            check(cancel)?;
+            block_client.stage_block(&block_id(i), len as u64, RequestContent::from(data), None).await?;
+            progress(len as u64);
+            Ok::<_, TransferError>(())
+        }
+    };
+    futures::stream::iter(0..blocks).map(stage).buffer_unordered(PARALLEL_BLOCKS).try_collect::<Vec<()>>().await?;
+
+    check(cancel)?;
+    let list = BlockLookupList { committed: None, latest: Some((0..blocks).map(block_id).collect()), uncommitted: None };
+    let options = BlockBlobClientCommitBlockListOptions { blob_content_type: Some(content_type), ..Default::default() };
+    block_client.commit_block_list(list.try_into()?, Some(options)).await?;
+    Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_ids_fixed_width() {
+        assert_eq!(block_id(0).len(), block_id(99_999).len());
+        assert_ne!(block_id(1), block_id(2));
+    }
+
+    #[test]
+    fn container_names() {
+        for ok in ["abc", "my-container-1", "a1b"] {
+            assert!(validate_container_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["ab", "Abc", "-abc", "abc-", "a--b", "a_b", &"a".repeat(64)] {
+            assert!(validate_container_name(bad).is_err(), "{bad}");
+        }
+    }
+}

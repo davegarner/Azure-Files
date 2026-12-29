@@ -1,0 +1,679 @@
+//! Amazon S3 backend (and S3-compatible services given a custom endpoint):
+//! [`S3Client`] implements [`Storage`] with the official AWS SDK.
+//!
+//! How S3 maps onto the interface:
+//! - A container is a bucket. Folders are name prefixes only, so the default
+//!   "no real folders" behaviour applies: rename and move are copy + delete,
+//!   and an empty folder is kept visible by a placeholder file.
+//! - Deletes are not recoverable from here (bucket versioning is not used).
+//! - Buckets live in regions. Against AWS itself each bucket is looked up
+//!   once and then addressed in its own region; with a custom endpoint there
+//!   is only that endpoint.
+//! - Upload: files <= `PART_SIZE` in one request; larger files as a multipart
+//!   upload, `PARALLEL_PARTS` parts at a time, aborted if it fails.
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use aws_sdk_s3::{
+    config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation},
+    error::{DisplayErrorContext, ProvideErrorMetadata, SdkError},
+    primitives::ByteStream as S3Body,
+    types::{BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration, Object},
+    Client,
+};
+use futures::{StreamExt, TryStreamExt};
+
+use crate::{
+    backends::upload::{guess_content_type, read_block_async},
+    storage::{
+        check, BlobEntry, BlobProperties, ByteStream, CancelToken, ErrorKind, ListPage, ProgressFn, Result, Storage, StorageError,
+        TransferError,
+    },
+};
+
+pub const PART_SIZE: u64 = 8 * 1024 * 1024;
+pub const PARALLEL_PARTS: usize = 4;
+/// S3 allows at most this many parts in one multipart upload.
+const MAX_PARTS: u64 = 10_000;
+/// Largest object a single CopyObject request can copy.
+const SINGLE_COPY_MAX: u64 = 5 * 1024 * 1024 * 1024;
+/// Part size when a larger object is copied in pieces.
+const COPY_PART_SIZE: u64 = 1024 * 1024 * 1024;
+/// S3 returns at most this many keys per listing page.
+const MAX_KEYS: u32 = 1000;
+pub const DEFAULT_REGION: &str = "us-east-1";
+
+/// How to reach an S3 account.
+#[derive(Clone)]
+pub struct S3Config {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    /// Region requests are signed for; for AWS, also where new buckets go.
+    pub region: String,
+    /// Endpoint of an S3-compatible service; `None` = Amazon S3.
+    pub endpoint: Option<String>,
+    /// Show only this bucket, for keys that are not allowed to list buckets.
+    pub bucket: Option<String>,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .finish_non_exhaustive() // never the keys
+    }
+}
+
+pub struct S3Client {
+    /// Client for the configured region (or the custom endpoint).
+    home: Client,
+    region: String,
+    endpoint: Option<url::Url>,
+    only_bucket: Option<String>,
+    /// Clients for buckets found to live in another region, by bucket.
+    by_bucket: Mutex<HashMap<String, Client>>,
+}
+
+impl S3Client {
+    pub fn new(cfg: &S3Config) -> Result<Self> {
+        let region = if cfg.region.trim().is_empty() { DEFAULT_REGION } else { cfg.region.trim() }.to_string();
+        let endpoint = match cfg.endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            Some(e) => Some(parse_endpoint(e)?),
+            None => None,
+        };
+        let credentials = Credentials::new(cfg.access_key_id.trim(), cfg.secret_access_key.trim(), None, None, "account");
+        let mut b = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(region.clone()))
+            .credentials_provider(credentials);
+        if let Some(url) = &endpoint {
+            // S3-compatible services: bucket in the path, and no checksum
+            // trailers, which several of them reject.
+            b = b
+                .endpoint_url(url.as_str().trim_end_matches('/'))
+                .force_path_style(true)
+                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+                .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
+        }
+        Ok(Self {
+            home: Client::from_conf(b.build()),
+            region,
+            endpoint,
+            only_bucket: cfg.bucket.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(str::to_owned),
+            by_bucket: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The client that can address `bucket`: against AWS, one for the
+    /// bucket's own region (asked once per bucket, then remembered).
+    async fn client(&self, bucket: &str) -> Client {
+        if self.endpoint.is_some() {
+            return self.home.clone();
+        }
+        if let Some(c) = self.by_bucket.lock().expect("bucket clients lock").get(bucket) {
+            return c.clone();
+        }
+        // The bucket's region comes back with the answer, and with the
+        // "wrong region" refusal too.
+        let found = match self.home.head_bucket().bucket(bucket).send().await {
+            Ok(out) => out.bucket_region().map(str::to_owned),
+            Err(e) => e.raw_response().and_then(|r| r.headers().get("x-amz-bucket-region")).map(str::to_owned),
+        };
+        let Some(bucket_region) = found else {
+            return self.home.clone(); // unknown: let the real request report why
+        };
+        let client = if bucket_region == self.region {
+            self.home.clone()
+        } else {
+            Client::from_conf(self.home.config().to_builder().region(Region::new(bucket_region)).build())
+        };
+        self.by_bucket.lock().expect("bucket clients lock").insert(bucket.to_string(), client.clone());
+        client
+    }
+
+    /// Address of an object, for the Properties dialog.
+    fn object_url(&self, bucket: &str, key: &str) -> String {
+        let (mut url, in_path) = match &self.endpoint {
+            Some(e) => (e.clone(), true),
+            None => {
+                let virtual_host = format!("https://{bucket}.s3.{}.amazonaws.com/", self.region);
+                match url::Url::parse(&virtual_host) {
+                    Ok(u) => (u, false),
+                    // Bucket names that can't be a host name (rare, old).
+                    Err(_) => (
+                        url::Url::parse(&format!("https://s3.{}.amazonaws.com/", self.region)).expect("region host"),
+                        true,
+                    ),
+                }
+            }
+        };
+        if let Ok(mut segs) = url.path_segments_mut() {
+            segs.pop_if_empty();
+            if in_path {
+                segs.push(bucket);
+            }
+            segs.extend(key.split('/'));
+        }
+        url.to_string()
+    }
+
+    async fn copy_single(&self, client: &Client, src_bucket: &str, from: &str, dest_bucket: &str, to: &str) -> Result<()> {
+        client
+            .copy_object()
+            .copy_source(copy_source(src_bucket, from))
+            .bucket(dest_bucket)
+            .key(to)
+            .send()
+            .await
+            .map_err(s3_error)?;
+        Ok(())
+    }
+
+    /// Copy an object in `part_size` pieces whatever its size (tests).
+    #[doc(hidden)]
+    pub async fn copy_with_part_size(&self, src_bucket: &str, from: &str, dest_bucket: &str, to: &str, part_size: u64) -> Result<()> {
+        let size = self.properties(src_bucket, from).await?.size.unwrap_or(0);
+        let client = self.client(dest_bucket).await;
+        self.copy_in_parts(&client, src_bucket, from, dest_bucket, to, size, part_size).await
+    }
+
+    /// Copy an object of `size` bytes in `part_size` pieces (for objects too
+    /// large for one CopyObject request).
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_in_parts(
+        &self,
+        client: &Client,
+        src_bucket: &str,
+        from: &str,
+        dest_bucket: &str,
+        to: &str,
+        size: u64,
+        part_size: u64,
+    ) -> Result<()> {
+        let src = self.client(src_bucket).await;
+        let head = src.head_object().bucket(src_bucket).key(from).send().await.map_err(s3_error)?;
+        let started = client
+            .create_multipart_upload()
+            .bucket(dest_bucket)
+            .key(to)
+            .set_content_type(head.content_type().map(str::to_owned))
+            .set_metadata(head.metadata().cloned())
+            .send()
+            .await
+            .map_err(s3_error)?;
+        let upload_id = started.upload_id().ok_or_else(|| StorageError::other("S3 did not return an upload id"))?.to_string();
+
+        let result = async {
+            let mut parts = Vec::new();
+            let count = size.div_ceil(part_size);
+            for i in 0..count {
+                let first = i * part_size;
+                let last = (first + part_size).min(size) - 1;
+                let number = (i + 1) as i32;
+                let out = client
+                    .upload_part_copy()
+                    .bucket(dest_bucket)
+                    .key(to)
+                    .upload_id(&upload_id)
+                    .part_number(number)
+                    .copy_source(copy_source(src_bucket, from))
+                    .copy_source_range(format!("bytes={first}-{last}"))
+                    .send()
+                    .await
+                    .map_err(s3_error)?;
+                let etag = out.copy_part_result().and_then(|r| r.e_tag()).map(str::to_owned);
+                parts.push(CompletedPart::builder().part_number(number).set_e_tag(etag).build());
+            }
+            complete(client, dest_bucket, to, &upload_id, parts).await
+        }
+        .await;
+        if result.is_err() {
+            abort(client, dest_bucket, to, &upload_id).await;
+        }
+        result
+    }
+}
+
+fn parse_endpoint(text: &str) -> Result<url::Url> {
+    let with_scheme = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    let url = url::Url::parse(&with_scheme)
+        .map_err(|e| StorageError::other(format!("endpoint is not a valid address: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(StorageError::other("endpoint must be an http or https address"));
+    }
+    Ok(url)
+}
+
+/// Host of the endpoint as shown next to an account, or `None` if it isn't
+/// a usable address.
+pub fn endpoint_host(text: &str) -> Option<String> {
+    parse_endpoint(text.trim()).ok().and_then(|u| u.host_str().map(str::to_owned))
+}
+
+/// `bucket/key`, percent-encoded as the copy-source header requires.
+fn copy_source(bucket: &str, key: &str) -> String {
+    let mut out = String::with_capacity(bucket.len() + key.len() + 1);
+    for b in bucket.bytes().chain(std::iter::once(b'/')).chain(key.bytes()) {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Keeps the service's own code and message; a missing bucket or object is
+/// [`ErrorKind::NotFound`]. Never [`ErrorKind::Auth`]: there is no sign-in
+/// to send the user to, so a refused key reads as what S3 said about it.
+fn s3_error<E>(e: SdkError<E>) -> StorageError
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let status = e.raw_response().map(|r| r.status().as_u16());
+    let not_found = status == Some(404) || matches!(e.code(), Some("NoSuchKey" | "NoSuchBucket" | "NotFound"));
+    let message = match (e.code(), e.message(), status) {
+        (Some(code), Some(msg), _) => format!("{msg} ({code})"),
+        (Some(code), None, _) => code.to_string(),
+        // HEAD requests carry no error body.
+        (None, _, Some(403)) => "access denied (HTTP 403)".to_string(),
+        (None, _, Some(s)) if matches!(e, SdkError::ServiceError(_)) => format!("the request failed (HTTP {s})"),
+        _ => DisplayErrorContext(&e).to_string(),
+    };
+    StorageError::new(if not_found { ErrorKind::NotFound } else { ErrorKind::Other }, message).with_source(e)
+}
+
+fn entry(o: &Object) -> Option<BlobEntry> {
+    Some(BlobEntry {
+        name: o.key()?.to_string(),
+        size: o.size().and_then(|s| u64::try_from(s).ok()).unwrap_or(0),
+        last_modified_ms: o.last_modified().and_then(|t| t.to_millis().ok()),
+        content_type: None, // not part of an S3 listing
+        access_tier: o.storage_class().map(|c| c.as_str().to_string()),
+        deleted: false,
+        remaining_retention_days: None,
+        is_directory: false,
+    })
+}
+
+async fn complete(client: &Client, bucket: &str, key: &str, upload_id: &str, mut parts: Vec<CompletedPart>) -> Result<()> {
+    parts.sort_by_key(|p| p.part_number());
+    client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(parts)).build())
+        .send()
+        .await
+        .map_err(s3_error)?;
+    Ok(())
+}
+
+/// Best effort: unfinished parts are otherwise stored (and billed) for ever.
+async fn abort(client: &Client, bucket: &str, key: &str, upload_id: &str) {
+    let _ = client.abort_multipart_upload().bucket(bucket).key(key).upload_id(upload_id).send().await;
+}
+
+/// Part size for a file: `PART_SIZE`, or larger for files that would
+/// otherwise need more than `MAX_PARTS` parts.
+fn part_size_for(size: u64) -> u64 {
+    PART_SIZE.max(size.div_ceil(MAX_PARTS))
+}
+
+/// S3 bucket naming rules (general-purpose buckets).
+pub fn validate_bucket_name(name: &str) -> std::result::Result<(), String> {
+    let ok_len = (3..=63).contains(&name.len());
+    let ok_chars = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+    let ok_ends = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+    if ok_len && ok_chars && ok_ends && !name.contains("..") {
+        Ok(())
+    } else {
+        Err("bucket names are 3-63 characters: lowercase letters, digits, hyphens and single dots, starting and ending with a letter or digit".into())
+    }
+}
+
+#[async_trait]
+impl Storage for S3Client {
+    async fn list_roots(&self) -> Result<Vec<String>> {
+        if let Some(bucket) = &self.only_bucket {
+            // Prove the key can read it, as listing buckets would.
+            self.list_folder(bucket, "", None, 1, false).await?;
+            return Ok(vec![bucket.clone()]);
+        }
+        let mut names = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let out = self.home.list_buckets().set_continuation_token(token).send().await.map_err(s3_error)?;
+            names.extend(out.buckets().iter().filter_map(|b| b.name().map(str::to_owned)));
+            token = out.continuation_token().map(str::to_owned);
+            if token.is_none() {
+                names.sort();
+                return Ok(names);
+            }
+        }
+    }
+
+    async fn create_root(&self, name: &str) -> Result<()> {
+        let mut req = self.home.create_bucket().bucket(name);
+        // AWS wants the region spelled out, except for its default one.
+        if self.endpoint.is_none() && self.region != DEFAULT_REGION {
+            let place = BucketLocationConstraint::from(self.region.as_str());
+            req = req.create_bucket_configuration(CreateBucketConfiguration::builder().location_constraint(place).build());
+        }
+        req.send().await.map_err(s3_error)?;
+        Ok(())
+    }
+
+    async fn delete_root(&self, name: &str) -> Result<()> {
+        self.client(name).await.delete_bucket().bucket(name).send().await.map_err(s3_error)?;
+        self.by_bucket.lock().expect("bucket clients lock").remove(name);
+        Ok(())
+    }
+
+    async fn list_folder(
+        &self,
+        container: &str,
+        prefix: &str,
+        marker: Option<&str>,
+        max_results: u32,
+        _include_deleted: bool,
+    ) -> Result<ListPage> {
+        let out = self
+            .client(container)
+            .await
+            .list_objects_v2()
+            .bucket(container)
+            .delimiter("/")
+            .max_keys(max_results.clamp(1, MAX_KEYS) as i32)
+            .set_prefix((!prefix.is_empty()).then(|| prefix.to_string()))
+            .set_continuation_token(marker.filter(|m| !m.is_empty()).map(str::to_owned))
+            .send()
+            .await
+            .map_err(s3_error)?;
+        Ok(ListPage {
+            folders: out.common_prefixes().iter().filter_map(|p| p.prefix().map(str::to_owned)).collect(),
+            // The folder's own zero-byte marker ("photos/") is not a file in it.
+            blobs: out.contents().iter().filter_map(entry).filter(|b| b.name != prefix).collect(),
+            next_marker: out.next_continuation_token().filter(|_| out.is_truncated() == Some(true)).map(str::to_owned),
+        })
+    }
+
+    async fn list_flat_page(
+        &self,
+        container: &str,
+        prefix: &str,
+        _include_deleted: bool,
+        marker: Option<&str>,
+        max_results: Option<u32>,
+    ) -> Result<ListPage> {
+        let out = self
+            .client(container)
+            .await
+            .list_objects_v2()
+            .bucket(container)
+            .max_keys(max_results.unwrap_or(MAX_KEYS).clamp(1, MAX_KEYS) as i32)
+            .set_prefix((!prefix.is_empty()).then(|| prefix.to_string()))
+            .set_continuation_token(marker.filter(|m| !m.is_empty()).map(str::to_owned))
+            .send()
+            .await
+            .map_err(s3_error)?;
+        Ok(ListPage {
+            folders: Vec::new(),
+            blobs: out.contents().iter().filter_map(entry).collect(),
+            next_marker: out.next_continuation_token().filter(|_| out.is_truncated() == Some(true)).map(str::to_owned),
+        })
+    }
+
+    async fn exists(&self, container: &str, name: &str) -> Result<bool> {
+        match self.client(container).await.head_object().bucket(container).key(name).send().await {
+            Ok(_) => Ok(true),
+            Err(e) => match s3_error(e) {
+                e if e.kind() == ErrorKind::NotFound => Ok(false),
+                e => Err(e),
+            },
+        }
+    }
+
+    async fn properties(&self, container: &str, name: &str) -> Result<BlobProperties> {
+        let h = self.client(container).await.head_object().bucket(container).key(name).send().await.map_err(s3_error)?;
+        Ok(BlobProperties {
+            name: name.to_string(),
+            url: self.object_url(container, name),
+            size: h.content_length().and_then(|n| u64::try_from(n).ok()),
+            content_type: h.content_type().map(str::to_owned),
+            content_encoding: h.content_encoding().map(str::to_owned),
+            content_language: h.content_language().map(str::to_owned),
+            content_disposition: h.content_disposition().map(str::to_owned),
+            cache_control: h.cache_control().map(str::to_owned),
+            content_md5: None,
+            etag: h.e_tag().map(str::to_owned),
+            created_ms: None,
+            last_modified_ms: h.last_modified().and_then(|t| t.to_millis().ok()),
+            blob_type: None,
+            // S3 leaves the class out for its default one.
+            access_tier: Some(h.storage_class().map_or("STANDARD", |c| c.as_str()).to_string()),
+            access_tier_inferred: None,
+            lease_state: None,
+            lease_status: None,
+            server_encrypted: Some(h.server_side_encryption().is_some()),
+            version_id: h.version_id().map(str::to_owned),
+            metadata: h.metadata().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default(),
+        })
+    }
+
+    async fn delete(&self, container: &str, name: &str) -> Result<()> {
+        self.client(container).await.delete_object().bucket(container).key(name).send().await.map_err(s3_error)?;
+        Ok(())
+    }
+
+    async fn copy(&self, src_container: &str, from: &str, dest_container: &str, to: &str) -> Result<()> {
+        let client = self.client(dest_container).await;
+        let Err(first) = self.copy_single(&client, src_container, from, dest_container, to).await else {
+            return Ok(());
+        };
+        // One request copies up to 5 GiB; a larger object goes in parts.
+        // Asked only after a failure, so ordinary copies stay one request.
+        let src = self.client(src_container).await;
+        let size = match src.head_object().bucket(src_container).key(from).send().await {
+            Ok(h) => h.content_length().and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
+            Err(_) => return Err(first),
+        };
+        if size <= SINGLE_COPY_MAX {
+            return Err(first);
+        }
+        self.copy_in_parts(&client, src_container, from, dest_container, to, size, COPY_PART_SIZE).await
+    }
+
+    async fn create_empty_file(&self, container: &str, name: &str) -> Result<()> {
+        self.client(container)
+            .await
+            .put_object()
+            .bucket(container)
+            .key(name)
+            .body(S3Body::from_static(b""))
+            .send()
+            .await
+            .map_err(s3_error)?;
+        Ok(())
+    }
+
+    async fn upload_file(
+        &self,
+        container: &str,
+        name: &str,
+        path: &Path,
+        progress: ProgressFn,
+        cancel: &CancelToken,
+    ) -> std::result::Result<u64, TransferError> {
+        check(cancel)?;
+        let size = tokio::fs::metadata(path).await.map_err(TransferError::io(path))?.len();
+        let content_type = guess_content_type(path);
+        let client = self.client(container).await;
+
+        if size <= PART_SIZE {
+            let data = read_block_async(path.to_path_buf(), 0, size as usize).await?;
+            check(cancel)?;
+            client
+                .put_object()
+                .bucket(container)
+                .key(name)
+                .content_type(content_type)
+                .body(S3Body::from(data))
+                .send()
+                .await
+                .map_err(s3_error)?;
+            progress(size);
+            return Ok(size);
+        }
+
+        let started = client
+            .create_multipart_upload()
+            .bucket(container)
+            .key(name)
+            .content_type(content_type)
+            .send()
+            .await
+            .map_err(s3_error)?;
+        let upload_id = started.upload_id().ok_or_else(|| StorageError::other("S3 did not return an upload id"))?.to_string();
+
+        let part_size = part_size_for(size);
+        let count = size.div_ceil(part_size) as usize;
+        let send_part = |i: usize| {
+            let (client, upload_id, progress) = (&client, &upload_id, progress.clone());
+            let path = path.to_path_buf();
+            async move {
+                check(cancel)?;
+                let offset = i as u64 * part_size;
+                let len = (size - offset).min(part_size) as usize;
+                let data = read_block_async(path, offset, len).await?;
+                check(cancel)?;
+                let number = (i + 1) as i32;
+                let out = client
+                    .upload_part()
+                    .bucket(container)
+                    .key(name)
+                    .upload_id(upload_id)
+                    .part_number(number)
+                    .body(S3Body::from(data))
+                    .send()
+                    .await
+                    .map_err(s3_error)?;
+                progress(len as u64);
+                let part = CompletedPart::builder().part_number(number).set_e_tag(out.e_tag().map(str::to_owned)).build();
+                Ok::<_, TransferError>(part)
+            }
+        };
+        let result = async {
+            let parts: Vec<CompletedPart> =
+                futures::stream::iter(0..count).map(send_part).buffer_unordered(PARALLEL_PARTS).try_collect().await?;
+            check(cancel)?;
+            complete(&client, container, name, &upload_id, parts).await?;
+            Ok::<_, TransferError>(size)
+        }
+        .await;
+        if result.is_err() {
+            abort(&client, container, name, &upload_id).await;
+        }
+        result
+    }
+
+    async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
+        let out = self.client(container).await.get_object().bucket(container).key(name).send().await.map_err(s3_error)?;
+        let chunks = futures::stream::try_unfold(out.body, |mut body| async move {
+            match body.try_next().await {
+                Ok(Some(chunk)) => Ok(Some((chunk, body))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(StorageError::other(format!("download interrupted: {e}")).with_source(e)),
+            }
+        });
+        Ok(chunks.boxed())
+    }
+}
+
+/// Client for an S3 account, ready for the app's account cache.
+pub fn client_from_config(cfg: &S3Config) -> Result<Arc<dyn Storage>> {
+    Ok(Arc::new(S3Client::new(cfg)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(endpoint: Option<&str>) -> S3Client {
+        S3Client::new(&S3Config {
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "secret".into(),
+            region: "eu-west-2".into(),
+            endpoint: endpoint.map(str::to_owned),
+            bucket: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn copy_source_is_percent_encoded() {
+        assert_eq!(copy_source("my-bucket", "dir one/a+b#c.txt"), "my-bucket/dir%20one/a%2Bb%23c.txt");
+        assert_eq!(copy_source("b", "é.txt"), "b/%C3%A9.txt");
+    }
+
+    #[test]
+    fn object_urls() {
+        assert_eq!(
+            client(None).object_url("photos", "2024/a b.jpg"),
+            "https://photos.s3.eu-west-2.amazonaws.com/2024/a%20b.jpg"
+        );
+        assert_eq!(
+            client(Some("http://127.0.0.1:9000")).object_url("photos", "2024/a.jpg"),
+            "http://127.0.0.1:9000/photos/2024/a.jpg"
+        );
+    }
+
+    #[test]
+    fn endpoints() {
+        assert_eq!(endpoint_host("minio.example.com:9000").as_deref(), Some("minio.example.com"));
+        assert_eq!(endpoint_host(" https://abc.r2.cloudflarestorage.com/ ").as_deref(), Some("abc.r2.cloudflarestorage.com"));
+        assert!(parse_endpoint("ftp://x").is_err());
+        assert!(parse_endpoint("http://").is_err());
+    }
+
+    #[test]
+    fn part_sizes_stay_within_the_part_limit() {
+        assert_eq!(part_size_for(9 * 1024 * 1024), PART_SIZE);
+        let huge = 200 * 1024 * 1024 * 1024u64; // 200 GiB
+        let part = part_size_for(huge);
+        assert!(part > PART_SIZE);
+        assert!(huge.div_ceil(part) <= MAX_PARTS);
+    }
+
+    #[test]
+    fn bucket_names() {
+        for ok in ["abc", "my-bucket-1", "logs.example.com"] {
+            assert!(validate_bucket_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["ab", "Abc", "-abc", "abc-", "a..b", "a_b", &"a".repeat(64)] {
+            assert!(validate_bucket_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_the_keys() {
+        let cfg = S3Config {
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "hunter2".into(),
+            region: "us-east-1".into(),
+            endpoint: None,
+            bucket: None,
+        };
+        let text = format!("{cfg:?}");
+        assert!(!text.contains("AKIAEXAMPLE") && !text.contains("hunter2"), "{text}");
+    }
+}

@@ -1,0 +1,167 @@
+// The data exchanged with the Rust commands (app/src-tauri/src/commands).
+
+export type AuthType = "connection_string" | "entra" | "access_key";
+/** Kind of storage behind an account. */
+export type Provider = "azure_blob" | "s3" | "onedrive" | "sharepoint";
+
+export interface Account {
+  id: string;
+  displayName: string;
+  provider: Provider;
+  accountName: string;
+  authType: AuthType;
+  tenantId: string | null;
+  clientId: string | null;
+}
+
+export type ErrorCode = "invalid_input" | "sign_in_required" | "storage" | "internal";
+
+export interface CommandError {
+  code: ErrorCode;
+  message: string;
+}
+
+export interface BlobEntry {
+  /** Full blob name, e.g. "photos/2024/a.jpg". */
+  name: string;
+  size: number;
+  lastModifiedMs: number | null;
+  contentType: string | null;
+  accessTier: string | null;
+  /** Soft-deleted (only returned when listing with includeDeleted). */
+  deleted: boolean;
+  remainingRetentionDays: number | null;
+  /** Hierarchical-namespace directory (shown for deleted folders). */
+  isDirectory: boolean;
+}
+
+export interface DeletePolicy {
+  /** False when the setting could not be read. */
+  known: boolean;
+  softDeleteEnabled: boolean;
+  retentionDays: number | null;
+  allowPermanentDelete: boolean;
+  /** Deleted items go to the service's recycle bin (restored there, not here). */
+  recycleBin: boolean;
+}
+
+export type BulkActionKind = "delete" | "restore" | "purge";
+export type PasteMode = "copy" | "move";
+
+/** One blob to move by a rename; `exists` = destination already present. */
+export interface RenameItem {
+  from: string;
+  to: string;
+  exists: boolean;
+}
+
+export interface BulkResult {
+  succeeded: number;
+  failed: { name: string; error: string }[];
+  purged: number;
+  notPurgeable: string[];
+}
+
+export interface ListPage {
+  /** Full prefixes ending in "/", e.g. "photos/2024/". */
+  folders: string[];
+  blobs: BlobEntry[];
+  nextMarker: string | null;
+}
+
+/** Totals for everything under a folder (recursive). */
+export interface FolderStats {
+  files: number;
+  bytes: number;
+  lastModifiedMs: number | null;
+  /** Counting stopped at the limit; files/bytes are lower bounds. */
+  truncated: boolean;
+}
+
+export type TransferKind = "upload" | "download";
+export type ConflictChoice = "overwrite" | "skip" | "cancel";
+export type TransferStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+/** One planned file transfer. `exists` = destination already present. */
+export interface TransferItem {
+  blobName: string;
+  localPath: string;
+  size: number;
+  exists: boolean;
+}
+
+export interface TransferInfo {
+  id: number;
+  kind: TransferKind;
+  accountId: string;
+  container: string;
+  blobName: string;
+  localPath: string;
+  total: number;
+  done: number;
+  status: TransferStatus;
+  error: string | null;
+}
+
+/** System properties and metadata of one blob (Properties dialog). */
+export interface BlobProperties {
+  name: string;
+  /** Without any query string, so never a SAS token. */
+  url: string;
+  size: number | null;
+  contentType: string | null;
+  contentEncoding: string | null;
+  contentLanguage: string | null;
+  contentDisposition: string | null;
+  cacheControl: string | null;
+  contentMd5: string | null;
+  etag: string | null;
+  createdMs: number | null;
+  lastModifiedMs: number | null;
+  blobType: string | null;
+  accessTier: string | null;
+  accessTierInferred: boolean | null;
+  leaseState: string | null;
+  leaseStatus: string | null;
+  serverEncrypted: boolean | null;
+  versionId: string | null;
+  metadata: Record<string, string>;
+}
+
+export interface OpenResult {
+  localPath: string;
+  /** A download was queued; the file opens when it finishes. */
+  downloading: boolean;
+  /** Opened the local copy: it has edits not uploaded, though Azure has a newer version. */
+  localChanges: boolean;
+}
+
+/** An opened file was saved (watcher event). */
+export interface ChangedFile {
+  localPath: string;
+  accountId: string;
+  container: string;
+  blobName: string;
+  size: number;
+}
+
+export interface SaveBackResult {
+  queued: boolean;
+  /** Not queued: the blob changed in Azure after it was opened (new last-modified). */
+  remoteChangedMs: number | null;
+}
+
+export interface DragOutResult {
+  started: boolean;
+  /** Files being downloaded first; drag again when done. */
+  downloading: number;
+}
+
+export interface Settings {
+  /** Where opened files are cached now. */
+  cacheRoot: string;
+  /** Folder the user chose (cacheRoot is a subfolder of it), or null. */
+  customCacheDir: string | null;
+  defaultCacheDir: string;
+  cacheBytes: number;
+}

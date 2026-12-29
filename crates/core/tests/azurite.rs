@@ -11,7 +11,8 @@ use azure_blob_core::{
     accounts::new_account_id,
     client_from_conn_string,
     ops::{self, BulkAction},
-    transfers::{download_blob, CancelToken},
+    storage::CancelToken,
+    transfers::download_blob,
     AccountClient, ConnectionString, Storage,
 };
 

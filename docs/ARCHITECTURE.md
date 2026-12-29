@@ -1,0 +1,115 @@
+# Architecture
+
+How the code is divided, which way dependencies point, and where a change
+belongs. `docs/PLAN.md` is the original plan; this file describes the code.
+
+## Layers
+
+```
+UI (Svelte)            app/src
+   │  invoke / events, typed in lib/api
+Shell (Tauri)          app/src-tauri/src
+   │  function calls
+Core (no Tauri, no UI) crates/core/src
+   │  the Storage trait
+Azure Blob · Amazon S3 · Microsoft Graph
+```
+
+Each layer uses only the one below it. The core never knows about Tauri, and
+nothing outside `crates/core/src/accounts` and `backends` names a provider,
+apart from the `Provider` value shown in the UI.
+
+## Core: `crates/core/src`
+
+```
+storage/        the interface every backend implements; depends on nothing here
+  mod.rs          Storage trait
+  types.rs        BlobEntry, ListPage, BlobProperties, DeletePolicy, CancelToken…
+  error.rs        StorageError, TransferError
+backends/       implementations of Storage
+  azure/  s3.rs  graph.rs
+  upload.rs       block reads and content types shared by their uploads
+listing.rs      recursive listing, existence checks, folder totals
+ops.rs          delete, restore, purge, rename, paste, new folder
+transfers/
+  mod.rs          download with progress and cancellation
+  plan.rs         what an upload or download will do, and its conflicts
+accounts/
+  model.rs        Account, Provider, AuthConfig (no secrets)
+  store.rs        accounts.json
+  connect.rs      account + saved secret -> connected Storage; names the backends
+  service.rs      AccountService: add, sign in, remove, one cached client per account
+auth/           Shared Key, connection strings, Entra ID sign-in
+secrets.rs      the OS credential store
+```
+
+`listing`, `ops` and `transfers` take `&dyn Storage` and branch only on what a
+backend can do (`has_real_folders`, `delete_policy`), never on which one it is.
+
+## Shell: `app/src-tauri/src`
+
+```
+lib.rs          window, tray, and creating the shared state
+error.rs        CommandError { code, message }; every core error converts to it
+commands/       the UI's API, one file per area; no logic of their own
+transfers.rs    the queue: concurrency, progress events, cancel, retry
+files/          blobs as files on this computer
+  cache.rs        fetch a copy, or reuse a current one
+  watch.rs        notice saves to opened copies
+  save_back.rs    upload a saved copy, unless the blob changed meanwhile
+  viewer.rs       default app, chosen app, Quick Look
+  drag_out.rs     native drag to Finder / Explorer
+  settings.rs     cache location
+```
+
+`commands` call the core, `files` and `transfers`. `cache` and `save_back`
+queue work in `transfers`, which uses only `viewer` and `watch`.
+
+The UI acts on `CommandError.code`. `sign_in_required` offers Sign in, so any
+error type that can carry an auth failure must convert to it (tested in
+`error.rs`).
+
+## UI: `app/src`
+
+```
+routes/+page.svelte     panes, dialogs, accounts
+lib/api/                typed commands and events (index.ts), their data (types.ts)
+lib/shared/             used by several features: pane registry and in-app drag,
+                        clipboard, command types, paths, formatting, PromptDialog
+lib/workspace/          Pane, CommandBar, saved layout
+lib/browser/            browsing one container
+lib/accounts/  lib/transfers/  lib/settings/
+```
+
+Features import `api` and `shared`. Only `workspace/Pane.svelte` imports another
+feature (`browser`).
+
+### The browser
+
+`BlobBrowser.svelte` is the view. `browser.svelte.ts` builds the parts below and
+connects them; each part is given only the parts it uses.
+
+| Part | Holds |
+|---|---|
+| `status` | error, notice, busy flags; sends sign-in errors to the pane |
+| `listing` | folder shown, paging, totals; drops out-of-date responses |
+| `selection` | selected rows, ranges, what the selection allows |
+| `conflicts` | the Overwrite / Skip question |
+| `edit` | rename, new folder, delete, restore, purge, Properties |
+| `copy` | clipboard, paste, duplicate, copy / move to pane |
+| `transfer` | upload, download |
+| `open` | open, open with, Quick Look |
+| `rowDrag` | drags inside the app |
+| `fileDrag` | files dragged from or to Finder / Explorer |
+
+`commands.ts` says what can be done now. The button bar, the menus (`menu.ts`)
+and the Rename and Delete keys (`keyboard.ts`) all use it.
+
+## Where a change goes
+
+| To add | Change |
+|---|---|
+| A storage provider | implement `Storage` in `backends/`; add it to `Provider` and `AuthConfig`, and to `accounts/connect.rs` and `service.rs`; add its command and its Add account form |
+| A file operation | `ops.rs`, a command in `commands/items.rs`, a wrapper in `lib/api`, a method on the browser part it belongs to, an entry in `commands.ts` |
+| An error the UI must react to | a code in `error.rs` and in `ErrorCode` (`lib/api/types.ts`) |
+| Something kept per container view | a part in `lib/browser`, connected in `browser.svelte.ts` |

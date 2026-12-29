@@ -1,0 +1,61 @@
+import type { Command } from "$lib/shared/commands";
+import { endDrag } from "$lib/shared/panes.svelte";
+import { isMac } from "$lib/shared/platform";
+import type { Browser } from "./browser.svelte";
+import { browserCommands } from "./commands";
+
+function isTextField(t: HTMLElement): boolean {
+  const textInput = t.tagName === "INPUT" && (t as HTMLInputElement).type !== "checkbox";
+  return t.isContentEditable || textInput || t.tagName === "TEXTAREA" || t.tagName === "SELECT";
+}
+
+function runIfEnabled(cmd: Command | undefined) {
+  if (cmd?.enabled) cmd.run();
+}
+
+/** Shortcuts of the active pane. `reveal` scrolls a row into view. */
+export function handleKey(e: KeyboardEvent, b: Browser, reveal: (key: string) => void) {
+  // Escape cancels a drag; modifier changes update what it would do.
+  if (b.rowDrag.active) {
+    if (e.key === "Escape") endDrag();
+    else b.rowDrag.track(e);
+    e.preventDefault();
+    return;
+  }
+  if (!b.props.active) return;
+  // Leave keys alone while a dialog is open or a text field has focus.
+  if (document.querySelector(".backdrop")) return;
+  const t = e.target as HTMLElement;
+  if (isTextField(t)) return;
+
+  const { copy, open, selection } = b;
+  const move = (delta: number) => {
+    const key = selection.move(delta, e.shiftKey);
+    if (key !== null) reveal(key);
+  };
+  const mod = isMac ? e.metaKey : e.ctrlKey;
+  const k = e.key;
+  let handled = true;
+  // e.code for letters: Option changes e.key on macOS (Option+V is "√").
+  if (k === "F5" && !mod) copy.toNextPane("copy");
+  else if (k === "F6" && !mod) copy.toNextPane("move");
+  else if (mod && e.code === "KeyC" && !e.altKey) copy.toClipboard("copy");
+  else if (mod && e.code === "KeyX" && !e.altKey) copy.toClipboard("move");
+  else if (mod && e.code === "KeyV") void copy.paste(isMac && e.altKey);
+  else if (isMac && mod && e.code === "KeyD") copy.duplicate();
+  else if (isMac && k === " " && !mod && !e.altKey && t.tagName !== "INPUT") void open.quickLook();
+  else if (mod && k.toLowerCase() === "a") selection.selectAll();
+  else if (k === "Escape") selection.clear();
+  else if (isMac && mod && k === "ArrowUp") b.up();
+  else if (isMac && mod && (k === "ArrowDown" || k.toLowerCase() === "o")) open.selected();
+  else if (!isMac && e.altKey && k === "ArrowUp") b.up();
+  else if (!isMac && !e.altKey && !mod && k === "Backspace") b.up();
+  else if (k === "ArrowDown" && !mod && !e.altKey) move(1);
+  else if (k === "ArrowUp" && !mod && !e.altKey) move(-1);
+  else if (isMac ? mod && k.toLowerCase() === "i" : e.altKey && k === "Enter") b.edit.showProperties();
+  else if (!isMac && k === "Enter" && !e.altKey && !mod) open.selected();
+  else if (isMac ? k === "Enter" && !mod : k === "F2") runIfEnabled(browserCommands(b).rename);
+  else if (isMac ? (mod && k === "Backspace") || k === "Delete" : k === "Delete") runIfEnabled(browserCommands(b).delete);
+  else handled = false;
+  if (handled) e.preventDefault();
+}

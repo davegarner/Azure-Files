@@ -7,11 +7,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use azure_blob_core::{
     accounts::new_account_id,
-    graph::{DriveSet, GraphClient, TokenSource, CHUNK_SIZE},
+    backends::graph::{DriveSet, GraphClient, TokenSource, CHUNK_SIZE},
     listing::list_flat,
     ops::{self, OpError, PasteMode},
-    storage,
-    transfers::{download_blob, CancelToken},
+    storage::{self, CancelToken},
+    transfers::download_blob,
     ErrorKind, Storage,
 };
 use serde_json::json;
@@ -251,7 +251,7 @@ async fn cancelled_session_upload_is_dropped() {
     let cancel = CancelToken::new();
     let stop = cancel.clone();
     let r = c.upload_file("Documents", "big.bin", &local, Arc::new(move |_| stop.cancel()), &cancel).await;
-    assert!(matches!(r, Err(azure_blob_core::transfers::TransferError::Cancelled)), "{r:?}");
+    assert!(matches!(r, Err(azure_blob_core::storage::TransferError::Cancelled)), "{r:?}");
     assert_eq!(requests(&server, "PUT").await.len(), 1, "no chunk is sent after cancelling");
 }
 

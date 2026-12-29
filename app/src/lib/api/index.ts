@@ -1,0 +1,149 @@
+// Typed wrappers around the Rust commands (app/src-tauri/src/commands) and events.
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  Account,
+  BlobEntry,
+  BlobProperties,
+  BulkActionKind,
+  BulkResult,
+  ChangedFile,
+  CommandError,
+  DeletePolicy,
+  DragOutResult,
+  FolderStats,
+  ListPage,
+  OpenResult,
+  PasteMode,
+  RenameItem,
+  SaveBackResult,
+  Settings,
+  TransferInfo,
+  TransferItem,
+  TransferKind,
+} from "./types";
+
+export type * from "./types";
+
+/** Normalise anything thrown by invoke() into a CommandError. */
+export function toError(e: unknown): CommandError {
+  if (e && typeof e === "object" && "code" in e && "message" in e) {
+    return e as CommandError;
+  }
+  return { code: "internal", message: String(e) };
+}
+
+export const api = {
+  listAccounts: () => invoke<Account[]>("list_accounts"),
+  addConnectionStringAccount: (displayName: string, connectionString: string) =>
+    invoke<Account>("add_connection_string_account", { displayName, connectionString }),
+  addEntraAccount: (displayName: string, accountName: string, tenantId: string, clientId: string) =>
+    invoke<Account>("add_entra_account", { displayName, accountName, tenantId, clientId }),
+  /** `endpoint` = an S3-compatible service; `bucket` = show only that bucket. */
+  addS3Account: (
+    displayName: string,
+    accessKeyId: string,
+    secretAccessKey: string,
+    region: string,
+    endpoint: string | null,
+    bucket: string | null,
+  ) => invoke<Account>("add_s3_account", { displayName, accessKeyId, secretAccessKey, region, endpoint, bucket }),
+  /** OneDrive, or with `siteUrl` the document libraries of a SharePoint site. */
+  addGraphAccount: (displayName: string, tenantId: string, clientId: string, siteUrl: string | null) =>
+    invoke<Account>("add_graph_account", { displayName, tenantId, clientId, siteUrl }),
+  signIn: (accountId: string) => invoke<void>("sign_in", { accountId }),
+  removeAccount: (accountId: string) => invoke<void>("remove_account", { accountId }),
+  listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),
+  listFolder: (accountId: string, container: string, prefix: string, marker: string | null, includeDeleted = false) =>
+    invoke<ListPage>("list_folder", { accountId, container, prefix, marker, includeDeleted }),
+  folderStats: (accountId: string, container: string, prefix: string) =>
+    invoke<FolderStats>("folder_stats", { accountId, container, prefix }),
+  getDeletePolicy: (accountId: string) => invoke<DeletePolicy>("get_delete_policy", { accountId }),
+  bulkAction: (accountId: string, container: string, action: BulkActionKind, blobs: string[], folders: string[]) =>
+    invoke<BulkResult>("bulk_action", { accountId, container, action, blobs, folders }),
+  planRename: (accountId: string, container: string, from: string, newName: string) =>
+    invoke<RenameItem[]>("plan_rename", { accountId, container, from, newName }),
+  runRenames: (accountId: string, container: string, items: RenameItem[]) =>
+    invoke<BulkResult>("run_renames", { accountId, container, items }),
+  planPaste: (
+    accountId: string,
+    srcContainer: string,
+    blobs: string[],
+    folders: string[],
+    destContainer: string,
+    destPrefix: string,
+    mode: PasteMode,
+  ) => invoke<RenameItem[]>("plan_paste", { accountId, srcContainer, blobs, folders, destContainer, destPrefix, mode }),
+  runPaste: (
+    accountId: string,
+    srcContainer: string,
+    destContainer: string,
+    items: RenameItem[],
+    folders: string[],
+    mode: PasteMode,
+  ) => invoke<BulkResult>("run_paste", { accountId, srcContainer, destContainer, items, folders, mode }),
+  createFolder: (accountId: string, container: string, parent: string, name: string) =>
+    invoke<string>("create_folder", { accountId, container, parent, name }),
+  createContainer: (accountId: string, name: string) => invoke<void>("create_container", { accountId, name }),
+  deleteContainer: (accountId: string, name: string) => invoke<void>("delete_container", { accountId, name }),
+  getBlobProperties: (accountId: string, container: string, name: string) =>
+    invoke<BlobProperties>("get_blob_properties", { accountId, container, name }),
+  openBlob: (accountId: string, container: string, blob: BlobEntry, withApp: string | null = null) =>
+    invoke<OpenResult>("open_blob", {
+      accountId,
+      container,
+      blobName: blob.name,
+      size: blob.size,
+      lastModifiedMs: blob.lastModifiedMs,
+      withApp,
+    }),
+  quickLookBlob: (accountId: string, container: string, blob: BlobEntry) =>
+    invoke<OpenResult>("quick_look_blob", {
+      accountId,
+      container,
+      blobName: blob.name,
+      size: blob.size,
+      lastModifiedMs: blob.lastModifiedMs,
+    }),
+  dragOut: (accountId: string, container: string, blobs: BlobEntry[]) =>
+    invoke<DragOutResult>("drag_out", {
+      accountId,
+      container,
+      blobs: blobs.map((b) => ({ name: b.name, size: b.size, lastModifiedMs: b.lastModifiedMs })),
+    }),
+  onDragOutEnded: (cb: () => void): Promise<UnlistenFn> => listen("drag-out-ended", () => cb()),
+  saveBack: (localPath: string, force: boolean) => invoke<SaveBackResult>("save_back", { localPath, force }),
+  onOpenedFileChanged: (cb: (f: ChangedFile) => void): Promise<UnlistenFn> =>
+    listen<ChangedFile>("opened-file-changed", (e) => cb(e.payload)),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setCacheDir: (dir: string | null) => invoke<Settings>("set_cache_dir", { dir }),
+  clearCache: () => invoke<Settings>("clear_cache"),
+
+  planUpload: (accountId: string, container: string, prefix: string, paths: string[]) =>
+    invoke<TransferItem[]>("plan_upload", { accountId, container, prefix, paths }),
+  planDownload: (
+    accountId: string,
+    container: string,
+    currentPrefix: string,
+    blobs: { name: string; size: number }[],
+    folders: string[],
+    destDir: string,
+  ) =>
+    invoke<TransferItem[]>("plan_download", {
+      accountId,
+      container,
+      currentPrefix,
+      blobNames: blobs.map((b) => b.name),
+      blobSizes: blobs.map((b) => b.size),
+      folders,
+      destDir,
+    }),
+  startTransfers: (kind: TransferKind, accountId: string, container: string, items: TransferItem[]) =>
+    invoke<number[]>("start_transfers", { kind, accountId, container, items }),
+  cancelTransfer: (id: number) => invoke<void>("cancel_transfer", { id }),
+  retryTransfer: (id: number) => invoke<void>("retry_transfer", { id }),
+  clearFinished: () => invoke<void>("clear_finished"),
+  listTransfers: () => invoke<TransferInfo[]>("list_transfers"),
+  onTransferUpdate: (cb: (t: TransferInfo) => void): Promise<UnlistenFn> =>
+    listen<TransferInfo>("transfer-update", (e) => cb(e.payload)),
+};

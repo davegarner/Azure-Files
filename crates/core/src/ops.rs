@@ -10,34 +10,11 @@ use serde::Serialize;
 
 use crate::{
     listing::{existing_names, list_flat},
-    storage::{self, ErrorKind, Storage, StorageError},
+    storage::{self, ErrorKind, PurgeOutcome, Storage, StorageError},
 };
 
 /// Concurrent requests for bulk operations.
 pub const BULK_PARALLEL: usize = 8;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeletePolicy {
-    /// False when the policy could not be read (e.g. an Entra user without
-    /// permission to read service properties); other fields are then unset.
-    pub known: bool,
-    pub soft_delete_enabled: bool,
-    pub retention_days: Option<u32>,
-    pub allow_permanent_delete: bool,
-    /// Deleted items go to the service's own recycle bin: recoverable there,
-    /// though not from this app.
-    pub recycle_bin: bool,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PurgeOutcome {
-    /// Soft-deleted snapshots/versions permanently removed.
-    pub purged: u32,
-    /// The base blob is soft-deleted and the service cannot purge it early.
-    pub base_still_soft_deleted: bool,
-}
 
 /// Blob names targeted by an action: `blobs` plus everything under each
 /// folder prefix. `deleted` selects soft-deleted (true) or live (false) blobs.
@@ -220,35 +197,6 @@ async fn move_blob(
     s.delete(src_container, from)
         .await
         .map_err(|e| StorageError::other(format!("copied to {to} but could not delete the original: {e}")))
-}
-
-/// What the Properties dialog shows for one blob. Backends fill in what
-/// they have.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlobProperties {
-    pub name: String,
-    /// Blob URL without any query string (never exposes a SAS token).
-    pub url: String,
-    pub size: Option<u64>,
-    pub content_type: Option<String>,
-    pub content_encoding: Option<String>,
-    pub content_language: Option<String>,
-    pub content_disposition: Option<String>,
-    pub cache_control: Option<String>,
-    /// Base64, as Azure Storage Explorer and the portal show it.
-    pub content_md5: Option<String>,
-    pub etag: Option<String>,
-    pub created_ms: Option<i64>,
-    pub last_modified_ms: Option<i64>,
-    pub blob_type: Option<String>,
-    pub access_tier: Option<String>,
-    pub access_tier_inferred: Option<bool>,
-    pub lease_state: Option<String>,
-    pub lease_status: Option<String>,
-    pub server_encrypted: Option<bool>,
-    pub version_id: Option<String>,
-    pub metadata: std::collections::BTreeMap<String, String>,
 }
 
 /// One blob to move, and whether the destination already exists.
@@ -605,7 +553,7 @@ pub async fn create_folder(s: &dyn Storage, container: &str, parent: &str, name:
 mod tests {
     use super::*;
 
-    use crate::azure::client::AccountClient;
+    use crate::backends::azure::client::AccountClient;
 
     fn err(kind: ErrorKind, msg: &str) -> StorageError {
         StorageError::new(kind, msg)

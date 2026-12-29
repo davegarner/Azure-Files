@@ -13,7 +13,8 @@ use std::sync::{
 
 use azure_blob_core::{
     client_from_conn_string,
-    transfers::{download_blob, CancelToken},
+    storage::CancelToken,
+    transfers::download_blob,
     ConnectionString, Storage,
 };
 use sha2::{Digest, Sha256};

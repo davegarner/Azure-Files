@@ -10,7 +10,7 @@ use azure_blob_core::{
     accounts::new_account_id,
     client_from_conn_string,
     ops::{self, BulkAction},
-    transfers::list_all_under,
+    transfers::plan::list_all_under,
     ConnectionString, Storage,
 };
 use azure_core::http::RequestContent;

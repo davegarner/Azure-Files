@@ -1,16 +1,25 @@
-//! Tauri shell: tray icon + main window; all Azure logic lives in azure-blob-core.
+//! Tauri shell: tray icon, main window, and the wiring of the app's parts.
+//! Storage and accounts live in azure-blob-core.
+//!
+//! `commands` (the UI's API) call the core, `files` and `transfers`;
+//! `files` queues downloads and uploads in `transfers`.
 
-mod ops;
-mod settings;
-mod state;
+mod commands;
+mod error;
+mod files;
 mod transfers;
-mod watch;
+
+use std::sync::Arc;
+
+use azure_blob_core::accounts::AccountService;
 
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, WindowEvent,
 };
+
+use files::{settings::SettingsState, watch};
 
 const MAIN_WINDOW: &str = "main";
 
@@ -32,9 +41,12 @@ pub fn run() {
         .setup(|app| {
             azure_blob_core::secrets::init_platform_store()?;
             let accounts_file = app.path().app_config_dir()?.join("accounts.json");
-            app.manage(state::AppState::load(accounts_file)?);
+            let open_browser = Arc::new(|url: &url::Url| {
+                tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(std::io::Error::other)
+            });
+            app.manage(AccountService::load(accounts_file, open_browser)?);
             app.manage(transfers::TransferManager::default());
-            app.manage(settings::SettingsState::load(
+            app.manage(SettingsState::load(
                 app.path().app_config_dir()?.join("settings.json"),
                 app.path().app_cache_dir()?.join("Open Files"),
             ));
@@ -84,40 +96,40 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            state::list_accounts,
-            state::add_connection_string_account,
-            state::add_entra_account,
-            state::add_s3_account,
-            state::add_graph_account,
-            state::sign_in,
-            state::remove_account,
-            state::list_containers,
-            state::list_folder,
-            state::folder_stats,
-            transfers::plan_upload,
-            transfers::plan_download,
-            transfers::start_transfers,
-            transfers::cancel_transfer,
-            transfers::retry_transfer,
-            transfers::clear_finished,
-            transfers::list_transfers,
-            transfers::open_blob,
-            transfers::quick_look_blob,
-            transfers::drag_out,
-            watch::save_back,
-            settings::get_settings,
-            settings::set_cache_dir,
-            settings::clear_cache,
-            ops::get_blob_properties,
-            ops::get_delete_policy,
-            ops::bulk_action,
-            ops::plan_rename,
-            ops::run_renames,
-            ops::plan_paste,
-            ops::run_paste,
-            ops::create_folder,
-            ops::create_container,
-            ops::delete_container,
+            commands::accounts::list_accounts,
+            commands::accounts::add_connection_string_account,
+            commands::accounts::add_entra_account,
+            commands::accounts::add_s3_account,
+            commands::accounts::add_graph_account,
+            commands::accounts::sign_in,
+            commands::accounts::remove_account,
+            commands::browse::list_containers,
+            commands::browse::list_folder,
+            commands::browse::folder_stats,
+            commands::browse::get_blob_properties,
+            commands::browse::get_delete_policy,
+            commands::items::bulk_action,
+            commands::items::plan_rename,
+            commands::items::run_renames,
+            commands::items::plan_paste,
+            commands::items::run_paste,
+            commands::items::create_folder,
+            commands::items::create_container,
+            commands::items::delete_container,
+            commands::transfers::plan_upload,
+            commands::transfers::plan_download,
+            commands::transfers::start_transfers,
+            commands::transfers::cancel_transfer,
+            commands::transfers::retry_transfer,
+            commands::transfers::clear_finished,
+            commands::transfers::list_transfers,
+            commands::files::open_blob,
+            commands::files::quick_look_blob,
+            commands::files::drag_out,
+            commands::files::save_back,
+            commands::settings::get_settings,
+            commands::settings::set_cache_dir,
+            commands::settings::clear_cache,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

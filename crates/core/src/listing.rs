@@ -1,43 +1,12 @@
-//! Folder listings: the provider-neutral shapes, plus the work that is the
-//! same for every backend (recursive listing, existence checks, totals).
+//! Listing work that is the same for every backend: recursive listing,
+//! existence checks, folder totals.
 
 use std::collections::HashSet;
 
 use futures::StreamExt;
 use serde::Serialize;
 
-use crate::storage::{Result, Storage};
-
-/// One file-like blob.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlobEntry {
-    /// Full blob name, e.g. `photos/2024/a.jpg`.
-    pub name: String,
-    pub size: u64,
-    /// Milliseconds since Unix epoch.
-    pub last_modified_ms: Option<i64>,
-    pub content_type: Option<String>,
-    pub access_tier: Option<String>,
-    /// Soft-deleted (only listed when `include_deleted`).
-    pub deleted: bool,
-    /// Days until a soft-deleted blob is purged by the service.
-    pub remaining_retention_days: Option<u32>,
-    /// Hierarchical-namespace directory (metadata `hdi_isfolder=true`).
-    /// Only detected when the listing requested metadata.
-    pub is_directory: bool,
-}
-
-/// One page of a folder listing.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListPage {
-    /// Virtual sub-folders, full prefix ending in `/`, e.g. `photos/2024/`.
-    pub folders: Vec<String>,
-    pub blobs: Vec<BlobEntry>,
-    /// Pass back as `marker` for the next page; `None` when complete.
-    pub next_marker: Option<String>,
-}
+use crate::storage::{BlobEntry, Result, Storage};
 
 /// Every blob under `prefix` (recursive). With `include_deleted`, soft-deleted
 /// blobs are included and flagged. On hierarchical-namespace accounts the

@@ -13,8 +13,9 @@ use azure_blob_core::{
     accounts::new_account_id,
     listing::{existing_names_with, folder_stats},
     ops::{self, BulkAction, PasteMode},
-    s3::{S3Client, S3Config},
-    transfers::{download_blob, CancelToken},
+    backends::s3::{S3Client, S3Config},
+    storage::CancelToken,
+    transfers::download_blob,
     ErrorKind, Storage,
 };
 
@@ -119,7 +120,7 @@ async fn cancelled_upload_stops() {
     let cancel = CancelToken::new();
     let on_progress = cancel.clone();
     let r = c.upload_file(&bucket, "big.bin", &path, Arc::new(move |_| on_progress.cancel()), &cancel).await;
-    assert!(matches!(r, Err(azure_blob_core::transfers::TransferError::Cancelled)), "{r:?}");
+    assert!(matches!(r, Err(azure_blob_core::storage::TransferError::Cancelled)), "{r:?}");
     assert!(!c.exists(&bucket, "big.bin").await.unwrap(), "a cancelled upload leaves no object");
     let _ = std::fs::remove_dir_all(dir);
     remove_bucket(&c, &bucket).await;

@@ -1,0 +1,826 @@
+//! OneDrive and SharePoint Online backend: [`GraphClient`] implements
+//! [`Storage`] over the Microsoft Graph drive API. Both are the same API;
+//! they differ only in which drives an account shows.
+//!
+//! How Graph maps onto the interface:
+//! - A container is a drive: the user's OneDrive, or a document library of a
+//!   SharePoint site. Drives are listed by name and addressed by id; they
+//!   cannot be created or deleted from here.
+//! - Folders are real: rename and move are one request, deleting a folder
+//!   deletes its contents, and an empty folder needs no placeholder.
+//! - Deleted items go to the drive's recycle bin; restoring is done there.
+//! - There is no recursive listing, so "everything under a folder" walks the
+//!   tree one folder per page (see [`Walk`]).
+//! - Upload: files <= `SIMPLE_UPLOAD_MAX` in one request; larger files through
+//!   an upload session, `CHUNK_SIZE` at a time, in order.
+//!
+//! Spec: <https://learn.microsoft.com/graph/api/resources/onedrive>
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
+use reqwest::{header, Method, RequestBuilder, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{
+    auth::entra::EntraCredential,
+    backends::upload::{guess_content_type, read_block_async},
+    storage::{
+        check, BlobEntry, BlobProperties, ByteStream, CancelToken, DeletePolicy, ErrorKind, ListPage, ProgressFn, Result, Storage,
+        StorageError, TransferError,
+    },
+};
+
+pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+/// Largest file Graph takes in a single PUT.
+pub const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
+/// Upload-session chunk; must be a multiple of 320 KiB.
+pub const CHUNK_SIZE: u64 = 32 * 320 * 1024;
+/// Graph returns at most this many children per page.
+const MAX_PAGE: u32 = 999;
+/// Tries for a request Graph asks to be repeated (throttling, busy).
+const MAX_ATTEMPTS: u32 = 5;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+const COPY_POLL: Duration = Duration::from_millis(500);
+const COPY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const ITEM_FIELDS: &str = "id,name,size,eTag,webUrl,createdDateTime,lastModifiedDateTime,file,folder";
+
+/// Where access tokens come from (the signed-in session; fixed in tests).
+#[async_trait]
+pub trait TokenSource: Send + Sync {
+    async fn token(&self) -> Result<String>;
+}
+
+#[async_trait]
+impl TokenSource for EntraCredential {
+    async fn token(&self) -> Result<String> {
+        // Any failure here means the session can't be continued.
+        self.access_token().await.map_err(|e| StorageError::new(ErrorKind::Auth, e.to_string()).with_source(e))
+    }
+}
+
+/// Which drives an account shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveSet {
+    /// The signed-in user's own drives (OneDrive).
+    Mine,
+    /// The document libraries of one SharePoint site.
+    Site { site_id: String },
+}
+
+pub struct GraphClient {
+    http: reqwest::Client,
+    token: Arc<dyn TokenSource>,
+    base: String,
+    drives: DriveSet,
+    /// Drive ids by the name shown to the user.
+    drive_ids: Mutex<HashMap<String, String>>,
+    /// Ids of folders known to exist, by (drive id, path). Emptied whenever
+    /// this client deletes or moves something.
+    folder_ids: Mutex<HashMap<(String, String), String>>,
+}
+
+// ---- Graph JSON ----
+
+#[derive(Deserialize)]
+struct Collection<T> {
+    #[serde(default = "Vec::new")]
+    value: Vec<T>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Drive {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    e_tag: Option<String>,
+    #[serde(default)]
+    web_url: Option<String>,
+    #[serde(default)]
+    created_date_time: Option<String>,
+    #[serde(default)]
+    last_modified_date_time: Option<String>,
+    #[serde(default)]
+    file: Option<FileFacet>,
+    #[serde(default)]
+    folder: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileFacet {
+    #[serde(default)]
+    mime_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: ErrorDetail,
+}
+
+#[derive(Deserialize)]
+struct ErrorDetail {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadSession {
+    upload_url: String,
+}
+
+#[derive(Deserialize)]
+struct CopyStatus {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    error: Option<ErrorDetail>,
+}
+
+/// A SharePoint site, as resolved from its address.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Site {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+/// Progress of a recursive listing: Graph lists one folder at a time, so the
+/// marker between pages carries the folders still to visit.
+#[derive(Serialize, Deserialize)]
+struct Walk {
+    /// Folder being listed (a prefix: empty, or ending in `/`).
+    current: String,
+    /// Rest of `current`, if one request didn't return it all.
+    next_link: Option<String>,
+    /// Folders found but not listed yet.
+    pending: Vec<String>,
+}
+
+// ---- paths and times ----
+
+/// Percent-encode one path segment.
+fn encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn encode_path(path: &str) -> String {
+    path.split('/').filter(|s| !s.is_empty()).map(encode_segment).collect::<Vec<_>>().join("/")
+}
+
+/// Undo percent-encoding (invalid sequences are kept as they are).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `a/b/c.txt` -> (`a/b`, `c.txt`); `c.txt` -> (``, `c.txt`). Trailing
+/// slashes are ignored, so a folder prefix splits the same way.
+fn split_parent(path: &str) -> (&str, &str) {
+    let t = path.trim_matches('/');
+    match t.rfind('/') {
+        Some(i) => (&t[..i], &t[i + 1..]),
+        None => ("", t),
+    }
+}
+
+/// `2024-01-02T03:04:05.123Z` -> milliseconds since the Unix epoch.
+fn rfc3339_to_ms(s: &str) -> Option<i64> {
+    let num = |range: std::ops::Range<usize>| s.get(range)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, min, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !s.ends_with('Z') {
+        return None;
+    }
+    let millis = match s.get(19..s.len() - 1)? {
+        "" => 0,
+        frac => {
+            let frac = frac.strip_prefix('.').filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))?;
+            let digits: String = frac.chars().chain("000".chars()).take(3).collect();
+            digits.parse::<i64>().ok()?
+        }
+    };
+    // Days since the epoch for a proleptic Gregorian date (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + h) * 60 + min) * 60_000 + sec * 1000 + millis)
+}
+
+// ---- errors ----
+
+fn network_error(e: reqwest::Error) -> StorageError {
+    StorageError::other(format!("could not reach Microsoft Graph: {e}")).with_source(e)
+}
+
+/// Turn a failed response into an error with Graph's own code and message.
+async fn response_error(rsp: Response) -> StorageError {
+    let status = rsp.status();
+    let detail = rsp.json::<ErrorBody>().await.ok().map(|b| b.error);
+    let code = detail.as_ref().map(|d| d.code.as_str()).unwrap_or("");
+    let kind = if status == StatusCode::UNAUTHORIZED || code == "InvalidAuthenticationToken" {
+        ErrorKind::Auth
+    } else if status == StatusCode::NOT_FOUND || code == "itemNotFound" {
+        ErrorKind::NotFound
+    } else if status == StatusCode::CONFLICT || code == "nameAlreadyExists" {
+        ErrorKind::AlreadyExists
+    } else {
+        ErrorKind::Other
+    };
+    let message = match &detail {
+        Some(d) if !d.message.is_empty() && !d.code.is_empty() => format!("{} ({})", d.message, d.code),
+        Some(d) if !d.message.is_empty() => d.message.clone(),
+        Some(d) if !d.code.is_empty() => format!("{} (HTTP {})", d.code, status.as_u16()),
+        _ => format!("the request failed (HTTP {})", status.as_u16()),
+    };
+    StorageError::new(kind, message)
+}
+
+fn retry_wait(rsp: &Response, attempt: u32) -> Duration {
+    let asked = rsp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    asked.unwrap_or_else(|| Duration::from_secs(1 << attempt.min(4))).min(MAX_RETRY_WAIT)
+}
+
+/// Send, repeating when Graph says to try again later (throttled or busy).
+/// `make` builds the request afresh for each try.
+async fn send_with_retry(make: impl Fn() -> RequestBuilder) -> Result<Response> {
+    let mut attempt = 0;
+    loop {
+        let rsp = make().send().await.map_err(network_error)?;
+        let status = rsp.status();
+        let again = matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        );
+        attempt += 1;
+        if again && attempt < MAX_ATTEMPTS {
+            tokio::time::sleep(retry_wait(&rsp, attempt)).await;
+            continue;
+        }
+        if status.is_success() {
+            return Ok(rsp);
+        }
+        return Err(response_error(rsp).await);
+    }
+}
+
+impl GraphClient {
+    pub fn new(token: Arc<dyn TokenSource>, drives: DriveSet) -> Self {
+        Self::with_base(token, drives, GRAPH_BASE)
+    }
+
+    /// A client for another Graph endpoint (national clouds, tests).
+    pub fn with_base(token: Arc<dyn TokenSource>, drives: DriveSet, base: &str) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            token,
+            base: base.trim_end_matches('/').to_string(),
+            drives,
+            drive_ids: Mutex::new(HashMap::new()),
+            folder_ids: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// An authorised request to a Graph URL.
+    async fn call(&self, method: Method, url: &str, body: Option<serde_json::Value>) -> Result<Response> {
+        let token = self.token.token().await?;
+        send_with_retry(|| {
+            let rq = self.http.request(method.clone(), url).bearer_auth(&token);
+            match &body {
+                Some(b) => rq.json(b),
+                None => rq,
+            }
+        })
+        .await
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let rsp = self.call(Method::GET, url, None).await?;
+        rsp.json::<T>().await.map_err(|e| StorageError::other(format!("unexpected answer from Microsoft Graph: {e}")))
+    }
+
+    /// Look a site up by its address, e.g. `https://contoso.sharepoint.com/sites/Team`.
+    pub async fn resolve_site(&self, site_url: &str) -> Result<Site> {
+        let text = site_url.trim();
+        let with_scheme = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+        let url = url::Url::parse(&with_scheme)
+            .ok()
+            .filter(|u| u.host_str().is_some())
+            .ok_or_else(|| StorageError::other("site address is not a valid web address"))?;
+        let host = url.host_str().unwrap_or_default();
+        // The parsed path is already percent-encoded; decode it so it is encoded once.
+        let path = encode_path(&percent_decode(url.path()));
+        let target = if path.is_empty() {
+            format!("{}/sites/{host}?$select=id,displayName", self.base)
+        } else {
+            format!("{}/sites/{host}:/{path}?$select=id,displayName", self.base)
+        };
+        self.get_json(&target).await
+    }
+
+    /// Id of the drive shown as `name`.
+    async fn drive_id(&self, name: &str) -> Result<String> {
+        let known = |c: &Self| c.drive_ids.lock().expect("drive ids lock").get(name).cloned();
+        if let Some(id) = known(self) {
+            return Ok(id);
+        }
+        self.list_roots().await?;
+        known(self).ok_or_else(|| StorageError::new(ErrorKind::NotFound, format!("no drive named {name}")))
+    }
+
+    /// URL of an item by path, optionally one of its sub-resources
+    /// (`children`, `content`, `copy`, ...).
+    fn item_url(&self, drive_id: &str, path: &str, sub: &str) -> String {
+        let root = format!("{}/drives/{}/root", self.base, encode_segment(drive_id));
+        let path = encode_path(path);
+        match (path.is_empty(), sub.is_empty()) {
+            (true, true) => root,
+            (true, false) => format!("{root}/{sub}"),
+            (false, true) => format!("{root}:/{path}"),
+            (false, false) => format!("{root}:/{path}:/{sub}"),
+        }
+    }
+
+    async fn item(&self, drive_id: &str, path: &str) -> Result<Item> {
+        self.get_json(&format!("{}?$select={ITEM_FIELDS}", self.item_url(drive_id, path, ""))).await
+    }
+
+    fn forget_folders(&self) {
+        self.folder_ids.lock().expect("folder ids lock").clear();
+    }
+
+    /// Id of the folder at `path`, creating it (and its parents) if missing.
+    async fn ensure_folder(&self, drive_id: &str, path: &str) -> Result<String> {
+        let path = path.trim_matches('/');
+        let key = (drive_id.to_string(), path.to_string());
+        if let Some(id) = self.folder_ids.lock().expect("folder ids lock").get(&key) {
+            return Ok(id.clone());
+        }
+        let id = match self.item(drive_id, path).await {
+            Ok(item) => item.id,
+            Err(e) if e.kind() == ErrorKind::NotFound && !path.is_empty() => {
+                let (parent, name) = split_parent(path);
+                // Parents first; boxed because the future refers to itself.
+                Box::pin(self.ensure_folder(drive_id, parent)).await?;
+                match self.create_folder_item(drive_id, parent, name).await {
+                    Ok(item) => item.id,
+                    // Someone else just created it.
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => self.item(drive_id, path).await?.id,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        self.folder_ids.lock().expect("folder ids lock").insert(key, id.clone());
+        Ok(id)
+    }
+
+    async fn create_folder_item(&self, drive_id: &str, parent: &str, name: &str) -> Result<Item> {
+        let body = json!({ "name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail" });
+        let rsp = self.call(Method::POST, &self.item_url(drive_id, parent, "children"), Some(body)).await?;
+        rsp.json().await.map_err(|e| StorageError::other(format!("unexpected answer from Microsoft Graph: {e}")))
+    }
+
+    /// One request's worth of a folder's children, as files and sub-folders.
+    /// `page_url` continues an earlier request.
+    async fn children(&self, drive_id: &str, prefix: &str, page_url: Option<&str>, top: u32) -> Result<(Vec<Item>, Option<String>)> {
+        let url = match page_url {
+            Some(u) if u.starts_with(&self.base) => u.to_string(),
+            Some(_) => return Err(StorageError::other("listing marker does not belong to this account")),
+            None => format!(
+                "{}?$top={}&$select={ITEM_FIELDS}",
+                self.item_url(drive_id, prefix, "children"),
+                top.clamp(1, MAX_PAGE)
+            ),
+        };
+        let page: Collection<Item> = self.get_json(&url).await?;
+        Ok((page.value, page.next_link))
+    }
+
+    /// Wait for a copy Graph accepted to finish. The monitor URL carries its
+    /// own authorisation.
+    async fn wait_for_copy(&self, monitor: &str, what: &str) -> Result<()> {
+        let started = std::time::Instant::now();
+        loop {
+            let rsp = send_with_retry(|| self.http.get(monitor)).await?;
+            let status: CopyStatus = rsp.json().await.unwrap_or(CopyStatus { status: None, error: None });
+            match status.status.as_deref() {
+                // No status at all: the monitor has redirected to the finished item.
+                None | Some("completed") => return Ok(()),
+                Some("failed") => {
+                    let why = status.error.map(|e| e.message).filter(|m| !m.is_empty()).unwrap_or_else(|| "no reason given".into());
+                    return Err(StorageError::other(format!("copy of {what} failed: {why}")));
+                }
+                _ if started.elapsed() > COPY_TIMEOUT => return Err(StorageError::other(format!("copy of {what} timed out"))),
+                _ => tokio::time::sleep(COPY_POLL).await,
+            }
+        }
+    }
+
+    async fn upload_small(&self, drive_id: &str, name: &str, data: Vec<u8>, content_type: &str) -> Result<()> {
+        let url = format!("{}?@microsoft.graph.conflictBehavior=replace", self.item_url(drive_id, name, "content"));
+        let token = self.token.token().await?;
+        let data = Bytes::from(data);
+        send_with_retry(|| {
+            self.http.put(&url).bearer_auth(&token).header(header::CONTENT_TYPE, content_type).body(data.clone())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Send a file through an upload session, in order, one chunk at a time.
+    async fn upload_in_chunks(
+        &self,
+        upload_url: &str,
+        path: &Path,
+        size: u64,
+        progress: &ProgressFn,
+        cancel: &CancelToken,
+    ) -> std::result::Result<(), TransferError> {
+        let mut offset = 0u64;
+        while offset < size {
+            check(cancel)?;
+            let len = (size - offset).min(CHUNK_SIZE);
+            let data = Bytes::from(read_block_async(path.to_path_buf(), offset, len as usize).await?);
+            check(cancel)?;
+            let range = format!("bytes {offset}-{}/{size}", offset + len - 1);
+            // The upload URL carries its own authorisation.
+            send_with_retry(|| {
+                self.http
+                    .put(upload_url)
+                    .header(header::CONTENT_LENGTH, len)
+                    .header(header::CONTENT_RANGE, &range)
+                    .body(data.clone())
+            })
+            .await?;
+            progress(len);
+            offset += len;
+        }
+        Ok(())
+    }
+}
+
+fn entry(prefix: &str, item: &Item, is_directory: bool) -> BlobEntry {
+    BlobEntry {
+        name: format!("{prefix}{}", item.name),
+        size: if is_directory { 0 } else { item.size.unwrap_or(0) },
+        last_modified_ms: item.last_modified_date_time.as_deref().and_then(rfc3339_to_ms),
+        content_type: item.file.as_ref().and_then(|f| f.mime_type.clone()),
+        access_tier: None,
+        deleted: false,
+        remaining_retention_days: None,
+        is_directory,
+    }
+}
+
+#[async_trait]
+impl Storage for GraphClient {
+    async fn list_roots(&self) -> Result<Vec<String>> {
+        let mut url = match &self.drives {
+            DriveSet::Mine => format!("{}/me/drives?$select=id,name", self.base),
+            DriveSet::Site { site_id } => format!("{}/sites/{}/drives?$select=id,name", self.base, encode_segment(site_id)),
+        };
+        let mut ids: HashMap<String, String> = HashMap::new();
+        let mut names = Vec::new();
+        loop {
+            let page: Collection<Drive> = self.get_json(&url).await?;
+            for d in page.value {
+                let base_name = d.name.filter(|n| !n.is_empty()).unwrap_or_else(|| "Drive".to_string());
+                // Names are how drives are addressed here, so make each unique.
+                let mut name = base_name.clone();
+                let mut n = 2;
+                while ids.contains_key(&name) {
+                    name = format!("{base_name} ({n})");
+                    n += 1;
+                }
+                ids.insert(name.clone(), d.id);
+                names.push(name);
+            }
+            match page.next_link {
+                Some(next) if next.starts_with(&self.base) => url = next,
+                _ => break,
+            }
+        }
+        *self.drive_ids.lock().expect("drive ids lock") = ids;
+        Ok(names)
+    }
+
+    async fn create_root(&self, _name: &str) -> Result<()> {
+        Err(StorageError::other("drives and document libraries can't be created from this app"))
+    }
+
+    async fn delete_root(&self, _name: &str) -> Result<()> {
+        Err(StorageError::other("drives and document libraries can't be deleted from this app"))
+    }
+
+    async fn list_folder(
+        &self,
+        container: &str,
+        prefix: &str,
+        marker: Option<&str>,
+        max_results: u32,
+        _include_deleted: bool,
+    ) -> Result<ListPage> {
+        let drive = self.drive_id(container).await?;
+        let (items, next) = self.children(&drive, prefix, marker.filter(|m| !m.is_empty()), max_results).await?;
+        let mut page = ListPage { next_marker: next, ..ListPage::default() };
+        for item in &items {
+            if item.folder.is_some() {
+                page.folders.push(format!("{prefix}{}/", item.name));
+            } else {
+                page.blobs.push(entry(prefix, item, false));
+            }
+        }
+        Ok(page)
+    }
+
+    async fn list_flat_page(
+        &self,
+        container: &str,
+        prefix: &str,
+        _include_deleted: bool,
+        marker: Option<&str>,
+        max_results: Option<u32>,
+    ) -> Result<ListPage> {
+        let drive = self.drive_id(container).await?;
+        let first = marker.is_none();
+        let mut walk: Walk = match marker {
+            Some(m) => serde_json::from_str(m).map_err(|_| StorageError::other("listing marker is not valid"))?,
+            None => Walk { current: prefix.to_string(), next_link: None, pending: Vec::new() },
+        };
+        let listed = self.children(&drive, &walk.current, walk.next_link.as_deref(), max_results.unwrap_or(MAX_PAGE)).await;
+        let (items, next) = match listed {
+            Ok(page) => page,
+            // Nothing is under a folder that doesn't exist.
+            Err(e) if first && e.kind() == ErrorKind::NotFound => return Ok(ListPage::default()),
+            Err(e) => return Err(e),
+        };
+        let mut page = ListPage::default();
+        for item in &items {
+            let is_folder = item.folder.is_some();
+            page.blobs.push(entry(&walk.current, item, is_folder));
+            if is_folder {
+                walk.pending.push(format!("{}{}/", walk.current, item.name));
+            }
+        }
+        walk.next_link = next;
+        if walk.next_link.is_none() {
+            match walk.pending.pop() {
+                Some(folder) => walk.current = folder,
+                None => return Ok(page), // every folder listed
+            }
+        }
+        page.next_marker = Some(serde_json::to_string(&walk).expect("walk serialises"));
+        Ok(page)
+    }
+
+    async fn exists(&self, container: &str, name: &str) -> Result<bool> {
+        let drive = self.drive_id(container).await?;
+        match self.call(Method::GET, &format!("{}?$select=id", self.item_url(&drive, name, "")), None).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn properties(&self, container: &str, name: &str) -> Result<BlobProperties> {
+        let drive = self.drive_id(container).await?;
+        let item = self.item(&drive, name).await?;
+        Ok(BlobProperties {
+            name: name.to_string(),
+            url: item.web_url.clone().unwrap_or_default(),
+            size: item.size,
+            content_type: item.file.as_ref().and_then(|f| f.mime_type.clone()),
+            content_encoding: None,
+            content_language: None,
+            content_disposition: None,
+            cache_control: None,
+            content_md5: None,
+            etag: item.e_tag.clone(),
+            created_ms: item.created_date_time.as_deref().and_then(rfc3339_to_ms),
+            last_modified_ms: item.last_modified_date_time.as_deref().and_then(rfc3339_to_ms),
+            blob_type: None,
+            access_tier: None,
+            access_tier_inferred: None,
+            lease_state: None,
+            lease_status: None,
+            server_encrypted: None,
+            version_id: None,
+            metadata: Default::default(),
+        })
+    }
+
+    async fn delete_policy(&self) -> DeletePolicy {
+        DeletePolicy {
+            known: true,
+            soft_delete_enabled: false,
+            retention_days: None,
+            allow_permanent_delete: false,
+            recycle_bin: true,
+        }
+    }
+
+    async fn delete(&self, container: &str, name: &str) -> Result<()> {
+        let drive = self.drive_id(container).await?;
+        self.forget_folders();
+        self.call(Method::DELETE, &self.item_url(&drive, name, ""), None).await?;
+        Ok(())
+    }
+
+    async fn copy(&self, src_container: &str, from: &str, dest_container: &str, to: &str) -> Result<()> {
+        let src_drive = self.drive_id(src_container).await?;
+        let dest_drive = self.drive_id(dest_container).await?;
+        let (parent, name) = split_parent(to);
+        let url = format!("{}?@microsoft.graph.conflictBehavior=replace", self.item_url(&src_drive, from, "copy"));
+        let start = |parent_id: String| {
+            let body = json!({ "parentReference": { "driveId": dest_drive, "id": parent_id }, "name": name });
+            self.call(Method::POST, &url, Some(body))
+        };
+        let rsp = match start(self.ensure_folder(&dest_drive, parent).await?).await {
+            Ok(rsp) => rsp,
+            // A remembered folder id may be stale (deleted elsewhere): look again once.
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.forget_folders();
+                start(self.ensure_folder(&dest_drive, parent).await?).await?
+            }
+            Err(e) => return Err(e),
+        };
+        // Accepted: the copy runs on the service and is watched to its end.
+        match rsp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) {
+            Some(monitor) if rsp.status() == StatusCode::ACCEPTED => {
+                let monitor = monitor.to_string();
+                self.wait_for_copy(&monitor, from).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn has_real_folders(&self, _container: &str) -> Result<bool> {
+        Ok(true)
+    }
+
+    async fn rename_path(&self, container: &str, from: &str, to: &str, overwrite: bool) -> Result<()> {
+        let drive = self.drive_id(container).await?;
+        let (parent, name) = split_parent(to);
+        let parent_id = self.ensure_folder(&drive, parent).await?;
+        self.forget_folders();
+        let behaviour = if overwrite { "replace" } else { "fail" };
+        let url = format!("{}?@microsoft.graph.conflictBehavior={behaviour}", self.item_url(&drive, from, ""));
+        let body = json!({ "name": name, "parentReference": { "id": parent_id } });
+        self.call(Method::PATCH, &url, Some(body)).await?;
+        Ok(())
+    }
+
+    async fn create_directory(&self, container: &str, path: &str) -> Result<()> {
+        let drive = self.drive_id(container).await?;
+        let (parent, name) = split_parent(path);
+        self.create_folder_item(&drive, parent, name).await?;
+        Ok(())
+    }
+
+    async fn delete_directory(&self, container: &str, path: &str) -> Result<()> {
+        self.delete(container, path).await
+    }
+
+    async fn create_empty_file(&self, container: &str, name: &str) -> Result<()> {
+        let drive = self.drive_id(container).await?;
+        self.upload_small(&drive, name, Vec::new(), guess_content_type(Path::new(name))).await
+    }
+
+    async fn upload_file(
+        &self,
+        container: &str,
+        name: &str,
+        path: &Path,
+        progress: ProgressFn,
+        cancel: &CancelToken,
+    ) -> std::result::Result<u64, TransferError> {
+        check(cancel)?;
+        let size = tokio::fs::metadata(path).await.map_err(TransferError::io(path))?.len();
+        let drive = self.drive_id(container).await?;
+        // Folders on the way must exist before a file can be put in them.
+        self.ensure_folder(&drive, split_parent(name).0).await?;
+
+        if size <= SIMPLE_UPLOAD_MAX {
+            let data = read_block_async(path.to_path_buf(), 0, size as usize).await?;
+            check(cancel)?;
+            self.upload_small(&drive, name, data, guess_content_type(path)).await?;
+            progress(size);
+            return Ok(size);
+        }
+
+        let body = json!({ "item": { "@microsoft.graph.conflictBehavior": "replace" } });
+        let session: UploadSession = self
+            .call(Method::POST, &self.item_url(&drive, name, "createUploadSession"), Some(body))
+            .await?
+            .json()
+            .await
+            .map_err(|e| StorageError::other(format!("unexpected answer from Microsoft Graph: {e}")))?;
+        let result = self.upload_in_chunks(&session.upload_url, path, size, &progress, cancel).await;
+        if result.is_err() {
+            // Best effort: drop the unfinished upload.
+            let _ = self.http.delete(&session.upload_url).send().await;
+        }
+        result.map(|()| size)
+    }
+
+    async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
+        let drive = self.drive_id(container).await?;
+        // Graph answers with a redirect to a pre-authorised download address.
+        let rsp = self.call(Method::GET, &self.item_url(&drive, name, "content"), None).await?;
+        let chunks = rsp
+            .bytes_stream()
+            .map_err(|e| StorageError::other(format!("download interrupted: {e}")).with_source(e));
+        Ok(chunks.boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_encoded_per_segment() {
+        assert_eq!(encode_path("dir one/a#b%.txt"), "dir%20one/a%23b%25.txt");
+        assert_eq!(encode_path("/a//b/"), "a/b");
+        assert_eq!(encode_path("é"), "%C3%A9");
+        assert_eq!(percent_decode("/sites/Team%20A/%zz%"), "/sites/Team A/%zz%");
+        assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
+        assert_eq!(split_parent("a/b/"), ("a", "b"));
+        assert_eq!(split_parent("c.txt"), ("", "c.txt"));
+    }
+
+    #[test]
+    fn rfc3339_times() {
+        assert_eq!(rfc3339_to_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_to_ms("2024-01-02T03:04:05Z"), Some(1_704_164_645_000));
+        assert_eq!(rfc3339_to_ms("2024-01-02T03:04:05.1234567Z"), Some(1_704_164_645_123));
+        assert_eq!(rfc3339_to_ms("2024-02-29T23:59:59.5Z"), Some(1_709_251_199_500));
+        assert_eq!(rfc3339_to_ms("1969-12-31T23:59:59Z"), Some(-1000));
+        for bad in ["", "2024-01-02", "2024-13-02T03:04:05Z", "2024-01-02T03:04:05+01:00", "2024-01-02T03:04:05.Z"] {
+            assert_eq!(rfc3339_to_ms(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn chunk_size_is_a_multiple_of_320_kib() {
+        assert_eq!(CHUNK_SIZE % (320 * 1024), 0);
+    }
+}

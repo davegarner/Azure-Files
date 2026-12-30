@@ -2,7 +2,7 @@
 //! check the requests this app sends and how it reads the answers; they do
 //! not prove Graph itself behaves as mocked.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use azure_blob_core::{
@@ -10,8 +10,8 @@ use azure_blob_core::{
     backends::graph::{DriveSet, GraphClient, TokenSource, CHUNK_SIZE},
     listing::list_flat,
     ops::{self, OpError, PasteMode},
-    storage::{self, CancelToken},
-    transfers::download_blob,
+    storage::{self, CancelToken, LinkRequest},
+    transfers::{download_blob, download_version},
     ErrorKind, Storage,
 };
 use serde_json::json;
@@ -421,4 +421,72 @@ async fn download_follows_the_redirect_to_the_content() {
     let n = download_blob(&c, "Documents", "docs/a.txt", &dest, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
     assert_eq!((n, std::fs::read(&dest).unwrap()), (9, b"file body".to_vec()));
     let _ = std::fs::remove_file(dest);
+}
+
+#[tokio::test]
+async fn share_link_asks_for_a_view_link_and_reports_the_real_expiry() {
+    let (server, c) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/drives/d1/root:/dir%20a/f.txt:/createLink"))
+        .and(body_partial_json(json!({ "type": "view", "scope": "organization" })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "p", "roles": ["read"], "expirationDateTime": "2030-01-02T03:04:05Z",
+            "link": { "type": "view", "webUrl": "https://contoso.sharepoint.com/x" } })))
+        .mount(&server)
+        .await;
+    // An older link without an expiry comes back for the folder.
+    Mock::given(method("POST"))
+        .and(path("/drives/d1/root:/dir%20a:/createLink"))
+        .and(body_partial_json(json!({ "scope": "anonymous" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "p", "link": { "webUrl": "https://1drv.ms/y" } })))
+        .mount(&server)
+        .await;
+    let ask = |organization| LinkRequest { lifetime: Duration::from_secs(3600), organization };
+    let link = ops::share_link(&c, "Documents", "dir a/f.txt", &ask(true)).await.unwrap();
+    assert_eq!((link.url.as_str(), link.expires_ms), ("https://contoso.sharepoint.com/x", Some(1_893_553_445_000)));
+    let link = ops::share_link(&c, "Documents", "dir a/", &ask(false)).await.unwrap();
+    assert_eq!((link.url.as_str(), link.expires_ms), ("https://1drv.ms/y", None));
+
+    let sent: serde_json::Value = requests(&server, "POST").await[0].body_json().unwrap();
+    let expiry = sent["expirationDateTime"].as_str().unwrap();
+    assert!(expiry.len() == 20 && expiry.starts_with("20") && expiry.ends_with('Z'), "{expiry}");
+}
+
+#[tokio::test]
+async fn versions_are_listed_saved_and_restored() {
+    let (server, c) = setup().await;
+    let next = format!("{}/more", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/drives/d1/root:/f.txt:/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "@odata.nextLink": next, "value": [
+            { "id": "3.0", "size": 9, "lastModifiedDateTime": "2024-01-02T03:04:05Z", "lastModifiedBy": { "user": { "displayName": "Ann" } } },
+            { "id": "2.0", "size": 5, "lastModifiedDateTime": "2024-01-01T00:00:00Z" } ] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/more"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [{ "id": "1.0" }] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/d1/root:/f.txt:/versions/2.0/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"older"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/drives/d1/root:/f.txt:/versions/2.0/restoreVersion"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let v = c.list_versions("Documents", "f.txt").await.unwrap();
+    let seen: Vec<_> = v.iter().map(|v| (v.id.as_str(), v.current, v.size, v.modified_by.as_deref())).collect();
+    assert_eq!(seen, [("3.0", true, Some(9), Some("Ann")), ("2.0", false, Some(5), None), ("1.0", false, None, None)]);
+
+    let dest = temp_file(b"");
+    download_version(&c, "Documents", "f.txt", "2.0", &dest, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"older");
+    c.restore_version("Documents", "f.txt", "2.0").await.unwrap();
+    assert!(matches!(ops::set_tier(&c, "Documents", &["f.txt".into()], &[], "Cool").await, Err(OpError::Invalid(_))));
 }

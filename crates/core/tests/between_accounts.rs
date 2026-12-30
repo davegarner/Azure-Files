@@ -128,6 +128,7 @@ impl Storage for Mem {
             blob_type: None,
             access_tier: None,
             access_tier_inferred: None,
+            archive_status: None,
             lease_state: None,
             lease_status: None,
             server_encrypted: None,

@@ -7,15 +7,15 @@
 //! `S3_TEST_ENDPOINT` points the tests at another server (e.g. MinIO, with
 //! `S3_TEST_KEY` / `S3_TEST_SECRET`).
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use azure_blob_core::{
     accounts::new_account_id,
     listing::{existing_names_with, folder_stats},
     ops::{self, BulkAction, PasteMode},
     backends::s3::{S3Client, S3Config},
-    storage::CancelToken,
-    transfers::download_blob,
+    storage::{CancelToken, FileVersion, LinkRequest},
+    transfers::{download_blob, download_version},
     ErrorKind, Storage,
 };
 
@@ -249,4 +249,82 @@ async fn large_objects_copy_in_parts() {
     assert!(get(&c, &bucket, "copy of big.txt").await == data);
     assert_eq!(c.properties(&bucket, "copy of big.txt").await.unwrap().content_type.as_deref(), Some("text/plain"));
     remove_bucket(&c, &bucket).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn share_link_reads_the_file() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    put(&c, &bucket, "dir one/é & #1+%.txt", b"shared").await;
+    let link = |days: u64| LinkRequest { lifetime: Duration::from_secs(days * 86_400), organization: false };
+    let made = ops::share_link(&c, &bucket, "dir one/é & #1+%.txt", &link(7)).await.unwrap();
+    assert_eq!(reqwest::get(&made.url).await.unwrap().text().await.unwrap(), "shared");
+    // A browser sends no other headers, so only the host may be signed.
+    assert!(made.url.contains("X-Amz-SignedHeaders=host&"), "{}", made.url);
+    assert!(!made.url.contains("checksum"), "{}", made.url);
+    assert!(matches!(ops::share_link(&c, &bucket, "a", &link(8)).await, Err(ops::OpError::Invalid(_))));
+    remove_bucket(&c, &bucket).await;
+}
+
+/// A plain SDK client, for what the app doesn't do.
+fn sdk() -> aws_sdk_s3::Client {
+    use aws_sdk_s3::config::*;
+    let cfg = config();
+    aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(cfg.region))
+            .credentials_provider(Credentials::new(cfg.access_key_id, cfg.secret_access_key, None, None, "test"))
+            .endpoint_url(cfg.endpoint.unwrap())
+            .force_path_style(true)
+            .build(),
+    )
+}
+
+async fn set_versioning(bucket: &str, status: aws_sdk_s3::types::BucketVersioningStatus) {
+    let v = aws_sdk_s3::types::VersioningConfiguration::builder().status(status).build();
+    sdk().put_bucket_versioning().bucket(bucket).versioning_configuration(v).send().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn versions_are_listed_saved_and_restored() {
+    use aws_sdk_s3::types::BucketVersioningStatus::Enabled;
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    put(&c, &bucket, "a é.txt", b"plain").await;
+    let only = c.list_versions(&bucket, "a é.txt").await.unwrap();
+    assert_eq!((only.len(), only[0].current), (1, true), "no versioning: just the file");
+
+    // Overwriting would lose the content while versioning is off.
+    let e = c.restore_version(&bucket, "a é.txt", &only[0].id).await.unwrap_err();
+    assert!(e.to_string().contains("versioning is turned off"), "{e}");
+
+    set_versioning(&bucket, Enabled).await;
+    put(&c, &bucket, "a é.txt", b"second!").await;
+    put(&c, &bucket, "a é.txt.bak", b"another file").await;
+    let sizes = |v: &[FileVersion]| v.iter().map(|v| (v.current, v.size.unwrap())).collect::<Vec<_>>();
+    let versions = c.list_versions(&bucket, "a é.txt").await.unwrap();
+    assert_eq!(sizes(&versions), [(true, 7), (false, 5)]);
+
+    let dest = std::env::temp_dir().join(format!("abc-s3-version-{}", new_account_id()));
+    let old = &versions[1].id;
+    download_version(&c, &bucket, "a é.txt", old, &dest, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"plain");
+    std::fs::remove_file(&dest).unwrap();
+
+    c.restore_version(&bucket, "a é.txt", old).await.unwrap();
+    assert_eq!(get(&c, &bucket, "a é.txt").await, b"plain");
+    let after = c.list_versions(&bucket, "a é.txt").await.unwrap();
+    assert_eq!(sizes(&after), [(true, 5), (false, 7), (false, 5)], "nothing is lost");
+
+    // The storage class comes back too. (Not tested: suspended versioning,
+    // which this server handles unlike S3.)
+    let ia = aws_sdk_s3::types::StorageClass::StandardIa;
+    sdk().put_object().bucket(&bucket).key("ia").storage_class(ia).body(b"ia".to_vec().into()).send().await.unwrap();
+    put(&c, &bucket, "ia", b"plain").await;
+    let old = c.list_versions(&bucket, "ia").await.unwrap()[1].clone();
+    c.restore_version(&bucket, "ia", &old.id).await.unwrap();
+    assert_eq!(c.properties(&bucket, "ia").await.unwrap().access_tier.as_deref(), Some("STANDARD_IA"));
 }

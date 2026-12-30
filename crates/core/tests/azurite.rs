@@ -5,14 +5,14 @@
 //! cargo test -p azure-blob-core --test azurite -- --ignored --test-threads=1
 //! ```
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use azure_blob_core::{
     accounts::new_account_id,
     client_from_conn_string,
-    ops::{self, BulkAction},
-    storage::CancelToken,
-    transfers::download_blob,
+    ops::{self, BulkAction, OpError},
+    storage::{CancelToken, LinkRequest},
+    transfers::{download_blob, download_version, read_start},
     AccountClient, ConnectionString, Storage,
 };
 
@@ -144,4 +144,87 @@ async fn existing_names_matches_head_per_name() {
         .await
         .unwrap();
     assert!(none.is_empty(), "folder that doesn't exist");
+}
+
+fn link_for(secs: u64) -> LinkRequest {
+    LinkRequest { lifetime: Duration::from_secs(secs), organization: false }
+}
+
+#[tokio::test]
+#[ignore]
+async fn share_link_reads_one_file_until_it_expires() {
+    let c = client();
+    let container = fresh_container(&c).await;
+    let name = "dir one/é & #1+%.txt";
+    put(&c, &container, name, b"shared").await;
+    put(&c, &container, "other.txt", b"private").await;
+
+    let link = ops::share_link(&c, &container, name, &link_for(3600)).await.unwrap();
+    let rsp = reqwest::get(&link.url).await.unwrap();
+    assert_eq!(rsp.status(), 200, "{}", rsp.text().await.unwrap());
+    assert_eq!(reqwest::get(&link.url).await.unwrap().text().await.unwrap(), "shared");
+
+    // Only that file, and only to read.
+    let mut other = url::Url::parse(&link.url).unwrap();
+    other.set_path(&format!("/devstoreaccount1/{container}/other.txt"));
+    assert_eq!(reqwest::get(other).await.unwrap().status(), 403);
+    assert_eq!(reqwest::Client::new().delete(&link.url).send().await.unwrap().status(), 403);
+
+    let short = ops::share_link(&c, &container, name, &link_for(2)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(reqwest::get(&short.url).await.unwrap().status(), 403);
+
+    assert!(matches!(ops::share_link(&c, &container, "dir one/", &link_for(60)).await, Err(OpError::Invalid(_))));
+    c.delete_root(&container).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn tier_is_set_on_files_and_whole_folders() {
+    let c = client();
+    let container = fresh_container(&c).await;
+    for name in ["a.txt", "dir/b.txt", "dir/deep/c.txt", "kept.txt"] {
+        put(&c, &container, name, b"x").await;
+    }
+    let r = ops::set_tier(&c, &container, &["a.txt".into()], &["dir/".into()], "Cool").await.unwrap();
+    assert_eq!((r.succeeded, r.failed.len()), (3, 0), "{:?}", r.failed);
+    for name in ["a.txt", "dir/b.txt", "dir/deep/c.txt"] {
+        assert_eq!(c.properties(&container, name).await.unwrap().access_tier.as_deref(), Some("Cool"), "{name}");
+    }
+    assert_eq!(c.properties(&container, "kept.txt").await.unwrap().access_tier.as_deref(), Some("Hot"));
+    assert!(matches!(ops::set_tier(&c, &container, &["a.txt".into()], &[], "Tepid").await, Err(OpError::Invalid(_))));
+    c.delete_root(&container).await.unwrap();
+}
+
+/// The emulator has snapshots but no versioning, so the content replaced by
+/// a restore must be kept as a snapshot.
+#[tokio::test]
+#[ignore]
+async fn earlier_content_is_listed_saved_and_restored_without_loss() {
+    let c = client();
+    let container = fresh_container(&c).await;
+    put(&c, &container, "a.txt", b"first").await;
+    let blob = c.service.blob_container_client(&container).blob_client("a.txt");
+    blob.create_snapshot(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    put(&c, &container, "a.txt", b"second!").await;
+    put(&c, &container, "a.txt.bak", b"another file").await;
+
+    let versions = c.list_versions(&container, "a.txt").await.unwrap();
+    let seen: Vec<_> = versions.iter().map(|v| (v.current, v.snapshot, v.size)).collect();
+    assert_eq!(seen, [(true, false, Some(7)), (false, true, Some(5))]);
+
+    let dest = std::env::temp_dir().join(format!("abc-version-{}", new_account_id()));
+    let old = &versions[1].id;
+    download_version(&c, &container, "a.txt", old, &dest, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+    std::fs::remove_file(&dest).unwrap();
+
+    c.restore_version(&container, "a.txt", old).await.unwrap();
+    assert_eq!(read_start(&c, &container, "a.txt", 100).await.unwrap(), b"first");
+    let after = c.list_versions(&container, "a.txt").await.unwrap();
+    assert_eq!(after.iter().map(|v| v.size).collect::<Vec<_>>(), [Some(5), Some(7), Some(5)], "the replaced content is kept");
+    assert!(c.restore_version(&container, "a.txt", &after[0].id).await.is_err(), "the current one can't be restored");
+    c.delete(&container, "a.txt").await.unwrap();
+    c.delete_root(&container).await.unwrap();
 }

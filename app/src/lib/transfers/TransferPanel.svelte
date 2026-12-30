@@ -101,6 +101,7 @@
   function route(t: TransferInfo) {
     const remote = `${t.container}/${t.blobName}`;
     if (t.source) return `${t.source.container}/${t.source.blobName} → ${remote}`;
+    if (t.version) return `${remote} (earlier version) → ${t.localPath}`;
     return t.kind === "upload" ? `${t.localPath} → ${remote}` : `${remote} → ${t.localPath}`;
   }
   function pct(t: TransferInfo) {

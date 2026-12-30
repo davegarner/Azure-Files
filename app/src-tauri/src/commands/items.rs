@@ -1,9 +1,12 @@
 //! Tauri commands that change files, folders and containers: delete, restore,
-//! permanent delete, rename, paste, create.
+//! permanent delete, rename, paste, create, share, tiers, versions.
+
+use std::time::Duration;
 
 use azure_blob_core::{
     accounts::AccountService,
     ops::{self, BulkAction, BulkResult},
+    storage::{LinkRequest, ShareLink},
 };
 use serde::Deserialize;
 use tauri::State;
@@ -61,6 +64,50 @@ pub async fn bulk_action(
         ops::bulk(&*client, &container, names, action).await
     };
     bulk_outcome(result)
+}
+
+// ---------- share / tiers / versions ----------
+
+/// A link others can read `name` with (a folder if it ends in "/").
+#[tauri::command]
+pub async fn share_link(
+    accounts: State<'_, AccountService>,
+    account_id: String,
+    container: String,
+    name: String,
+    lifetime_secs: u64,
+    organization: bool,
+) -> Result<ShareLink, CommandError> {
+    let client = accounts.client(&account_id).await?;
+    let request = LinkRequest { lifetime: Duration::from_secs(lifetime_secs), organization };
+    Ok(ops::share_link(&*client, &container, &name, &request).await?)
+}
+
+/// Move `blobs` and everything under `folders` to another access tier.
+#[tauri::command]
+pub async fn set_tier(
+    accounts: State<'_, AccountService>,
+    account_id: String,
+    container: String,
+    blobs: Vec<String>,
+    folders: Vec<String>,
+    tier: String,
+) -> Result<BulkResult, CommandError> {
+    let client = accounts.client(&account_id).await?;
+    bulk_outcome(ops::set_tier(&*client, &container, &blobs, &folders, &tier).await?)
+}
+
+/// Make an earlier version the current one; what is current is kept.
+#[tauri::command]
+pub async fn restore_version(
+    accounts: State<'_, AccountService>,
+    account_id: String,
+    container: String,
+    name: String,
+    version: String,
+) -> Result<(), CommandError> {
+    let client = accounts.client(&account_id).await?;
+    Ok(client.restore_version(&container, &name, &version).await?)
 }
 
 // ---------- rename / folders / containers ----------

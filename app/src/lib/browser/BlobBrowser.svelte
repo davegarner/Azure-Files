@@ -22,11 +22,14 @@
   import type { Item } from "./listing.svelte";
   import { backgroundMenu, selectionMenu } from "./menu";
   import PropertiesDialog from "./PropertiesDialog.svelte";
+  import ShareDialog from "./ShareDialog.svelte";
+  import TierDialog from "./TierDialog.svelte";
+  import VersionsDialog from "./VersionsDialog.svelte";
 
   const props: BrowserProps = $props();
   // The object is live: the browser reads each prop when it needs it.
   const browser = untrack(() => new Browser(props));
-  const { status, listing, selection, search, conflicts, edit, fileDrag, rowDrag } = browser;
+  const { status, listing, selection, search, conflicts, edit, extras, fileDrag, rowDrag } = browser;
   const menu = new ContextMenu();
   let table = $state<ReturnType<typeof FileTable> | null>(null);
   let findBar = $state<ReturnType<typeof FindBar> | null>(null);
@@ -76,6 +79,7 @@
     });
   });
   $effect(() => edit.loadPolicy(accountKey));
+  $effect(() => extras.load(accountKey));
 
   onMount(() => browser.connect());
   onDestroy(() => {
@@ -211,6 +215,17 @@
 
 {#if edit.propertiesTarget}
   <PropertiesDialog accountId={props.accountId} container={props.container} target={edit.propertiesTarget} onclose={() => (edit.propertiesOf = null)} />
+{/if}
+
+{#if extras.sharing && extras.features?.shareLinks}
+  <ShareDialog accountId={props.accountId} container={props.container} name={extras.sharing} rules={extras.features.shareLinks}
+    explain={extras.explain} onclose={extras.close} />
+{:else if extras.versionsOf}
+  <VersionsDialog accountId={props.accountId} container={props.container} name={extras.versionsOf} explain={extras.explain}
+    onclose={extras.close} />
+{:else if extras.choosingTier && extras.features}
+  <TierDialog tiers={extras.features.tiers} files={selection.liveBlobs.length} folders={selection.folders.size}
+    current={extras.currentTier} onconfirm={extras.setTier} onclose={extras.close} />
 {/if}
 
 {#if conflicts.current}

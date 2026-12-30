@@ -65,6 +65,8 @@ struct BlobXml {
     snapshot: Option<String>,
     #[serde(rename = "VersionId", default)]
     version_id: Option<String>,
+    #[serde(rename = "IsCurrentVersion", default)]
+    is_current_version: Option<bool>,
     #[serde(rename = "Properties")]
     properties: PropertiesXml,
     #[serde(rename = "Metadata", default)]
@@ -112,6 +114,8 @@ pub(crate) struct RawBlob {
     pub entry: BlobEntry,
     pub snapshot: Option<String>,
     pub version_id: Option<String>,
+    /// The version a plain read returns (versioned accounts only).
+    pub is_current_version: bool,
 }
 
 pub(crate) struct RawPage {
@@ -146,6 +150,7 @@ fn parse_raw(xml: &str) -> Result<RawPage, quick_xml::DeError> {
                     },
                     snapshot: non_empty(b.snapshot),
                     version_id: non_empty(b.version_id),
+                    is_current_version: b.is_current_version.unwrap_or(false),
                 })
             }
         }
@@ -222,11 +227,13 @@ pub async fn flat_page(
         .map_err(parse_error)
 }
 
-/// Every snapshot and version (deleted or not) of exactly `blob_name`.
+/// Everything stored under exactly `blob_name`; `include` says what besides
+/// the live blob (the List Blobs parameter, e.g. `snapshots,versions`).
 pub(crate) async fn list_snapshots_and_versions(
     client: &AccountClient,
     container: &str,
     blob_name: &str,
+    include: &str,
 ) -> azure_core::Result<Vec<RawBlob>> {
     let mut out = Vec::new();
     let mut marker: Option<String> = None;
@@ -235,7 +242,7 @@ pub(crate) async fn list_snapshots_and_versions(
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("restype", "container").append_pair("comp", "list");
-            q.append_pair("include", "deleted,snapshots,versions");
+            q.append_pair("include", include);
             q.append_pair("prefix", blob_name);
             if let Some(m) = &marker {
                 q.append_pair("marker", m);

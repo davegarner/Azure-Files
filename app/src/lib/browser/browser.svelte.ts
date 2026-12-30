@@ -5,6 +5,7 @@ import { visited } from "$lib/shared/places.svelte";
 import { Conflicts } from "./conflicts.svelte";
 import { Copy } from "./copy.svelte";
 import { Edit } from "./edit.svelte";
+import { Extras } from "./extras.svelte";
 import { FileDrag } from "./fileDrag.svelte";
 import { Listing } from "./listing.svelte";
 import { Open } from "./open";
@@ -48,6 +49,7 @@ export class Browser {
   readonly search: Search;
   readonly conflicts = new Conflicts();
   readonly edit: Edit;
+  readonly extras: Extras;
   readonly copy: Copy;
   readonly transfer: Transfer;
   readonly open: Open;
@@ -70,6 +72,7 @@ export class Browser {
     this.search = new Search(props, status, listing);
     const selection = (this.selection = new Selection(listing));
     this.edit = new Edit(props, status, listing, selection, this.conflicts);
+    this.extras = new Extras(props, status, selection);
     const copy = (this.copy = new Copy(props, status, listing, selection, this.conflicts));
     const transfer = (this.transfer = new Transfer(props, status, listing, selection, this.conflicts));
     this.open = new Open(props, status, listing, selection);

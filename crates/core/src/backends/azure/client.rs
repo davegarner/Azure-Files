@@ -19,6 +19,7 @@ use azure_storage_blob::{
 };
 use futures::TryStreamExt;
 
+use super::sas::LinkSigner;
 use crate::{auth::shared_key::SharedKeyPolicy, ConnectionString};
 
 const STORAGE_SCOPE_DEFAULT: &str = "https://storage.azure.com/.default";
@@ -33,10 +34,16 @@ pub struct AccountClient {
     endpoint: Url,
     /// Hierarchical namespace (ADLS Gen2), detected on first use.
     hns: tokio::sync::OnceCell<bool>,
+    pub(super) signer: LinkSigner,
 }
 
 impl AccountClient {
-    fn new(endpoint: Url, auth_policy: Option<Arc<dyn Policy>>, credential: Option<Arc<dyn TokenCredential>>) -> azure_core::Result<Self> {
+    fn new(
+        endpoint: Url,
+        auth_policy: Option<Arc<dyn Policy>>,
+        credential: Option<Arc<dyn TokenCredential>>,
+        signer: LinkSigner,
+    ) -> azure_core::Result<Self> {
         let sdk_options = auth_policy.as_ref().map(|p| BlobServiceClientOptions {
             client_options: ClientOptions { per_try_policies: vec![p.clone()], ..Default::default() },
             ..Default::default()
@@ -56,14 +63,17 @@ impl AccountClient {
             per_try,
             None,
         );
-        Ok(Self { service, pipeline, endpoint, hns: tokio::sync::OnceCell::new() })
+        Ok(Self { service, pipeline, endpoint, hns: tokio::sync::OnceCell::new(), signer })
     }
 
     /// Send a REST request the SDK has no call for, through the account's own
-    /// pipeline (same auth as the SDK client) at [`SERVICE_VERSION`]. Any
+    /// pipeline (same auth as the SDK client) at [`SERVICE_VERSION`], unless
+    /// the request names another version. Any
     /// status not in `success` is an error.
     pub(crate) async fn send_raw(&self, request: &mut Request, success: &'static [u16]) -> azure_core::Result<RawResponse> {
-        request.insert_header("x-ms-version", SERVICE_VERSION);
+        if !request.headers().iter().any(|(name, _)| name.as_str() == "x-ms-version") {
+            request.insert_header("x-ms-version", SERVICE_VERSION);
+        }
         let options =
             PipelineSendOptions { check_success: CheckSuccessOptions { success_codes: success }, ..Default::default() };
         self.pipeline.send(&Context::new(), request, Some(options)).await
@@ -114,19 +124,21 @@ pub fn client_from_conn_string(cs: &ConnectionString) -> azure_core::Result<Acco
         let policy = SharedKeyPolicy::new(cs.account_name.clone(), key).map_err(|e| {
             azure_core::Error::with_message(ErrorKind::Credential, format!("account key is not valid base64: {e}"))
         })?;
-        return AccountClient::new(cs.blob_endpoint.clone(), Some(policy.into_policy()), None);
+        return AccountClient::new(cs.blob_endpoint.clone(), Some(policy.clone().into_policy()), None, LinkSigner::AccountKey(policy));
     }
     if let Some(sas) = &cs.sas {
         let mut url = cs.blob_endpoint.clone();
         url.set_query(Some(sas));
-        return AccountClient::new(url, None, None);
+        return AccountClient::new(url, None, None, LinkSigner::None);
     }
     Err(azure_core::Error::with_message(ErrorKind::Credential, "connection string has no credential"))
 }
 
 /// Client for an Entra-authenticated account, e.g. `https://acct.blob.core.windows.net/`.
 pub fn client_from_entra(blob_endpoint: Url, credential: Arc<dyn TokenCredential>) -> azure_core::Result<AccountClient> {
-    AccountClient::new(blob_endpoint, None, Some(credential))
+    // `https://acct.blob…`: the account is the first label of the host.
+    let account = blob_endpoint.host_str().and_then(|h| h.split('.').next()).unwrap_or_default().to_string();
+    AccountClient::new(blob_endpoint, None, Some(credential), LinkSigner::Delegation { account })
 }
 
 /// All container names in the account (follows paging).

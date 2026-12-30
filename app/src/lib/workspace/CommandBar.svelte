@@ -47,6 +47,7 @@
     { id: "open", label: "Open", tip: "Open", keys: { mac: "⌘O", win: "Enter" },
       icon: ["M14 4h6v6", "M20 4l-9 9", "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"] },
     { id: "rename", label: "Rename", tip: "Rename", keys: { mac: "Return", win: "F2" }, icon: ["M4 20h4L19 9l-4-4L4 16z", "M13.5 6.5l4 4"] },
+    { id: "share", label: "Share", tip: "Share a link", icon: [circle(6, 12, 2.5), circle(17, 6, 2.5), circle(17, 18, 2.5), "M8.2 10.8l6.6-3.6", "M8.2 13.2l6.6 3.6"] },
     { id: "properties", label: "Info", tip: "Properties", keys: { mac: "⌘I", win: "Alt+Enter" }, icon: [circle(12, 12, 9), "M12 11v5", "M12 8h.01"] },
   ];
   const DELETE: Button[] = [

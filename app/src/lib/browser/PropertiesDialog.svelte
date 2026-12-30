@@ -64,6 +64,7 @@
       ["Modified", fmtDate(p.lastModifiedMs)],
       ["Blob type", p.blobType ?? ""],
       ["Access tier", p.accessTier ? `${p.accessTier}${p.accessTierInferred ? " (inferred)" : ""}` : ""],
+      ["Leaving Archive", p.archiveStatus ? "Yes, Azure is still bringing it back" : ""],
       ["ETag", p.etag ?? ""],
       ["Content-MD5", p.contentMd5 ?? ""],
       ["Content encoding", p.contentEncoding ?? ""],

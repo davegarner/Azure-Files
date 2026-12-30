@@ -40,6 +40,9 @@ storage the way you would in Finder or Explorer. It works with:
 - Work in up to four panes at once, each showing its own account and folder
 - Open a file in its usual app, then upload your changes when you save
 - Drag files in from Finder or Explorer, and out again
+- Share a file with a read-only link that expires
+- See, save and restore earlier versions of a file, where the storage keeps them
+- Move Azure files between the Hot, Cool, Cold and Archive tiers
 - Restore deleted files where Azure soft delete is turned on
 - See folder sizes, file counts and file properties
 
@@ -124,7 +127,8 @@ is not enough.
 
 For full use, the key needs `s3:ListAllMyBuckets` (unless you name a bucket),
 `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject`. Creating
-and deleting buckets needs `s3:CreateBucket` and `s3:DeleteBucket`.
+and deleting buckets needs `s3:CreateBucket` and `s3:DeleteBucket`. Earlier versions
+need `s3:ListBucketVersions`, `s3:GetObjectVersion` and `s3:GetBucketVersioning`.
 
 ### OneDrive and SharePoint Online
 
@@ -203,13 +207,36 @@ and the transfer says why.
 Blob Client asks whether to upload the change, and checks whether the stored file
 has changed in the meantime.
 
+**Share a link.** Select a file and choose **Share**. The link lets people view and
+download the file, not change it.
+
+| Storage | Who can use the link | Lasts up to |
+|---|---|---|
+| Azure, added with an account key | Anyone who has it | 90 days |
+| Azure, signed in with Entra ID | Anyone who has it | 7 days |
+| Azure, added with a SAS | Links can't be made | – |
+| Amazon S3 | Anyone who has it | 7 days |
+| OneDrive, SharePoint (folders too) | Anyone who has it, or only your organization | 90 days |
+
+Treat a link like a password: whoever has it can use it until it expires, and the
+app keeps no list of the links you made.
+
+**Earlier versions.** Right-click a file and choose **Version History** to save a copy
+of an earlier version or restore it. Restoring keeps the current contents as a
+version too. The storage must be keeping versions: Azure needs blob versioning or
+snapshots, and an S3 bucket needs versioning turned on.
+
+**Access tiers (Azure).** Right-click files or folders and choose **Change Access
+Tier**. Files in Archive can't be opened until you move them to another tier, which
+can take up to 15 hours. Azure may charge for moving files between tiers.
+
 **Delete and restore.** What happens depends on the storage:
 
 | Storage | Deleted items |
 |---|---|
 | Azure, soft delete on | Tick **Show deleted** to restore them until the retention period ends |
 | Azure, soft delete off | Gone permanently |
-| Amazon S3 | Treated as permanent; the app can't restore earlier versions |
+| Amazon S3 | Treated as permanent; the app can't bring back a deleted file |
 | OneDrive, SharePoint | Go to the recycle bin; restore them on the web |
 
 The app tells you which applies before it deletes anything.
@@ -256,6 +283,7 @@ system tray. To stop it, choose **Quit** from that icon's menu.
   may stay behind after a move.
 - A filter or sort covers the first 10,000 items of a folder by itself. Choose
   **Load more** for the rest. A search shows up to 2,000 files.
+- Restoring an earlier version in Azure puts the file in the account's default tier.
 - Drives and document libraries can't be created or deleted from the app.
 - OneDrive and SharePoint support has only been tested against a simulated service.
 - Amazon S3 support has only been tested against a local S3-compatible server.
@@ -273,6 +301,7 @@ If you try one of the less-tested services, please
 | Azure sign-in works, but access is refused | Check that you have a **Storage Blob Data** role. New role assignments can take several minutes to apply |
 | Sign-in reports a redirect URI mismatch | Add `http://localhost` under **Mobile and desktop applications**, not **Web** |
 | Sign-in says admin approval is required | Ask your Entra administrator to approve the permissions |
+| Azure won't make a share link with your sign-in | Ask for a **Storage Blob Data** role, or **Storage Blob Delegator**, on the whole storage account |
 | S3 can't list buckets | Enter the bucket name when you add the account |
 | **Show deleted** shows no deleted files | Check that blob soft delete is turned on for the storage account |
 | The app seems to be closed but is still running | Look for its icon in the menu bar or system tray |

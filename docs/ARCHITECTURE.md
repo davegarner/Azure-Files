@@ -98,6 +98,7 @@ connects them; each part is given only the parts it uses.
 | `status` | error, notice, busy flags; sends sign-in errors to the pane |
 | `listing` | folder shown, paging, filter, sort, totals; drops out-of-date responses |
 | `search` | search below a folder; its results replace the rows of `listing` |
+| `extras` | what only some accounts can do: share links, access tiers, earlier versions |
 | `selection` | selected rows, ranges, what the selection allows |
 | `conflicts` | the Overwrite / Skip question |
 | `edit` | rename, new folder, delete, restore, purge, Properties |

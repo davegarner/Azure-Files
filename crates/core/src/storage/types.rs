@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use serde::Serialize;
@@ -59,6 +60,7 @@ pub struct DeletePolicy {
     pub recycle_bin: bool,
 }
 
+/// What a permanent delete removed.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PurgeOutcome {
@@ -68,7 +70,6 @@ pub struct PurgeOutcome {
     pub base_still_soft_deleted: bool,
 }
 
-/// What a permanent delete removed.
 /// What the Properties dialog shows for one blob. Backends fill in what
 /// they have.
 #[derive(Debug, Clone, Serialize)]
@@ -91,11 +92,74 @@ pub struct BlobProperties {
     pub blob_type: Option<String>,
     pub access_tier: Option<String>,
     pub access_tier_inferred: Option<bool>,
+    /// Set while an archived file is on its way back to another tier.
+    pub archive_status: Option<String>,
     pub lease_state: Option<String>,
     pub lease_status: Option<String>,
     pub server_encrypted: Option<bool>,
     pub version_id: Option<String>,
     pub metadata: BTreeMap<String, String>,
+}
+
+/// Abilities only some accounts have, so the app offers what will work.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Features {
+    /// `None`: no share links; `no_links_reason` may say why.
+    pub share_links: Option<LinkRules>,
+    pub no_links_reason: Option<String>,
+    /// Access tiers a file can be moved to; empty when it can't.
+    pub tiers: Vec<String>,
+    /// Earlier versions of a file can be listed, saved and restored (where
+    /// the service keeps any).
+    pub versions: bool,
+}
+
+/// What share links an account can make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRules {
+    /// Longest life of a link; `None` = no limit.
+    pub max_days: Option<u32>,
+    /// Folders can be shared too, not only files.
+    pub folders: bool,
+    /// Links can be limited to signed-in people of the same organisation.
+    pub organization: bool,
+    /// How a link can be ended before it expires, for the user to read.
+    pub cancel_hint: String,
+}
+
+/// A link to make. It only ever lets people read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkRequest {
+    pub lifetime: Duration,
+    /// Only people signed in to the same organisation, not anyone with it.
+    pub organization: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareLink {
+    pub url: String,
+    /// When it really ends, which may differ from what was asked;
+    /// `None` = never.
+    pub expires_ms: Option<i64>,
+}
+
+/// One kept version of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileVersion {
+    /// Means something only to the backend it came from.
+    pub id: String,
+    /// The file as it is now.
+    pub current: bool,
+    /// An Azure snapshot: taken on purpose rather than kept by the service.
+    pub snapshot: bool,
+    pub last_modified_ms: Option<i64>,
+    pub size: Option<u64>,
+    pub access_tier: Option<String>,
+    pub modified_by: Option<String>,
 }
 
 /// Called with the number of bytes just transferred (a delta).

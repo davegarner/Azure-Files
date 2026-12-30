@@ -17,7 +17,7 @@ use azure_blob_core::{
     storage::{CancelToken, ProgressFn, TransferError},
     transfers::{
         between::{copy_between, Side},
-        download_blob,
+        download_blob, download_version,
         plan::TransferItem,
     },
 };
@@ -72,6 +72,8 @@ pub struct TransferInfo {
     blob_name: String,
     /// Empty for copies.
     local_path: String,
+    /// Set when an earlier version is downloaded.
+    version: Option<String>,
     /// Set for copies.
     source: Option<CopySource>,
     total: u64,
@@ -144,6 +146,18 @@ impl TransferManager {
         announce_and_spawn(app, info)
     }
 
+    /// Queue a download of an earlier version of a file; returns its id.
+    pub fn enqueue_version(&self, app: &AppHandle, account_id: &str, container: &str, item: &TransferItem, version: String) -> u64 {
+        let info = {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            let id = self.insert_job(&mut jobs, Kind::Download, account_id, container, item, None).id;
+            let info = &mut jobs.get_mut(&id).expect("just inserted").info;
+            info.version = Some(version);
+            info.clone()
+        };
+        announce_and_spawn(app, info)
+    }
+
     /// Queue an upload of a local file (used to save an opened file back).
     pub fn queue_upload(&self, app: &AppHandle, blob: &BlobRef, local_path: &str, size: u64) {
         let item = TransferItem { blob_name: blob.blob_name.clone(), local_path: local_path.to_string(), size, exists: true };
@@ -189,6 +203,7 @@ impl TransferManager {
             container: container.to_string(),
             blob_name: item.blob_name.clone(),
             local_path: item.local_path.clone(),
+            version: None,
             source: None,
             total: item.size,
             done: 0,
@@ -255,7 +270,7 @@ impl TransferManager {
 
 fn join_download(jobs: &mut Jobs, local: &str, follow_up: Option<&FollowUp>) -> bool {
     let active = jobs.values_mut().find(|j| {
-        j.info.kind == Kind::Download && j.info.local_path == local && matches!(j.info.status, Status::Queued | Status::Running)
+        j.info.kind == Kind::Download && j.info.version.is_none() && j.info.local_path == local && matches!(j.info.status, Status::Queued | Status::Running)
     });
     let Some(job) = active else { return false };
     if let Some(f) = follow_up {
@@ -352,9 +367,11 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
         let local = PathBuf::from(&info.local_path);
         let r = match info.kind {
             Kind::Upload => client.upload_file(&info.container, &info.blob_name, &local, progress, &cancel).await.map(|n| (n, None)),
-            Kind::Download => {
-                download_blob(&*client, &info.container, &info.blob_name, &local, progress, &cancel).await.map(|n| (n, None))
+            Kind::Download => match &info.version {
+                Some(v) => download_version(&*client, &info.container, &info.blob_name, v, &local, progress, &cancel).await,
+                None => download_blob(&*client, &info.container, &info.blob_name, &local, progress, &cancel).await,
             }
+            .map(|n| (n, None)),
             Kind::Copy => {
                 let source = info.source.as_ref().ok_or_else(|| Stopped::Failed("copy without a source".into()))?;
                 let from = accounts.client(&source.account_id).await.map_err(|e| Stopped::Failed(e.to_string()))?;

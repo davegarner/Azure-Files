@@ -63,6 +63,23 @@ pub fn start_transfers(
     items.iter().map(|item| mgr.enqueue(&app, kind, &account_id, &container, item)).collect()
 }
 
+/// Queue a download of an earlier version of a file; returns its id.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn save_version(
+    app: AppHandle,
+    mgr: State<'_, TransferManager>,
+    account_id: String,
+    container: String,
+    name: String,
+    version: String,
+    size: u64,
+    local_path: String,
+) -> u64 {
+    let item = TransferItem { blob_name: name, local_path, size, exists: false };
+    mgr.enqueue_version(&app, &account_id, &container, &item, version)
+}
+
 #[tauri::command]
 pub fn cancel_transfer(app: AppHandle, mgr: State<'_, TransferManager>, id: u64) {
     mgr.cancel(&app, id);

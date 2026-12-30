@@ -24,6 +24,7 @@ pub mod ops;
 pub mod search;
 pub mod secrets;
 pub mod storage;
+mod time;
 pub mod transfers;
 
 pub use auth::conn_string::{ConnStringError, ConnectionString};

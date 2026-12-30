@@ -35,7 +35,7 @@ function deletedCommands({ status, selection, edit }: Browser): Commands {
   };
 }
 
-function liveCommands({ status, listing, selection, edit, copy, transfer, open }: Browser): Commands {
+function liveCommands({ status, listing, selection, edit, copy, transfer, open, extras }: Browser): Commands {
   const { busy, working } = status;
   const { count, canCopy, single, isOneFile } = selection;
   const clip = clipboard.clip;
@@ -45,6 +45,9 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open }
   const inFolder = !listing.results;
   const searching = inFolder ? "" : "Close the search first";
   const notSingle = single ? "" : "Select one file or folder";
+  const features = extras.features;
+  const links = features?.shareLinks ?? null;
+  const canShare = links !== null && single !== null && (links.folders || !single.endsWith("/"));
   const toPane = (mode: PasteMode): Command => ({
     enabled: canCopy && !busy,
     run: () => copy.toNextPane(mode),
@@ -68,6 +71,17 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open }
     open: { enabled: selection.canOpen, run: open.selected, reason: nothing },
     rename: { enabled: !busy && single !== null, run: () => (edit.prompt = "rename"), reason: notSingle },
     properties: { enabled: edit.canShowProperties, run: edit.showProperties, reason: notSingle },
+    share: {
+      enabled: canShare,
+      run: () => (extras.sharing = single),
+      reason: canShare ? "" : (features?.noLinksReason ?? (links?.folders ? notSingle : "Select one file")),
+    },
+    ...(features?.tiers.length
+      ? { tier: { enabled: canCopy && !working, run: () => (extras.choosingTier = true), reason: nothing } }
+      : {}),
+    ...(features?.versions
+      ? { versions: { enabled: isOneFile, run: () => (extras.versionsOf = single), reason: isOneFile ? "" : "Select one file" } }
+      : {}),
     delete: {
       enabled: !working && count > 0,
       run: () => (edit.confirm = "delete"),

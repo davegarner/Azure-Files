@@ -7,18 +7,25 @@ pub mod blob;
 pub mod client;
 pub mod dfs;
 pub mod listing;
+pub mod sas;
+mod versions;
 
 use std::path::Path;
 
 use async_trait::async_trait;
 use azure_core::http::StatusCode;
+use azure_storage_blob::models::AccessTier;
 use futures::{StreamExt, TryStreamExt};
 
 use crate::storage::{
-    BlobProperties, ByteStream, CancelToken, DeletePolicy, ErrorKind, ListPage, ProgressFn, PurgeOutcome, Result, Storage,
-    StorageError, TransferError,
+    BlobProperties, ByteStream, CancelToken, DeletePolicy, ErrorKind, Features, FileVersion, LinkRequest, LinkRules, ListPage,
+    ProgressFn, PurgeOutcome, Result, ShareLink, Storage, StorageError, TransferError,
 };
 use client::AccountClient;
+use sas::LinkSigner;
+
+/// Tiers a block blob can be moved between, dearest storage first.
+const TIERS: [&str; 4] = ["Hot", "Cool", "Cold", "Archive"];
 
 /// Keeps the message Azure gave; a credential failure becomes
 /// [`ErrorKind::Auth`] and a 404 [`ErrorKind::NotFound`].
@@ -103,6 +110,53 @@ impl Storage for AccountClient {
 
     async fn copy(&self, src_container: &str, from: &str, dest_container: &str, to: &str) -> Result<()> {
         Ok(blob::copy_blob_between(self, src_container, from, dest_container, to).await?)
+    }
+
+    fn features(&self) -> Features {
+        let links = |max_days: Option<u32>, cancel_hint: &str| LinkRules {
+            max_days,
+            folders: false,
+            organization: false,
+            cancel_hint: cancel_hint.into(),
+        };
+        let (share_links, no_links_reason) = match &self.signer {
+            LinkSigner::AccountKey(_) => (
+                Some(links(None, "To end it sooner, move or delete the file, or renew the storage account's key, which also disconnects everything else using that key.")),
+                None,
+            ),
+            LinkSigner::Delegation { .. } => (
+                Some(links(Some(sas::DELEGATION_MAX_DAYS), "To end it sooner, move or delete the file, or have an administrator revoke the storage account's delegation keys.")),
+                None,
+            ),
+            LinkSigner::None => (None, Some("Accounts added with a shared access signature can't make links".into())),
+        };
+        Features { share_links, no_links_reason, tiers: TIERS.map(String::from).to_vec(), versions: true }
+    }
+
+    async fn share_link(&self, container: &str, name: &str, request: &LinkRequest) -> Result<ShareLink> {
+        let lifetime = i64::try_from(request.lifetime.as_millis()).map_err(|_| StorageError::other("that is too long"))?;
+        let (url, expires) = sas::read_link(self, container, name, lifetime).await?;
+        Ok(ShareLink { url: url.into(), expires_ms: Some(expires) })
+    }
+
+    async fn set_tier(&self, container: &str, name: &str, tier: &str) -> Result<()> {
+        // Never fails: an unknown name is passed on for the service to refuse.
+        let tier: AccessTier = tier.parse().unwrap_or_else(|_| AccessTier::UnknownValue(tier.to_string()));
+        self.service.blob_container_client(container).blob_client(name).set_tier(tier, None).await.map_err(StorageError::from)?;
+        Ok(())
+    }
+
+    async fn list_versions(&self, container: &str, name: &str) -> Result<Vec<FileVersion>> {
+        Ok(versions::list(self, container, name).await?)
+    }
+
+    async fn restore_version(&self, container: &str, name: &str, version: &str) -> Result<()> {
+        Ok(versions::restore(self, container, name, version).await?)
+    }
+
+    async fn download_version(&self, container: &str, name: &str, version: &str) -> Result<ByteStream> {
+        let body = versions::client(self, container, name, version)?.download(None).await.map_err(StorageError::from)?.body;
+        Ok(body.map_err(StorageError::from).boxed())
     }
 
     /// Real folders = hierarchical namespace (Data Lake Gen2).

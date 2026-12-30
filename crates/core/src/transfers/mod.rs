@@ -6,12 +6,15 @@
 pub mod between;
 pub mod plan;
 
-use std::path::{Path, PathBuf};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+};
 
 use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::storage::{check, CancelToken, ProgressFn, Storage, StorageError, TransferError};
+use crate::storage::{check, ByteStream, CancelToken, ProgressFn, Storage, StorageError, TransferError};
 
 fn part_path(dest: &Path) -> PathBuf {
     let mut p = dest.as_os_str().to_owned();
@@ -39,13 +42,35 @@ pub async fn download_blob(
     progress: ProgressFn,
     cancel: &CancelToken,
 ) -> Result<u64, TransferError> {
+    save(s.download_stream(container, blob_name), dest, progress, cancel).await
+}
+
+/// The same for an earlier version of the file (see [`Storage::list_versions`]).
+pub async fn download_version(
+    s: &dyn Storage,
+    container: &str,
+    blob_name: &str,
+    version: &str,
+    dest: &Path,
+    progress: ProgressFn,
+    cancel: &CancelToken,
+) -> Result<u64, TransferError> {
+    save(s.download_version(container, blob_name, version), dest, progress, cancel).await
+}
+
+async fn save(
+    content: impl Future<Output = Result<ByteStream, StorageError>>,
+    dest: &Path,
+    progress: ProgressFn,
+    cancel: &CancelToken,
+) -> Result<u64, TransferError> {
     check(cancel)?;
     if let Some(dir) = dest.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(TransferError::io(dir))?;
     }
     let part = part_path(dest);
     let result = async {
-        let mut body = s.download_stream(container, blob_name).await?;
+        let mut body = content.await?;
         let mut file = tokio::fs::File::create(&part).await.map_err(TransferError::io(&part))?;
         let mut total = 0u64;
         while let Some(chunk) = body.try_next().await? {

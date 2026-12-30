@@ -45,6 +45,45 @@ export interface DeletePolicy {
   recycleBin: boolean;
 }
 
+/** Abilities only some accounts have. */
+export interface Features {
+  /** Null: no share links; `noLinksReason` may say why. */
+  shareLinks: LinkRules | null;
+  noLinksReason: string | null;
+  /** Access tiers a file can be moved to; empty when it can't. */
+  tiers: string[];
+  versions: boolean;
+}
+
+export interface LinkRules {
+  /** Longest life of a link; null = no limit. */
+  maxDays: number | null;
+  /** Folders can be shared too. */
+  folders: boolean;
+  /** Links can be limited to people of the same organisation. */
+  organization: boolean;
+  /** How to end a link before it expires. */
+  cancelHint: string;
+}
+
+export interface ShareLink {
+  url: string;
+  /** When it really ends; null = never. */
+  expiresMs: number | null;
+}
+
+/** One kept version of a file. */
+export interface FileVersion {
+  id: string;
+  current: boolean;
+  /** An Azure snapshot. */
+  snapshot: boolean;
+  lastModifiedMs: number | null;
+  size: number | null;
+  accessTier: string | null;
+  modifiedBy: string | null;
+}
+
 export type BulkActionKind = "delete" | "restore" | "purge";
 export type PasteMode = "copy" | "move";
 
@@ -115,6 +154,8 @@ export interface TransferInfo {
   blobName: string;
   /** Empty for copies. */
   localPath: string;
+  /** Set when an earlier version is downloaded. */
+  version: string | null;
   /** Set for copies; `remove` = the original is deleted afterwards (a move). */
   source: { accountId: string; container: string; blobName: string; remove: boolean } | null;
   total: number;
@@ -141,6 +182,8 @@ export interface BlobProperties {
   blobType: string | null;
   accessTier: string | null;
   accessTierInferred: boolean | null;
+  /** Set while an archived file is on its way back, e.g. "rehydrate-pending-to-hot". */
+  archiveStatus: string | null;
   leaseState: string | null;
   leaseStatus: string | null;
   serverEncrypted: boolean | null;

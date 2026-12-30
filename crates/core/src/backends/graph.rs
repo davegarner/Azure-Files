@@ -34,9 +34,10 @@ use crate::{
     auth::entra::EntraCredential,
     backends::upload::{guess_content_type, read_block_async},
     storage::{
-        check, BlobEntry, BlobProperties, ByteStream, CancelToken, DeletePolicy, ErrorKind, ListPage, ProgressFn, Result, Storage,
-        StorageError, TransferError,
+        check, BlobEntry, BlobProperties, ByteStream, CancelToken, DeletePolicy, ErrorKind, Features, FileVersion, LinkRequest,
+        LinkRules, ListPage, ProgressFn, Result, ShareLink, Storage, StorageError, TransferError,
     },
+    time::{ms_to_rfc3339, now_ms, rfc3339_to_ms},
 };
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -162,6 +163,46 @@ struct CopyStatus {
     error: Option<ErrorDetail>,
 }
 
+/// What `createLink` answers with: the permission behind the link.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkPermission {
+    #[serde(default)]
+    expiration_date_time: Option<String>,
+    link: SharingLink,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharingLink {
+    web_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemVersion {
+    id: String,
+    #[serde(default)]
+    last_modified_date_time: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    last_modified_by: Option<IdentitySet>,
+}
+
+#[derive(Deserialize)]
+struct IdentitySet {
+    #[serde(default)]
+    user: Option<Identity>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Identity {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
 /// A SharePoint site, as resolved from its address.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,32 +272,6 @@ fn split_parent(path: &str) -> (&str, &str) {
         Some(i) => (&t[..i], &t[i + 1..]),
         None => ("", t),
     }
-}
-
-/// `2024-01-02T03:04:05.123Z` -> milliseconds since the Unix epoch.
-fn rfc3339_to_ms(s: &str) -> Option<i64> {
-    let num = |range: std::ops::Range<usize>| s.get(range)?.parse::<i64>().ok();
-    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (h, min, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !s.ends_with('Z') {
-        return None;
-    }
-    let millis = match s.get(19..s.len() - 1)? {
-        "" => 0,
-        frac => {
-            let frac = frac.strip_prefix('.').filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))?;
-            let digits: String = frac.chars().chain("000".chars()).take(3).collect();
-            digits.parse::<i64>().ok()?
-        }
-    };
-    // Days since the epoch for a proleptic Gregorian date (Howard Hinnant).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(((days * 24 + h) * 60 + min) * 60_000 + sec * 1000 + millis)
 }
 
 // ---- errors ----
@@ -400,6 +415,15 @@ impl GraphClient {
 
     async fn item(&self, drive_id: &str, path: &str) -> Result<Item> {
         self.get_json(&format!("{}?$select={ITEM_FIELDS}", self.item_url(drive_id, path, ""))).await
+    }
+
+    async fn content(&self, url: &str) -> Result<ByteStream> {
+        // Graph answers with a redirect to a pre-authorised download address.
+        let rsp = self.call(Method::GET, url, None).await?;
+        let chunks = rsp
+            .bytes_stream()
+            .map_err(|e| StorageError::other(format!("download interrupted: {e}")).with_source(e));
+        Ok(chunks.boxed())
     }
 
     fn forget_folders(&self) {
@@ -663,6 +687,7 @@ impl Storage for GraphClient {
             blob_type: None,
             access_tier: None,
             access_tier_inferred: None,
+            archive_status: None,
             lease_state: None,
             lease_status: None,
             server_encrypted: None,
@@ -714,6 +739,77 @@ impl Storage for GraphClient {
             }
             _ => Ok(()),
         }
+    }
+
+    fn features(&self) -> Features {
+        Features {
+            share_links: Some(LinkRules {
+                max_days: None,
+                folders: true,
+                organization: true,
+                cancel_hint: "To end it sooner, remove the link under \"Manage access\" in OneDrive or SharePoint on the web.".into(),
+            }),
+            versions: true,
+            ..Features::default()
+        }
+    }
+
+    async fn share_link(&self, container: &str, name: &str, request: &LinkRequest) -> Result<ShareLink> {
+        let drive = self.drive_id(container).await?;
+        let lifetime = i64::try_from(request.lifetime.as_millis()).map_err(|_| StorageError::other("that is too long"))?;
+        let body = json!({
+            "type": "view",
+            "scope": if request.organization { "organization" } else { "anonymous" },
+            "expirationDateTime": ms_to_rfc3339(now_ms() + lifetime),
+        });
+        let rsp = self.call(Method::POST, &self.item_url(&drive, name, "createLink"), Some(body)).await?;
+        let made: LinkPermission =
+            rsp.json().await.map_err(|e| StorageError::other(format!("unexpected answer from Microsoft Graph: {e}")))?;
+        // An existing link of the same kind comes back as it is, so its own
+        // expiry counts, not the one asked for.
+        let expires_ms = match made.expiration_date_time.as_deref().filter(|t| !t.is_empty()) {
+            Some(t) => Some(rfc3339_to_ms(t).ok_or_else(|| StorageError::other(format!("could not read the link's expiry: {t}")))?),
+            None => None,
+        };
+        // Graph writes "no expiry" as year 1 in places.
+        Ok(ShareLink { url: made.link.web_url, expires_ms: expires_ms.filter(|ms| *ms > 0) })
+    }
+
+    async fn list_versions(&self, container: &str, name: &str) -> Result<Vec<FileVersion>> {
+        let drive = self.drive_id(container).await?;
+        let mut url = self.item_url(&drive, name, "versions");
+        let mut out: Vec<FileVersion> = Vec::new();
+        loop {
+            let page: Collection<ItemVersion> = self.get_json(&url).await?;
+            for v in page.value {
+                out.push(FileVersion {
+                    id: v.id,
+                    current: out.is_empty(), // newest first
+                    snapshot: false,
+                    last_modified_ms: v.last_modified_date_time.as_deref().and_then(rfc3339_to_ms),
+                    size: v.size,
+                    access_tier: None,
+                    modified_by: v.last_modified_by.and_then(|b| b.user).and_then(|u| u.display_name),
+                });
+            }
+            match page.next_link {
+                Some(next) if next.starts_with(&self.base) => url = next,
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    async fn restore_version(&self, container: &str, name: &str, version: &str) -> Result<()> {
+        let drive = self.drive_id(container).await?;
+        let sub = format!("versions/{}/restoreVersion", encode_segment(version));
+        self.call(Method::POST, &self.item_url(&drive, name, &sub), Some(json!({}))).await?;
+        Ok(())
+    }
+
+    async fn download_version(&self, container: &str, name: &str, version: &str) -> Result<ByteStream> {
+        let drive = self.drive_id(container).await?;
+        let sub = format!("versions/{}/content", encode_segment(version));
+        self.content(&self.item_url(&drive, name, &sub)).await
     }
 
     async fn has_real_folders(&self, _container: &str) -> Result<bool> {
@@ -787,12 +883,7 @@ impl Storage for GraphClient {
 
     async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
         let drive = self.drive_id(container).await?;
-        // Graph answers with a redirect to a pre-authorised download address.
-        let rsp = self.call(Method::GET, &self.item_url(&drive, name, "content"), None).await?;
-        let chunks = rsp
-            .bytes_stream()
-            .map_err(|e| StorageError::other(format!("download interrupted: {e}")).with_source(e));
-        Ok(chunks.boxed())
+        self.content(&self.item_url(&drive, name, "content")).await
     }
 }
 
@@ -809,18 +900,6 @@ mod tests {
         assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
         assert_eq!(split_parent("a/b/"), ("a", "b"));
         assert_eq!(split_parent("c.txt"), ("", "c.txt"));
-    }
-
-    #[test]
-    fn rfc3339_times() {
-        assert_eq!(rfc3339_to_ms("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(rfc3339_to_ms("2024-01-02T03:04:05Z"), Some(1_704_164_645_000));
-        assert_eq!(rfc3339_to_ms("2024-01-02T03:04:05.1234567Z"), Some(1_704_164_645_123));
-        assert_eq!(rfc3339_to_ms("2024-02-29T23:59:59.5Z"), Some(1_709_251_199_500));
-        assert_eq!(rfc3339_to_ms("1969-12-31T23:59:59Z"), Some(-1000));
-        for bad in ["", "2024-01-02", "2024-13-02T03:04:05Z", "2024-01-02T03:04:05+01:00", "2024-01-02T03:04:05.Z"] {
-            assert_eq!(rfc3339_to_ms(bad), None, "{bad:?}");
-        }
     }
 
     #[test]

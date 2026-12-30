@@ -5,7 +5,9 @@
 //! - A container is a bucket. Folders are name prefixes only, so the default
 //!   "no real folders" behaviour applies: rename and move are copy + delete,
 //!   and an empty folder is kept visible by a placeholder file.
-//! - Deletes are not recoverable from here (bucket versioning is not used).
+//! - Deletes are not recoverable from here. Where a bucket has versioning on,
+//!   earlier versions of a file that still exists can be listed and restored.
+//! - Share links are presigned URLs, which S3 limits to 7 days.
 //! - Buckets live in regions. Against AWS itself each bucket is looked up
 //!   once and then addressed in its own region; with a custom endpoint there
 //!   is only that endpoint.
@@ -22,8 +24,10 @@ use async_trait::async_trait;
 use aws_sdk_s3::{
     config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation},
     error::{DisplayErrorContext, ProvideErrorMetadata, SdkError},
+    operation::get_object::GetObjectOutput,
+    presigning::PresigningConfig,
     primitives::ByteStream as S3Body,
-    types::{BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration, Object},
+    types::{BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration, Object, StorageClass},
     Client,
 };
 use futures::{StreamExt, TryStreamExt};
@@ -31,9 +35,10 @@ use futures::{StreamExt, TryStreamExt};
 use crate::{
     backends::upload::{guess_content_type, read_block_async},
     storage::{
-        check, BlobEntry, BlobProperties, ByteStream, CancelToken, ErrorKind, ListPage, ProgressFn, Result, Storage, StorageError,
-        TransferError,
+        check, BlobEntry, BlobProperties, ByteStream, CancelToken, ErrorKind, Features, FileVersion, LinkRequest, LinkRules,
+        ListPage, ProgressFn, Result, ShareLink, Storage, StorageError, TransferError,
     },
+    time::now_ms,
 };
 
 pub const PART_SIZE: u64 = 8 * 1024 * 1024;
@@ -46,6 +51,10 @@ const SINGLE_COPY_MAX: u64 = 5 * 1024 * 1024 * 1024;
 const COPY_PART_SIZE: u64 = 1024 * 1024 * 1024;
 /// S3 returns at most this many keys per listing page.
 const MAX_KEYS: u32 = 1000;
+/// S3 accepts signatures for at most this long.
+const LINK_MAX_DAYS: u32 = 7;
+/// Id S3 gives an object stored while versioning was not on.
+const NULL_VERSION: &str = "null";
 pub const DEFAULT_REGION: &str = "us-east-1";
 
 /// How to reach an S3 account.
@@ -164,10 +173,11 @@ impl S3Client {
         url.to_string()
     }
 
-    async fn copy_single(&self, client: &Client, src_bucket: &str, from: &str, dest_bucket: &str, to: &str) -> Result<()> {
+    async fn copy_single(&self, client: &Client, src: Source<'_>, dest_bucket: &str, to: &str) -> Result<()> {
         client
             .copy_object()
-            .copy_source(copy_source(src_bucket, from))
+            .copy_source(src.header())
+            .set_storage_class(src.class.cloned())
             .bucket(dest_bucket)
             .key(to)
             .send()
@@ -181,30 +191,51 @@ impl S3Client {
     pub async fn copy_with_part_size(&self, src_bucket: &str, from: &str, dest_bucket: &str, to: &str, part_size: u64) -> Result<()> {
         let size = self.properties(src_bucket, from).await?.size.unwrap_or(0);
         let client = self.client(dest_bucket).await;
-        self.copy_in_parts(&client, src_bucket, from, dest_bucket, to, size, part_size).await
+        let src = Source { bucket: src_bucket, key: from, version: None, class: None };
+        self.copy_in_parts(&client, src, dest_bucket, to, size, part_size).await
+    }
+
+    /// Copy an object, or an earlier version of one, whatever its size.
+    async fn copy_any(&self, src: Source<'_>, dest_bucket: &str, to: &str) -> Result<()> {
+        let client = self.client(dest_bucket).await;
+        let Err(first) = self.copy_single(&client, src, dest_bucket, to).await else {
+            return Ok(());
+        };
+        // One request copies up to 5 GiB; a larger object goes in parts.
+        // Asked only after a failure, so ordinary copies stay one request.
+        let from = self.client(src.bucket).await;
+        let head = from.head_object().bucket(src.bucket).key(src.key).set_version_id(src.version.map(str::to_owned));
+        let size = match head.send().await {
+            Ok(h) => h.content_length().and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
+            Err(_) => return Err(first),
+        };
+        if size <= SINGLE_COPY_MAX {
+            return Err(first);
+        }
+        self.copy_in_parts(&client, src, dest_bucket, to, size, COPY_PART_SIZE).await
     }
 
     /// Copy an object of `size` bytes in `part_size` pieces (for objects too
     /// large for one CopyObject request).
-    #[allow(clippy::too_many_arguments)]
     async fn copy_in_parts(
         &self,
         client: &Client,
-        src_bucket: &str,
-        from: &str,
+        src: Source<'_>,
         dest_bucket: &str,
         to: &str,
         size: u64,
         part_size: u64,
     ) -> Result<()> {
-        let src = self.client(src_bucket).await;
-        let head = src.head_object().bucket(src_bucket).key(from).send().await.map_err(s3_error)?;
+        let from = self.client(src.bucket).await;
+        let head = from.head_object().bucket(src.bucket).key(src.key).set_version_id(src.version.map(str::to_owned));
+        let head = head.send().await.map_err(s3_error)?;
         let started = client
             .create_multipart_upload()
             .bucket(dest_bucket)
             .key(to)
             .set_content_type(head.content_type().map(str::to_owned))
             .set_metadata(head.metadata().cloned())
+            .set_storage_class(src.class.cloned())
             .send()
             .await
             .map_err(s3_error)?;
@@ -223,7 +254,7 @@ impl S3Client {
                     .key(to)
                     .upload_id(&upload_id)
                     .part_number(number)
-                    .copy_source(copy_source(src_bucket, from))
+                    .copy_source(src.header())
                     .copy_source_range(format!("bytes={first}-{last}"))
                     .send()
                     .await
@@ -255,6 +286,37 @@ fn parse_endpoint(text: &str) -> Result<url::Url> {
 /// a usable address.
 pub fn endpoint_host(text: &str) -> Option<String> {
     parse_endpoint(text.trim()).ok().and_then(|u| u.host_str().map(str::to_owned))
+}
+
+/// An object to copy; `version`: as it was then.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    bucket: &'a str,
+    key: &'a str,
+    version: Option<&'a str>,
+    /// Storage class for the copy; `None` = the default one.
+    class: Option<&'a StorageClass>,
+}
+
+impl Source<'_> {
+    fn header(&self) -> String {
+        let object = copy_source(self.bucket, self.key);
+        match self.version {
+            Some(v) => format!("{object}?versionId={v}"),
+            None => object,
+        }
+    }
+}
+
+fn body_stream(out: GetObjectOutput) -> ByteStream {
+    let chunks = futures::stream::try_unfold(out.body, |mut body| async move {
+        match body.try_next().await {
+            Ok(Some(chunk)) => Ok(Some((chunk, body))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(StorageError::other(format!("download interrupted: {e}")).with_source(e)),
+        }
+    });
+    chunks.boxed()
 }
 
 /// `bucket/key`, percent-encoded as the copy-source header requires.
@@ -462,6 +524,7 @@ impl Storage for S3Client {
             // S3 leaves the class out for its default one.
             access_tier: Some(h.storage_class().map_or("STANDARD", |c| c.as_str()).to_string()),
             access_tier_inferred: None,
+            archive_status: None,
             lease_state: None,
             lease_status: None,
             server_encrypted: Some(h.server_side_encryption().is_some()),
@@ -476,21 +539,102 @@ impl Storage for S3Client {
     }
 
     async fn copy(&self, src_container: &str, from: &str, dest_container: &str, to: &str) -> Result<()> {
-        let client = self.client(dest_container).await;
-        let Err(first) = self.copy_single(&client, src_container, from, dest_container, to).await else {
-            return Ok(());
-        };
-        // One request copies up to 5 GiB; a larger object goes in parts.
-        // Asked only after a failure, so ordinary copies stay one request.
-        let src = self.client(src_container).await;
-        let size = match src.head_object().bucket(src_container).key(from).send().await {
-            Ok(h) => h.content_length().and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
-            Err(_) => return Err(first),
-        };
-        if size <= SINGLE_COPY_MAX {
-            return Err(first);
+        self.copy_any(Source { bucket: src_container, key: from, version: None, class: None }, dest_container, to).await
+    }
+
+    fn features(&self) -> Features {
+        Features {
+            share_links: Some(LinkRules {
+                max_days: Some(LINK_MAX_DAYS),
+                folders: false,
+                organization: false,
+                cancel_hint: "To end it sooner, move or delete the file, or deactivate this account's access key.".into(),
+            }),
+            versions: true,
+            ..Features::default()
         }
-        self.copy_in_parts(&client, src_container, from, dest_container, to, size, COPY_PART_SIZE).await
+    }
+
+    async fn share_link(&self, container: &str, name: &str, request: &LinkRequest) -> Result<ShareLink> {
+        let expires = PresigningConfig::expires_in(request.lifetime).map_err(|e| StorageError::other(e.to_string()))?;
+        let expires_ms = now_ms() + i64::try_from(request.lifetime.as_millis()).unwrap_or(i64::MAX / 2);
+        // A browser sends no checksum headers, so none may be part of the signature.
+        let plain = aws_sdk_s3::Config::builder().response_checksum_validation(ResponseChecksumValidation::WhenRequired);
+        let signed = self
+            .client(container)
+            .await
+            .get_object()
+            .bucket(container)
+            .key(name)
+            .customize()
+            .config_override(plain)
+            .presigned(expires)
+            .await
+            .map_err(s3_error)?;
+        Ok(ShareLink { url: signed.uri().to_string(), expires_ms: Some(expires_ms) })
+    }
+
+    async fn list_versions(&self, container: &str, name: &str) -> Result<Vec<FileVersion>> {
+        let client = self.client(container).await;
+        let mut found: Vec<FileVersion> = Vec::new();
+        let (mut key, mut version): (Option<String>, Option<String>) = (None, None);
+        loop {
+            let out = client
+                .list_object_versions()
+                .bucket(container)
+                .prefix(name)
+                .set_key_marker(key)
+                .set_version_id_marker(version)
+                .send()
+                .await
+                .map_err(s3_error)?;
+            // Newest first, as S3 lists them. Names come in order, and `name`
+            // itself before the longer ones it is a prefix of.
+            found.extend(out.versions().iter().filter(|v| v.key() == Some(name)).map(|v| FileVersion {
+                id: v.version_id().unwrap_or(NULL_VERSION).to_string(),
+                current: v.is_latest() == Some(true),
+                snapshot: false,
+                last_modified_ms: v.last_modified().and_then(|t| t.to_millis().ok()),
+                size: v.size().and_then(|s| u64::try_from(s).ok()),
+                access_tier: v.storage_class().map(|c| c.as_str().to_string()),
+                modified_by: None,
+            }));
+            key = out.next_key_marker().map(str::to_owned);
+            version = out.next_version_id_marker().map(str::to_owned);
+            if out.is_truncated() != Some(true) || key.as_deref() != Some(name) {
+                return Ok(found);
+            }
+        }
+    }
+
+    async fn restore_version(&self, container: &str, name: &str, version: &str) -> Result<()> {
+        let client = self.client(container).await;
+        let head = client.head_object().bucket(container).key(name).send().await.map_err(s3_error)?;
+        // An object without a version of its own is overwritten for good,
+        // unless versioning is on by now.
+        if head.version_id().is_none_or(|v| v == NULL_VERSION) {
+            let state = client.get_bucket_versioning().bucket(container).send().await.map_err(s3_error)?;
+            if state.status() != Some(&BucketVersioningStatus::Enabled) {
+                return Err(StorageError::other(
+                    "versioning is turned off for this bucket, so restoring would lose the current contents. \
+                     Save a copy of the earlier version instead",
+                ));
+            }
+        }
+        // A copy goes to the default storage class unless told otherwise.
+        let old = client.head_object().bucket(container).key(name).version_id(version).send().await.map_err(s3_error)?;
+        let class = match old.storage_class() {
+            None => Some(&StorageClass::Standard), // S3 leaves its default one out
+            // An archived version, readable for now: don't archive the copy.
+            Some(StorageClass::Glacier | StorageClass::DeepArchive) => None,
+            kept => kept,
+        };
+        self.copy_any(Source { bucket: container, key: name, version: Some(version), class }, container, name).await
+    }
+
+    async fn download_version(&self, container: &str, name: &str, version: &str) -> Result<ByteStream> {
+        let request = self.client(container).await.get_object().bucket(container).key(name).version_id(version);
+        Ok(body_stream(request.send().await.map_err(s3_error)?))
     }
 
     async fn create_empty_file(&self, container: &str, name: &str) -> Result<()> {
@@ -588,14 +732,7 @@ impl Storage for S3Client {
 
     async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
         let out = self.client(container).await.get_object().bucket(container).key(name).send().await.map_err(s3_error)?;
-        let chunks = futures::stream::try_unfold(out.body, |mut body| async move {
-            match body.try_next().await {
-                Ok(Some(chunk)) => Ok(Some((chunk, body))),
-                Ok(None) => Ok(None),
-                Err(e) => Err(StorageError::other(format!("download interrupted: {e}")).with_source(e)),
-            }
-        });
-        Ok(chunks.boxed())
+        Ok(body_stream(out))
     }
 }
 

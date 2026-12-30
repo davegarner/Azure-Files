@@ -1,6 +1,6 @@
 //! What the user can do to files and folders, written once for every
 //! backend: bulk delete / restore / permanent delete, rename, paste (copy or
-//! move), duplicate, new folder. Each plans against [`Storage`] and adapts to
+//! move), duplicate, new folder, share links, access tiers. Each plans against [`Storage`] and adapts to
 //! whether the backend has real folders.
 
 use std::future::Future;
@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::{
     listing::{existing_names, list_flat},
-    storage::{self, ErrorKind, PurgeOutcome, Storage, StorageError},
+    storage::{self, ErrorKind, LinkRequest, PurgeOutcome, ShareLink, Storage, StorageError},
 };
 
 /// Concurrent requests for bulk operations.
@@ -180,6 +180,52 @@ pub async fn bulk(s: &dyn Storage, container: &str, names: Vec<String>, action: 
     out.not_purgeable.sort();
     out.sort_failures();
     out
+}
+
+// ---------- share links / access tiers ----------
+
+const DAY_SECS: u64 = 86_400;
+
+/// Make a link to read `name` (a folder if it ends in `/`), if the account
+/// can make the kind asked for.
+pub async fn share_link(s: &dyn Storage, container: &str, name: &str, request: &LinkRequest) -> Result<ShareLink, OpError> {
+    let features = s.features();
+    let Some(rules) = features.share_links else {
+        return Err(OpError::Invalid(features.no_links_reason.unwrap_or_else(|| "this account can't make links".into())));
+    };
+    if name.is_empty() || (name.ends_with('/') && !rules.folders) {
+        return Err("only files can be shared from this account".into());
+    }
+    if request.organization && !rules.organization {
+        return Err("this account can't limit links to an organisation".into());
+    }
+    let secs = request.lifetime.as_secs();
+    if secs == 0 {
+        return Err("the link has to last a while".into());
+    }
+    if let Some(days) = rules.max_days.filter(|d| secs > u64::from(*d) * DAY_SECS) {
+        return Err(format!("links from this account can last at most {days} days").into());
+    }
+    Ok(s.share_link(container, name, request).await?)
+}
+
+/// Move files, and every file under `folders`, to another access tier.
+pub async fn set_tier(
+    s: &dyn Storage,
+    container: &str,
+    blobs: &[String],
+    folders: &[String],
+    tier: &str,
+) -> Result<BulkResult, OpError> {
+    if !s.features().tiers.iter().any(|t| t == tier) {
+        return Err(format!("this account has no access tier called {tier}").into());
+    }
+    let names = expand_targets(s, container, blobs, folders, false).await?;
+    Ok(run_each(names, |name| async move {
+        let r = s.set_tier(container, &name, tier).await;
+        (name, r)
+    })
+    .await)
 }
 
 // ---------- rename / copy ----------

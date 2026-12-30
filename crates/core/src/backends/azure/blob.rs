@@ -71,7 +71,7 @@ pub async fn undelete_blob(client: &AccountClient, container: &str, name: &str) 
 /// Permanently delete every soft-deleted snapshot and version of `name`.
 pub async fn purge_blob(client: &AccountClient, container: &str, name: &str) -> azure_core::Result<PurgeOutcome> {
     let mut outcome = PurgeOutcome::default();
-    for b in list_snapshots_and_versions(client, container, name).await? {
+    for b in list_snapshots_and_versions(client, container, name, "deleted,snapshots,versions").await? {
         if !b.entry.deleted {
             continue;
         }
@@ -116,6 +116,18 @@ pub async fn copy_blob_between(
 ) -> azure_core::Result<()> {
     // The source URL carries the SAS when the account uses SAS auth.
     let source = client.service.blob_container_client(src_container).blob_client(from).url().to_string();
+    copy_from(client, source, from, dest_container, to).await
+}
+
+/// Copy the blob at `source` (a URL in the same account), known to the user
+/// as `from`, and wait for the copy to finish.
+pub(super) async fn copy_from(
+    client: &AccountClient,
+    source: String,
+    from: &str,
+    dest_container: &str,
+    to: &str,
+) -> azure_core::Result<()> {
     let dest = client.service.blob_container_client(dest_container).blob_client(to);
     let rsp = dest.start_copy_from_url(source, None).await?;
     let mut status = rsp.copy_status()?;
@@ -157,6 +169,7 @@ pub async fn blob_properties(client: &AccountClient, container: &str, name: &str
         blob_type: rsp.blob_type()?.map(|t| t.to_string()),
         access_tier: rsp.access_tier()?,
         access_tier_inferred: rsp.access_tier_inferred()?,
+        archive_status: rsp.archive_status()?.map(|s| s.to_string()),
         lease_state: rsp.lease_state()?.map(|s| s.to_string()),
         lease_status: rsp.lease_status()?.map(|s| s.to_string()),
         server_encrypted: rsp.is_server_encrypted()?,

@@ -21,7 +21,10 @@ mod types;
 
 pub use error::{ErrorKind, StorageError, TransferError};
 pub(crate) use types::check;
-pub use types::{BlobEntry, BlobProperties, CancelToken, DeletePolicy, ListPage, ProgressFn, PurgeOutcome};
+pub use types::{
+    BlobEntry, BlobProperties, CancelToken, DeletePolicy, Features, FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn,
+    PurgeOutcome, ShareLink,
+};
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
@@ -110,6 +113,41 @@ pub trait Storage: Send + Sync {
     /// Copy inside the account without the data passing through this machine;
     /// returns when the copy is complete. Overwrites `to`.
     async fn copy(&self, src_container: &str, from: &str, dest_container: &str, to: &str) -> Result<()>;
+
+    // ---- share links, tiers, versions ----
+
+    /// Which of the abilities below this account has.
+    fn features(&self) -> Features {
+        Features::default()
+    }
+
+    /// Make a link others can read `name` with. Callers check the request
+    /// against [`Storage::features`] first (`ops::share_link` does).
+    async fn share_link(&self, _container: &str, _name: &str, _request: &LinkRequest) -> Result<ShareLink> {
+        unsupported("share links")
+    }
+
+    /// Move a file to another access tier. Leaving an archive tier only
+    /// starts here; the service finishes it hours later.
+    async fn set_tier(&self, _container: &str, _name: &str, _tier: &str) -> Result<()> {
+        unsupported("access tiers")
+    }
+
+    /// The versions kept of a file, newest first, the current one included.
+    async fn list_versions(&self, _container: &str, _name: &str) -> Result<Vec<FileVersion>> {
+        unsupported("earlier versions")
+    }
+
+    /// Make an earlier version the current one. What is current now is kept
+    /// as a version, or this fails: restoring never loses anything.
+    async fn restore_version(&self, _container: &str, _name: &str, _version: &str) -> Result<()> {
+        unsupported("earlier versions")
+    }
+
+    /// Start downloading an earlier version.
+    async fn download_version(&self, _container: &str, _name: &str, _version: &str) -> Result<ByteStream> {
+        unsupported("earlier versions")
+    }
 
     // ---- names ----
 

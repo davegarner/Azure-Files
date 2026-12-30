@@ -1,10 +1,10 @@
 //! Tauri commands that read: containers, folders, search, totals, properties,
-//! previews.
+//! previews, versions.
 
 use azure_blob_core::{
     accounts::AccountService,
     search::{self, SearchPage},
-    storage::{BlobProperties, DeletePolicy},
+    storage::{BlobProperties, DeletePolicy, Features, FileVersion},
     transfers::read_start,
     FolderStats, ListPage,
 };
@@ -105,4 +105,22 @@ pub async fn get_blob_properties(
 pub async fn get_delete_policy(accounts: State<'_, AccountService>, account_id: String) -> Result<DeletePolicy, CommandError> {
     let client = accounts.client(&account_id).await?;
     Ok(client.delete_policy().await)
+}
+
+/// Which optional abilities the account has (share links, tiers, versions).
+#[tauri::command]
+pub async fn get_features(accounts: State<'_, AccountService>, account_id: String) -> Result<Features, CommandError> {
+    Ok(accounts.client(&account_id).await?.features())
+}
+
+/// The versions kept of a file, newest first.
+#[tauri::command]
+pub async fn list_versions(
+    accounts: State<'_, AccountService>,
+    account_id: String,
+    container: String,
+    name: String,
+) -> Result<Vec<FileVersion>, CommandError> {
+    let client = accounts.client(&account_id).await?;
+    Ok(client.list_versions(&container, &name).await?)
 }

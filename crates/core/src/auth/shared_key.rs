@@ -17,6 +17,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+#[derive(Clone)]
 pub struct SharedKeyPolicy {
     account: String,
     key: Vec<u8>,
@@ -35,6 +36,10 @@ impl SharedKeyPolicy {
     /// `key_b64` is the account key exactly as shown in the portal.
     pub fn new(account: impl Into<String>, key_b64: &str) -> Result<Self, base64::DecodeError> {
         Ok(Self { account: account.into(), key: B64.decode(key_b64.trim())? })
+    }
+
+    pub(crate) fn account(&self) -> &str {
+        &self.account
     }
 
     pub fn into_policy(self) -> Arc<dyn Policy> {

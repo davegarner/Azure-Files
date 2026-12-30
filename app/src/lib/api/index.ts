@@ -12,6 +12,8 @@ import type {
   CommandError,
   DeletePolicy,
   DragOutResult,
+  Features,
+  FileVersion,
   FolderStats,
   ListPage,
   OpenResult,
@@ -20,6 +22,7 @@ import type {
   SaveBackResult,
   SearchPage,
   Settings,
+  ShareLink,
   TransferInfo,
   TransferItem,
   TransferKind,
@@ -129,6 +132,20 @@ export const api = {
   deleteContainer: (accountId: string, name: string) => invoke<void>("delete_container", { accountId, name }),
   getBlobProperties: (accountId: string, container: string, name: string) =>
     invoke<BlobProperties>("get_blob_properties", { accountId, container, name }),
+  getFeatures: (accountId: string) => invoke<Features>("get_features", { accountId }),
+  /** A read-only link to `name` (a folder if it ends in "/") that lasts `lifetimeSecs`. */
+  shareLink: (accountId: string, container: string, name: string, lifetimeSecs: number, organization: boolean) =>
+    invoke<ShareLink>("share_link", { accountId, container, name, lifetimeSecs, organization }),
+  setTier: (accountId: string, container: string, blobs: string[], folders: string[], tier: string) =>
+    invoke<BulkResult>("set_tier", { accountId, container, blobs, folders, tier }),
+  /** Newest first, the current one included. */
+  listVersions: (accountId: string, container: string, name: string) =>
+    invoke<FileVersion[]>("list_versions", { accountId, container, name }),
+  restoreVersion: (accountId: string, container: string, name: string, version: string) =>
+    invoke<void>("restore_version", { accountId, container, name, version }),
+  /** Queue a download of an earlier version to `localPath`. */
+  saveVersion: (accountId: string, container: string, name: string, version: string, size: number, localPath: string) =>
+    invoke<number>("save_version", { accountId, container, name, version, size, localPath }),
   openBlob: (accountId: string, container: string, blob: BlobEntry, withApp: string | null = null) =>
     invoke<OpenResult>("open_blob", {
       accountId,

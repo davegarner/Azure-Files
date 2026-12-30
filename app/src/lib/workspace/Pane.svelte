@@ -4,6 +4,7 @@
   import { onDestroy, untrack } from "svelte";
   import { api, toError, type Account, type CommandError, type TransferInfo } from "$lib/api";
   import BlobBrowser from "$lib/browser/BlobBrowser.svelte";
+  import UsageDialog from "$lib/browser/UsageDialog.svelte";
   import PromptDialog from "$lib/shared/PromptDialog.svelte";
   import type { Commands } from "$lib/shared/commands";
   import { ContextMenu, menuText, SEPARATOR, type MenuEntry } from "$lib/shared/nativeMenu";
@@ -45,6 +46,8 @@
   let browser = $state<ReturnType<typeof BlobBrowser> | null>(null);
   let containerPrompt = $state<{ kind: "create" } | { kind: "delete"; name: string } | null>(null);
   let containerNotice = $state("");
+  /** The container whose use of space is shown. */
+  let usageOf = $state<string | null>(null);
 
   const account = $derived(accounts.find((a) => a.id === accountId) ?? null);
   /** What this account calls its top-level roots. */
@@ -249,8 +252,10 @@
         {#each containers as c}
           <li class="container-row">
             <button class="row-link" onclick={() => onchange({ container: c, prefix: "" })}>🗄️ {c}</button>
+            <button class="icon-btn" title={`What takes up the space in ${c}`} aria-label={`Storage breakdown of ${c}`}
+              onclick={() => (usageOf = c)}>📊</button>
             {#if canManageRoots}
-              <button class="icon-btn" title={`Delete ${rootWord} ${c}`} aria-label={`Delete ${rootWord} ${c}`}
+              <button class="icon-btn danger" title={`Delete ${rootWord} ${c}`} aria-label={`Delete ${rootWord} ${c}`}
                 onclick={() => (containerPrompt = { kind: "delete", name: c })}>🗑</button>
             {/if}
           </li>
@@ -283,6 +288,22 @@
     onsubmit={deleteContainer}
     oncancel={() => (containerPrompt = null)}
   />
+{/if}
+
+{#if usageOf !== null && accountId}
+  <UsageDialog {accountId} container={usageOf} prefix=""
+    explain={(e) => {
+      const err = toError(e);
+      if (err.code !== "sign_in_required") return err.message;
+      usageOf = null;
+      listError = err;
+    }}
+    onopen={(prefix) => {
+      const opened = usageOf;
+      usageOf = null;
+      onchange({ container: opened, prefix });
+    }}
+    onclose={() => (usageOf = null)} />
 {/if}
 
 <style>
@@ -398,6 +419,13 @@
     padding: 4px 12px;
   }
   .icon-btn:hover {
+    color: var(--text);
+  }
+  .icon-btn.danger {
+    background: none;
+    border: none;
+  }
+  .icon-btn.danger:hover {
     color: var(--danger);
   }
   .notice {

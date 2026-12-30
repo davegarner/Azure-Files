@@ -1,8 +1,9 @@
 import type { BlobEntry } from "$lib/api";
+import { isImage } from "$lib/shared/images";
+import { extensionOf } from "$lib/shared/paths";
 
 export type PreviewKind = "image" | "pdf" | "text" | "none";
 
-const IMAGE = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif", "heic", "heif", "tif", "tiff"]);
 const BINARY = new Set(
   ("zip gz tgz bz2 xz 7z rar tar iso dmg pkg exe msi dll so dylib bin dat class jar " +
     "doc docx xls xlsx ppt pptx odt ods odp pages numbers key " +
@@ -12,20 +13,14 @@ const BINARY = new Set(
 
 /** How to preview a file, by its extension. Unknown kinds are tried as text. */
 export function previewKind(b: BlobEntry): PreviewKind {
-  const leaf = b.name.slice(b.name.lastIndexOf("/") + 1);
-  const dot = leaf.lastIndexOf(".");
-  const ext = dot >= 0 ? leaf.slice(dot + 1).toLowerCase() : "";
-  if (IMAGE.has(ext)) return "image";
+  if (isImage(b)) return "image";
+  const ext = extensionOf(b.name);
   if (ext === "pdf") return "pdf";
   if (BINARY.has(ext)) return "none";
   const type = b.contentType ?? "";
-  if (ext === "" && type.startsWith("image/")) return "image";
   if (ext === "" && type === "application/pdf") return "pdf";
   return "text";
 }
-
-/** Type for the browser engine; SVG needs it, the others are recognised anyway. */
-export const imageType = (name: string) => (name.toLowerCase().endsWith(".svg") ? "image/svg+xml" : "");
 
 /** File content as text; null when it isn't text. */
 export function decodeText(data: ArrayBuffer): string | null {

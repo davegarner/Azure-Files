@@ -16,6 +16,9 @@ export class Extras {
   /** The items whose details are being edited. */
   detailsOf = $state.raw<{ blobs: string[]; folders: string[] } | null>(null);
 
+  /** The folder whose use of space is shown ("" for the container). */
+  usageOf = $state<string | null>(null);
+
   readonly #place: Place;
   readonly #status: Status;
   readonly #selection: Selection;
@@ -41,6 +44,7 @@ export class Extras {
     this.sharing = this.versionsOf = null;
     this.choosingTier = false;
     this.detailsOf = null;
+    this.usageOf = null;
   };
 
   editDetails = () => {

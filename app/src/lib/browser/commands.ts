@@ -45,6 +45,7 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open, 
   const inFolder = !listing.results;
   const searching = inFolder ? "" : "Close the search first";
   const notSingle = single ? "" : "Select one file or folder";
+  const usageFolder = single?.endsWith("/") ? single : inFolder ? listing.prefix : null;
   const features = extras.features;
   const links = features?.shareLinks ?? null;
   const canShare = links !== null && single !== null && (links.folders || !single.endsWith("/"));
@@ -98,6 +99,7 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open, 
     },
     copyToPane: toPane("copy"),
     moveToPane: toPane("move"),
+    usage: { enabled: usageFolder !== null, run: () => (extras.usageOf = usageFolder), reason: searching },
     compare: { enabled: !busy && inFolder, run: copy.compareWithNextPane, reason: searching },
   };
 }

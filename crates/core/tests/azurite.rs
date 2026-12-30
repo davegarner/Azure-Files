@@ -18,6 +18,7 @@ use azure_blob_core::{
     ops::{self, BulkAction, OpError},
     storage::{CancelToken, LinkRequest, TransferError},
     transfers::{download_blob, download_version, read_start, resume_download, resume_upload, Checkpoint, Progress, ReportFn},
+    usage::{usage, Groups, Total},
     AccountClient, ConnectionString, Storage,
 };
 
@@ -359,5 +360,37 @@ async fn many_are_renamed_at_once() {
     assert_eq!(names(&c, &container, "").await, (vec!["g/".to_string()], vec!["1".into(), "2".into(), "taken".into()]));
     assert_eq!(names(&c, &container, "g/").await, (vec!["g/s/".to_string()], vec!["g/x".into()]));
     assert_eq!(read_start(&c, &container, "1", 9).await.unwrap(), b"2"[..]);
+    c.delete_root(&container).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn usage_adds_up_a_container_and_a_folder() {
+    let c = client();
+    let container = fresh_container(&c).await;
+    for (name, size) in [("a.TXT", 10), ("pics/1.jpg", 300), ("pics/old/2.jpg", 200), ("docs/x.txt", 50)] {
+        put(&c, &container, name, &vec![b'x'; size]).await;
+    }
+    ops::set_tier(&c, &container, &["docs/x.txt".into()], &[], "Cool").await.unwrap();
+    let brief = |g: &Groups| g.list.iter().map(|g| (g.name.clone(), g.total.bytes)).collect::<Vec<_>>();
+    let of = |list: &[(&str, u64)]| list.iter().map(|(n, b)| (n.to_string(), *b)).collect::<Vec<_>>();
+
+    let heard = std::sync::Mutex::new(Total::default());
+    let found = |t: Total| *heard.lock().unwrap() = t;
+    let all = usage(&c, &container, "", &found, &CancelToken::new()).await.unwrap();
+    assert!(all.complete);
+    assert_eq!(all.total, Total { files: 4, bytes: 560 });
+    assert_eq!(*heard.lock().unwrap(), all.total);
+    assert_eq!(brief(&all.folders), of(&[("pics", 500), ("docs", 50), ("", 10)]));
+    assert_eq!(brief(&all.types), of(&[("jpg", 500), ("txt", 60)]));
+    assert_eq!(brief(&all.tiers), of(&[("Hot", 510), ("Cool", 50)]));
+    assert_eq!(all.largest[0].name, "pics/1.jpg");
+
+    let pics = usage(&c, &container, "pics/", &|_| {}, &CancelToken::new()).await.unwrap();
+    assert_eq!(brief(&pics.folders), of(&[("", 300), ("old", 200)]));
+
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    assert!(!usage(&c, &container, "", &|_| {}, &stopped).await.unwrap().complete);
     c.delete_root(&container).await.unwrap();
 }

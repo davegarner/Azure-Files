@@ -1,31 +1,19 @@
 //! Tauri commands that compare two folders.
 
-use std::sync::Mutex;
-
 use azure_blob_core::{
     accounts::AccountService,
     compare::{compare, Comparison, Folder},
-    storage::CancelToken,
 };
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, State};
 
+use super::current::Current;
 use crate::error::CommandError;
 
 /// How many files were found so far.
 const PROGRESS_EVENT: &str = "compare-progress";
 
-/// The comparison under way; there is one at a time.
-#[derive(Default)]
-pub struct CurrentCompare(Mutex<CancelToken>);
-
-impl CurrentCompare {
-    fn replace(&self) -> CancelToken {
-        let new = CancelToken::new();
-        std::mem::replace(&mut *self.0.lock().expect("compare lock"), new.clone()).cancel();
-        new
-    }
-}
+pub struct Comparing;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,7 +29,7 @@ pub struct FolderArg {
 pub async fn compare_folders(
     app: AppHandle,
     accounts: State<'_, AccountService>,
-    current: State<'_, CurrentCompare>,
+    current: State<'_, Current<Comparing>>,
     source: FolderArg,
     dest: FolderArg,
 ) -> Result<Option<Comparison>, CommandError> {
@@ -57,6 +45,6 @@ pub async fn compare_folders(
 }
 
 #[tauri::command]
-pub fn stop_compare(current: State<'_, CurrentCompare>) {
+pub fn stop_compare(current: State<'_, Current<Comparing>>) {
     current.replace();
 }

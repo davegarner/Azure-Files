@@ -22,6 +22,7 @@ use azure_blob_core::{
     backends::s3::{S3Client, S3Config},
     storage::{CancelToken, ContinueFrom, FileVersion, LinkRequest, SessionSlot, TransferError, UploadSession},
     transfers::{download_blob, download_version, resume_download, resume_upload, Checkpoint, Progress, ReportFn},
+    usage::usage,
     ErrorKind, Storage,
 };
 
@@ -212,6 +213,9 @@ async fn console_style_folder_markers() {
     assert_eq!(names(&c, &bucket, "photos/").await, (vec![], vec!["photos/a.txt".to_string()]));
     let stats = folder_stats(&c, &bucket, "photos/", 5).await.unwrap();
     assert_eq!((stats.files, stats.bytes), (1, 5));
+    let u = usage(&c, &bucket, "", &|_| {}, &CancelToken::new()).await.unwrap();
+    assert_eq!((u.total.files, u.total.bytes, u.folders.list[0].name.as_str()), (1, 5, "photos"));
+    assert_eq!(u.tiers.list[0].name, "STANDARD");
 
     let r = ops::delete_selection(&c, &bucket, &[], &["photos/".into()]).await.unwrap();
     assert_eq!((r.succeeded, r.failed.len()), (2, 0));

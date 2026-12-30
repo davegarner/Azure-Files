@@ -293,6 +293,33 @@ export interface Comparison {
   same: number;
 }
 
+export interface Total {
+  files: number;
+  bytes: number;
+}
+
+/** Totals by name, largest first; `more` smaller ones are only in `rest`. */
+export interface UsageGroups {
+  /** The name is empty for files that have none (no subfolder, extension or tier). */
+  list: (Total & { name: string })[];
+  more: number;
+  rest: Total;
+}
+
+/** What takes up the space below a folder. */
+export interface Usage {
+  total: Total;
+  /** Folders directly below it. */
+  folders: UsageGroups;
+  /** Extensions, without the dot. */
+  types: UsageGroups;
+  tiers: UsageGroups;
+  /** Full names, largest first. */
+  largest: { name: string; size: number; lastModifiedMs: number | null }[];
+  /** False when stopped: only what was counted until then. */
+  complete: boolean;
+}
+
 /** A newer version of the app. */
 export interface UpdateInfo {
   version: string;

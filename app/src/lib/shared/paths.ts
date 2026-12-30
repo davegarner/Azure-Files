@@ -6,6 +6,13 @@ export function leaf(full: string): string {
   return trimmed.slice(trimmed.lastIndexOf("/") + 1);
 }
 
+/** "a/Photo.JPG" -> "jpg"; empty when there is none. */
+export function extensionOf(name: string): string {
+  const own = leaf(name);
+  const dot = own.lastIndexOf(".");
+  return dot >= 0 ? own.slice(dot + 1).toLowerCase() : "";
+}
+
 /** The folder an item is in ("" at the container root). */
 export function parentOf(key: string): string {
   const t = key.endsWith("/") ? key.slice(0, -1) : key;

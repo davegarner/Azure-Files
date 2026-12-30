@@ -125,14 +125,26 @@ export class Selection {
     if (this.#anchor === null) this.#anchor = it.key;
   }
 
-  /** Arrow keys: move `delta` rows, extending the range or not. Returns the row reached. */
+  /**
+   * Arrow keys: move `delta` items (a row of a grid is several), extending the
+   * range or not. Returns the item reached.
+   */
   move(delta: number, extend: boolean): string | null {
-    const list = this.#listing.items.filter(this.isSelectable);
-    if (list.length === 0) return null;
-    const idx = list.findIndex((i) => i.key === this.#cursor);
-    const next = idx < 0 ? (delta > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, idx + delta));
-    if (extend) this.rangeTo(list[next]);
-    else this.only(list[next]);
-    return list[next].key;
+    const items = this.#listing.items;
+    const usable = (i: number) => i >= 0 && i < items.length && this.isSelectable(items[i]);
+    const from = items.findIndex((i) => i.key === this.#cursor);
+    const step = from < 0 ? Math.sign(delta) : delta;
+    let to = from < 0 ? (delta > 0 ? 0 : items.length - 1) : from + delta;
+    while (to >= 0 && to < items.length && !usable(to)) to += step;
+    if (!usable(to)) {
+      if (from < 0) return null;
+      // Down into a last row that is too short: its last item.
+      const last = items.length - 1;
+      const row = (i: number) => Math.floor(i / Math.abs(delta));
+      to = delta > 1 && row(last) > row(from) && usable(last) ? last : from;
+    }
+    if (extend) this.rangeTo(items[to]);
+    else this.only(items[to]);
+    return items[to].key;
   }
 }

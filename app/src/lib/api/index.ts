@@ -26,10 +26,12 @@ import type {
   SearchPage,
   Settings,
   ShareLink,
+  Total,
   TransferInfo,
   TransferItem,
   TransferKind,
   UpdateInfo,
+  Usage,
 } from "./types";
 
 export type * from "./types";
@@ -145,6 +147,12 @@ export const api = {
   /** Files found so far. */
   onCompareProgress: (cb: (found: number) => void): Promise<UnlistenFn> =>
     listen<number>("compare-progress", (e) => cb(e.payload)),
+  /** What takes up the space below `prefix`; one at a time. */
+  folderUsage: (accountId: string, container: string, prefix: string) =>
+    invoke<Usage>("folder_usage", { accountId, container, prefix }),
+  /** End it early: it then gives what it has counted. */
+  stopUsage: () => invoke<void>("stop_usage"),
+  onUsageProgress: (cb: (soFar: Total) => void): Promise<UnlistenFn> => listen<Total>("usage-progress", (e) => cb(e.payload)),
   createFolder: (accountId: string, container: string, parent: string, name: string) =>
     invoke<string>("create_folder", { accountId, container, parent, name }),
   createContainer: (accountId: string, name: string) => invoke<void>("create_container", { accountId, name }),

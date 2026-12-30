@@ -36,6 +36,7 @@ listing.rs      recursive listing, existence checks, folder totals
 search.rs       find files by name, a page at a time
 rename.rs       rename many at once, in an order that never overwrites
 compare.rs      what one folder has that another lacks, by name, size and date
+usage.rs        what takes up the space in a folder; keeps totals, not the listing
 speed.rs        the upload and download limits, shared by the whole process
 ops.rs          delete, restore, purge, rename, paste, new folder, tiers, details
 transfers/
@@ -101,7 +102,8 @@ routes/+page.svelte     panes, dialogs, accounts
 lib/api/                typed commands and events (index.ts), their data (types.ts)
 lib/shared/             used by several features: pane registry and in-app drag,
                         clipboard, favourites and recent folders, native
-                        menus, command types, paths, formatting, PromptDialog
+                        menus, command types, paths, formatting, which files are images,
+                        PromptDialog
 lib/workspace/          Pane, CommandBar, saved layout
 lib/browser/            browsing one container
 lib/preview/            the selected file beside the panes
@@ -121,7 +123,7 @@ connects them; each part is given only the parts it uses.
 | `status` | error, notice, busy flags; sends sign-in errors to the pane |
 | `listing` | folder shown, paging, filter, sort, totals; drops out-of-date responses |
 | `search` | search below a folder; its results replace the rows of `listing` |
-| `extras` | what only some accounts can do: share links, access tiers, details, earlier versions |
+| `extras` | what only some accounts can do: share links, access tiers, details, earlier versions; which folder the storage breakdown is for |
 | `selection` | selected rows, ranges, what the selection allows |
 | `conflicts` | the Overwrite / Skip question |
 | `edit` | rename one or many (`newNames.ts` makes the names), new folder, delete, restore, purge, Properties |
@@ -130,6 +132,11 @@ connects them; each part is given only the parts it uses.
 | `open` | open, open with, Quick Look |
 | `rowDrag` | drags inside the app |
 | `fileDrag` | files dragged from or to Finder / Explorer |
+
+`FileTable` and `GridView` show the same `listing` and `selection`; `viewMode.svelte.ts`
+remembers which one each pane uses. `thumbnails.ts` reads and shrinks images, three at a
+time, for the tiles on screen, and keeps up to 50 MB of the results in memory.
+`UsageDialog` is also used by `Pane.svelte`, for a container in its list.
 
 `commands.ts` says what can be done now. The button bar, the menus (`menu.ts`)
 and the Rename and Delete keys (`keyboard.ts`) all use it.

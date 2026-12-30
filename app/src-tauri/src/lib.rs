@@ -61,7 +61,8 @@ pub fn run() {
             ));
             app.manage(watch::OpenedFiles::default());
             app.manage(updates::FoundUpdate::default());
-            app.manage(commands::compare::CurrentCompare::default());
+            app.manage(commands::current::Current::<commands::compare::Comparing>::default());
+            app.manage(commands::current::Current::<commands::usage::Counting>::default());
             watch::start_watcher(app.handle().clone());
 
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
@@ -132,6 +133,8 @@ pub fn run() {
             commands::between::start_between_accounts,
             commands::compare::compare_folders,
             commands::compare::stop_compare,
+            commands::usage::folder_usage,
+            commands::usage::stop_usage,
             commands::items::share_link,
             commands::items::set_tier,
             commands::items::get_details,

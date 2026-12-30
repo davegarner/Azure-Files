@@ -2,7 +2,10 @@
 
 use serde::Serialize;
 
-use crate::storage::{BlobEntry, Result, Storage};
+use crate::{
+    listing::is_file,
+    storage::{BlobEntry, Result, Storage},
+};
 
 /// One step of a search: the matches in one page of the listing.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
@@ -30,8 +33,7 @@ pub async fn search_page(
     let matches = page
         .blobs
         .into_iter()
-        // Names ending in "/" are folder markers (S3 consoles create them).
-        .filter(|b| !b.is_directory && !b.deleted && !b.name.ends_with('/'))
+        .filter(is_file)
         .filter(|b| pattern.matches(b.name.strip_prefix(prefix).unwrap_or(&b.name)))
         .collect();
     Ok(SearchPage { matches, scanned, next_marker: page.next_marker })

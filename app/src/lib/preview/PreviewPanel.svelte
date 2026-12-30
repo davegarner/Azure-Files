@@ -3,8 +3,9 @@
   // big files only when asked to.
   import { api, toError, type BlobEntry } from "$lib/api";
   import { formatDate, formatSize } from "$lib/shared/format";
+  import { imageType } from "$lib/shared/images";
   import { leaf } from "$lib/shared/paths";
-  import { decodeText, imageType, previewKind } from "./kind";
+  import { decodeText, previewKind } from "./kind";
   import PdfView from "./PdfView.svelte";
 
   let {

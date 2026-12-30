@@ -37,7 +37,10 @@ storage the way you would in Finder or Explorer. It works with:
 - Work in up to four panes at once, each showing its own account and folder
 - Filter and sort a folder, or search everything below it by name
 - Preview images, PDFs and text beside the file list, or use Quick Look on a Mac
+- Show a folder as a list, or as a grid with thumbnails of images
 - See folder sizes, file counts and file properties
+- See what takes up the space in a folder or container: by subfolder, file type and access
+  tier, and the largest files
 - Keep favourite folders, and go back to recent ones
 
 ### Upload and download
@@ -111,7 +114,8 @@ The Windows version is older and [lacks some of these](#windows-64-bit).
 The newest Windows version is 0.1.7. Search, sorting, previews, favourites, copying
 between accounts, share links, access tiers, earlier versions, resuming transfers,
 updates from inside the app, comparing folders, speed limits, notifications, renaming many
-files and editing file details came later, so for now they are only in the macOS version.
+files, editing file details, the storage breakdown and the grid with thumbnails came later,
+so for now they are only in the macOS version.
 
 1. Download the file ending in `x64-setup.exe` from
    [v0.1.7](https://github.com/davegarner/Azure-Files/releases/tag/v0.1.7)
@@ -238,6 +242,22 @@ container; you can stop it at any time.
 beside the list. Images, PDFs and text files are supported. Files over 20 MB load
 only when you ask, except text, where the first 256 KB are shown.
 
+**List or grid.** Choose **Grid** above the files to see them as tiles, with thumbnails of
+images. Each pane remembers its own choice. The storage services have no small versions
+of your pictures, so the app reads each image in full to make its thumbnail. It does that
+only for images you scroll to, and keeps the thumbnails until you close the app. This
+uses your connection, and your storage provider may charge for it, more so for images in
+tiers such as Cool and Cold. Images over 10 MB and archived ones show an icon instead.
+
+**Storage breakdown.** Choose **Breakdown** to see what takes up the space in the selected
+folder, or in the one you are in if none is selected. For a whole container, use the chart
+button next to it in the list of containers. Switch between folders, file types, access
+tiers (storage classes on S3) and the 50 largest files. Click a folder to look into it, or
+a large file to go to the folder it is in. The app reads the full list of files for this,
+which can take a while in a very large container. If you stop it, you see what it counted
+so far. Earlier versions, snapshots and deleted files that are still kept are not included,
+so your bill can show more.
+
 **Favourites and recent folders.** Click the star next to a folder's path to make
 it a favourite. **★ Places** at the top of a pane lists your favourites and the
 folders you visited last.
@@ -361,6 +381,7 @@ system tray. To stop it, choose **Quit** from that icon's menu.
 | Move to next pane | <kbd>F6</kbd> | <kbd>F6</kbd> |
 | Select all | <kbd>⌘A</kbd> | <kbd>Ctrl</kbd>+<kbd>A</kbd> |
 | Filter or search | <kbd>⌘F</kbd> | <kbd>Ctrl</kbd>+<kbd>F</kbd> |
+| Move through the grid | Arrow keys | Arrow keys |
 | Clear selection | <kbd>Esc</kbd> | <kbd>Esc</kbd> |
 | Delete | <kbd>⌘⌫</kbd> | <kbd>Delete</kbd> |
 
@@ -373,6 +394,7 @@ system tray. To stop it, choose **Quit** from that icon's menu.
   `~/Library/Application Support/com.azureblobclient.desktop/`.
 - **Favourites and recent folders** are kept on your computer with the app's
   settings.
+- **Thumbnails** are held in memory only, never saved.
 - **Files you open** are copied to a cache folder on your computer and stay there
   until you clear it. You can change the folder or clear it under **Settings**
   (the gear button).
@@ -389,6 +411,8 @@ though GitHub sees your IP address as any website does. You can turn it off in
   may stay behind after a move.
 - A filter or sort covers the first 10,000 items of a folder by itself. Choose
   **Load more** for the rest. A search shows up to 2,000 files.
+- Thumbnails are made for the image types your system can show. HEIC and TIFF images get
+  one on a Mac only.
 - Restoring an earlier version in Azure puts the file in the account's default tier.
 - The headers and metadata of S3 files over 5 GB can't be edited; tags can.
 - Drives and document libraries can't be created or deleted from the app.

@@ -20,21 +20,24 @@
   import DetailsDialog from "./DetailsDialog.svelte";
   import FileTable from "./FileTable.svelte";
   import FindBar from "./FindBar.svelte";
-  import { handleKey } from "./keyboard";
+  import GridView from "./GridView.svelte";
+  import { handleKey, type ItemView } from "./keyboard";
   import type { Item } from "./listing.svelte";
   import { backgroundMenu, selectionMenu } from "./menu";
   import PropertiesDialog from "./PropertiesDialog.svelte";
   import RenameManyDialog from "./RenameManyDialog.svelte";
   import ShareDialog from "./ShareDialog.svelte";
   import TierDialog from "./TierDialog.svelte";
+  import UsageDialog from "./UsageDialog.svelte";
   import VersionsDialog from "./VersionsDialog.svelte";
+  import { setGrid, showsGrid } from "./viewMode.svelte";
 
   const props: BrowserProps = $props();
   // The object is live: the browser reads each prop when it needs it.
   const browser = untrack(() => new Browser(props));
   const { status, listing, selection, search, conflicts, edit, extras, fileDrag, rowDrag } = browser;
   const menu = new ContextMenu();
-  let table = $state<ReturnType<typeof FileTable> | null>(null);
+  let view = $state<ItemView | null>(null);
   let findBar = $state<ReturnType<typeof FindBar> | null>(null);
 
   export function refresh() {
@@ -97,6 +100,8 @@
   /** The event is for a checkbox or link inside the row, not the row. */
   const onControl = (e: MouseEvent) => (e.target as HTMLElement).closest("input, button") !== null;
 
+  const grid = $derived(showsGrid(props.paneKey));
+
   const onrow = {
     press: (e: PointerEvent, it: Item) => rowDrag.press(e, it),
     click(e: MouseEvent, it: Item) {
@@ -120,6 +125,21 @@
     },
   };
 
+  /** What the list and the grid have in common. */
+  const shown = $derived({
+    listing,
+    selection,
+    onrow,
+    cutKeys: browser.copy.cutKeys,
+    dropOver: rowDrag.over,
+    showEmpty: !listing.loading && !listing.loadingRest && !search.running && listing.items.length === 0 && !status.error,
+    emptyText: listing.results
+      ? "No files with that name."
+      : listing.filter.trim()
+        ? "Nothing here matches the filter."
+        : "This folder is empty. Drop files here to upload.",
+  });
+
   function backgroundContextMenu(e: MouseEvent) {
     e.preventDefault();
     selection.clear();
@@ -127,7 +147,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => handleKey(e, browser, (key) => table?.reveal(key), () => findBar?.focus())}
+<svelte:window onkeydown={(e) => handleKey(e, browser, view, () => findBar?.focus())}
   onkeyup={(e) => rowDrag.active && rowDrag.track(e)} onpointermove={rowDrag.move} onpointerup={rowDrag.release} />
 
 <Breadcrumbs container={props.container} prefix={listing.prefix} crumbs={listing.crumbs} dropOver={rowDrag.over}
@@ -140,6 +160,11 @@
   <label class="toggle-deleted" title={edit.policy?.recycleBin ? "Deleted items are in the recycle bin on the web" : edit.policy?.known && !edit.policy.softDeleteEnabled ? "Soft delete is off for this account" : ""}>
     <input type="checkbox" checked={listing.showDeleted} onchange={listing.toggleDeleted} disabled={status.working || listing.results} /> Show deleted
   </label>
+  <div class="views" role="group" aria-label="View">
+    <button class="secondary small" aria-pressed={!grid} title="Show as a list" onclick={() => setGrid(props.paneKey, false)}>List</button>
+    <button class="secondary small" aria-pressed={grid} title="Show as a grid, with thumbnails of images"
+      onclick={() => setGrid(props.paneKey, true)}>Grid</button>
+  </div>
 </div>
 {#if status.busy || status.notice}
   <p class="status muted">{status.planning ? "Preparing…" : status.working ? "Working…" : status.notice}</p>
@@ -170,9 +195,11 @@
   {#if fileDrag.over}
     <div class="drop-hint">Drop to upload to <strong>{props.container}/{fileDrag.target ?? listing.prefix}</strong></div>
   {/if}
-  <FileTable bind:this={table} {listing} {selection} {onrow} onopen={open} cutKeys={browser.copy.cutKeys} dropOver={rowDrag.over}
-    showEmpty={!listing.loading && !listing.loadingRest && !search.running && listing.items.length === 0 && !status.error}
-    emptyText={listing.results ? "No files with that name." : listing.filter.trim() ? "Nothing here matches the filter." : "This folder is empty. Drop files here to upload."} />
+  {#if grid}
+    <GridView bind:this={view} accountId={props.accountId} container={props.container} {...shown} />
+  {:else}
+    <FileTable bind:this={view} onopen={open} {...shown} />
+  {/if}
 </div>
 
 {#if listing.nextMarker && !listing.loading && !listing.loadingRest}
@@ -242,6 +269,14 @@
     current={extras.currentTier} onconfirm={extras.setTier} onclose={extras.close} />
 {/if}
 
+{#if extras.usageOf !== null}
+  <UsageDialog accountId={props.accountId} container={props.container} prefix={extras.usageOf} explain={extras.explain}
+    onopen={(prefix) => {
+      extras.close();
+      open(prefix);
+    }} onclose={extras.close} />
+{/if}
+
 {#if browser.copy.comparing}
   <CompareDialog {...browser.copy.comparing} onclose={() => (browser.copy.comparing = null)} />
 {/if}
@@ -271,6 +306,19 @@
     align-items: center;
     gap: 6px;
     color: var(--muted);
+  }
+  .views {
+    display: flex;
+  }
+  .views button:first-child {
+    border-radius: 6px 0 0 6px;
+  }
+  .views button:last-child {
+    border-radius: 0 6px 6px 0;
+    border-left: none;
+  }
+  .views button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
   .status {
     margin: -4px 0 8px;

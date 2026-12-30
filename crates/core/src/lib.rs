@@ -7,6 +7,7 @@
 //! ops  transfers      use cases for files and folders
 //! rename              many files and folders at once
 //! compare             what one folder has that another lacks
+//! usage               what takes up the space in a folder
 //! listing  search     recursive listings, shared by the use cases; finding files
 //! backends            Azure Blob, Amazon S3, Microsoft Graph
 //! speed               the user's speed limits; depends on nothing here
@@ -32,6 +33,7 @@ pub mod speed;
 pub mod storage;
 mod time;
 pub mod transfers;
+pub mod usage;
 
 pub use auth::conn_string::{ConnStringError, ConnectionString};
 pub use auth::entra::{EntraConfig, EntraCredential, EntraError, RefreshListener, ONEDRIVE_SCOPE, SHAREPOINT_SCOPE};

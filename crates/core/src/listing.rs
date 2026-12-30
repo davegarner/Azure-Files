@@ -118,10 +118,15 @@ pub struct FolderStats {
     pub truncated: bool,
 }
 
+/// Counts in totals: not a directory, not deleted, and not a folder marker (a
+/// name ending in "/"; S3 consoles create them).
+pub(crate) fn is_file(b: &BlobEntry) -> bool {
+    !b.is_directory && !b.deleted && !b.name.ends_with('/')
+}
+
 impl FolderStats {
     fn add(&mut self, b: &BlobEntry) {
-        // A name ending in "/" is a folder marker (S3 consoles create them).
-        if b.is_directory || b.deleted || b.name.ends_with('/') {
+        if !is_file(b) {
             return;
         }
         self.files += 1;

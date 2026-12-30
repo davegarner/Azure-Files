@@ -111,7 +111,7 @@ Everything not in this table works with all of them.
 ### Windows (64-bit)
 
 1. Download the file ending in `x64-setup.exe` from
-   [v0.8.0](https://github.com/davegarner/Azure-Files/releases/tag/v0.8.0)
+   [v0.9.0](https://github.com/davegarner/Azure-Files/releases/tag/v0.9.0)
    and run it. An `.msi` is there too if you prefer one.
 2. The installer is not code-signed, so SmartScreen may warn you. Choose
    **More info**, then **Run anyway**.

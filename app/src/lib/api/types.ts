@@ -273,8 +273,11 @@ export interface Settings {
   notifyWhenDone: boolean;
 }
 
-/** `missing`: not in the destination; `newer`: same size, but changed later than there; `extra`: only there. */
-export type DifferenceKind = "missing" | "size" | "newer" | "extra";
+/**
+ * `missing`: not in the destination; `newer`: same size, but changed later than there; `extra`: only there.
+ * `conflict`, only in a sync plan: other size, and it was changed there last (or nobody can tell).
+ */
+export type DifferenceKind = "missing" | "size" | "newer" | "conflict" | "extra";
 
 export interface Difference {
   kind: DifferenceKind;
@@ -291,6 +294,23 @@ export interface Comparison {
   differences: Difference[];
   /** Files that seem to be the same. */
   same: number;
+}
+
+/** "up": from this computer to the account. */
+export type SyncDirection = "up" | "down";
+
+export interface SyncStep extends Difference {
+  /** The transfer that settles it; null for `extra`. */
+  item: TransferItem | null;
+}
+
+export interface SyncPlan {
+  /** By kind, then by name. */
+  steps: SyncStep[];
+  /** Files that seem to be the same. */
+  same: number;
+  /** Files that can't be part of it. */
+  skipped: { path: string; reason: string }[];
 }
 
 export interface Total {

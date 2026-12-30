@@ -62,6 +62,7 @@ export class Browser {
     const status = (this.status = new Status((e) => props.onerror(e)));
     const listing = (this.listing = new Listing(props, status, {
       replaced: () => this.selection.clear(),
+      reread: () => this.selection.keepListed(),
       navigated: (prefix) => props.onnavigate(prefix),
       loaded: () => {
         this.search.closed();

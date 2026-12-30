@@ -10,6 +10,7 @@ pub mod current;
 pub mod files;
 pub mod items;
 pub mod settings;
+pub mod sync;
 pub mod transfers;
 pub mod updates;
 pub mod usage;

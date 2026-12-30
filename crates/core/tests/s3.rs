@@ -22,6 +22,8 @@ use azure_blob_core::{
     backends::s3::{S3Client, S3Config},
     storage::{CancelToken, ContinueFrom, FileVersion, LinkRequest, SessionSlot, TransferError, UploadSession},
     transfers::{download_blob, download_version, resume_download, resume_upload, Checkpoint, Progress, ReportFn},
+    compare::{Folder, Kind},
+    sync::{plan, Direction},
     usage::usage,
     ErrorKind, Storage,
 };
@@ -475,5 +477,35 @@ async fn details_change_only_what_is_asked() {
     ops::set_details(&c, &bucket, &["a b.txt".into()], &[], change).await.unwrap();
     let d = c.details(&bucket, "a b.txt").await.unwrap();
     assert_eq!((d.headers.content_language, d.metadata.len(), d.tags.unwrap().len()), (None, 1, 0));
+    remove_bucket(&c, &bucket).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sync_finds_only_what_changed() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    let dir = std::env::temp_dir().join(format!("abc-s3-sync-{}", new_account_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a"), "one").unwrap();
+    std::fs::write(dir.join("b"), "two").unwrap();
+    // The service's dates are whole seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for name in ["a", "b", "there only"] {
+        put(&c, &bucket, &format!("p/{name}"), if name == "a" { b"one" } else { b"two" }).await;
+    }
+    let steps = async |way| {
+        let remote = Folder { storage: &c, container: &bucket, prefix: "p/" };
+        let p = plan(dir.clone(), remote, way, &|_| {}, &CancelToken::new()).await.unwrap().unwrap();
+        (p.steps.into_iter().map(|s| (s.difference.kind, s.difference.path)).collect::<Vec<_>>(), p.same)
+    };
+    assert_eq!(steps(Direction::Up).await, (vec![(Kind::Extra, "there only".into())], 2));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(dir.join("a"), "longer").unwrap();
+    assert_eq!(steps(Direction::Up).await, (vec![(Kind::Size, "a".into()), (Kind::Extra, "there only".into())], 1));
+    let down = steps(Direction::Down).await.0;
+    assert_eq!(down[0], (Kind::Missing, "there only".into()));
+    assert!(down.contains(&(Kind::Conflict, "a".into())), "the change here is not to be undone: {down:?}");
+    std::fs::remove_dir_all(dir).unwrap();
     remove_bucket(&c, &bucket).await;
 }

@@ -60,6 +60,7 @@ export function backgroundMenu(b: Browser): MenuEntry[] {
     SEP,
     entry(c.paste, c.paste?.label ?? "Paste", "CmdOrCtrl+V"),
     SEP,
+    entry(c.sync, "Sync with a Local Folder…"),
     entry(c.compare, "Compare with Next Pane…"),
     entry(c.usage, "Storage Breakdown…"),
     SEP,

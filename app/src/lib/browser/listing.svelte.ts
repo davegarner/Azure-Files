@@ -13,6 +13,8 @@ export type Item = { kind: "folder"; key: string } | { kind: "file"; key: string
 export interface ListingEvents {
   /** Other rows are shown now, or fewer. */
   replaced: () => void;
+  /** The same folder was read again; some rows may be gone. */
+  reread: () => void;
   /** Another folder is shown. */
   navigated: (prefix: string) => void;
   /** A folder was loaded (its first page). */
@@ -85,7 +87,8 @@ export class Listing {
       const { accountId, container } = this.#place;
       const page = await api.listFolder(accountId, container, prefix, append ? this.nextMarker : null, this.showDeleted);
       if (seq !== this.#requestSeq) return;
-      if (!append || prefix !== this.prefix) this.#on.replaced();
+      const again = !append && prefix === this.prefix && !this.results;
+      if (!again && (!append || prefix !== this.prefix)) this.#on.replaced();
       if (this.prefix !== prefix) {
         this.filter = "";
         this.#on.navigated(prefix);
@@ -95,6 +98,7 @@ export class Listing {
       this.folders = append ? [...this.folders, ...page.folders] : page.folders;
       this.blobs = append ? [...this.blobs, ...page.blobs] : page.blobs;
       this.nextMarker = page.nextMarker;
+      if (again) this.#on.reread();
       if (!append) {
         this.#statsGen++;
         this.stats = {};
@@ -184,6 +188,7 @@ export class Listing {
 
   toggleDeleted = () => {
     this.showDeleted = !this.showDeleted;
+    this.#on.replaced();
     this.refresh();
   };
 

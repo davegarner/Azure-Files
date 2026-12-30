@@ -15,6 +15,7 @@
   import { Browser, type BrowserProps } from "./browser.svelte";
   import { browserCommands } from "./commands";
   import CompareDialog from "./CompareDialog.svelte";
+  import SyncDialog from "./SyncDialog.svelte";
   import ConflictDialog from "./ConflictDialog.svelte";
   import DeleteDialog from "./DeleteDialog.svelte";
   import DetailsDialog from "./DetailsDialog.svelte";
@@ -275,6 +276,10 @@
       extras.close();
       open(prefix);
     }} onclose={extras.close} />
+{/if}
+
+{#if extras.syncing}
+  <SyncDialog here={{ accountId: props.accountId, container: props.container, prefix: listing.prefix }} onclose={extras.close} />
 {/if}
 
 {#if browser.copy.comparing}

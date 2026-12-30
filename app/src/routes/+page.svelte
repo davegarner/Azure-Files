@@ -15,6 +15,7 @@
   import PreviewPanel from "$lib/preview/PreviewPanel.svelte";
   import { drag, getPane } from "$lib/shared/panes.svelte";
   import { forgetAccount } from "$lib/shared/places.svelte";
+  import { forgetSyncs } from "$lib/shared/syncs.svelte";
   import { emptyPane, LAYOUTS, loadWorkspace, saveWorkspace, type Layout, type PaneState } from "$lib/workspace/layout";
 
   const saved0 = loadWorkspace();
@@ -118,6 +119,7 @@
     }
     accounts = accounts.filter((a) => a.id !== id);
     forgetAccount(id);
+    forgetSyncs(id);
     panes = panes.map((p) => (p.accountId === id ? emptyPane() : p));
   }
 

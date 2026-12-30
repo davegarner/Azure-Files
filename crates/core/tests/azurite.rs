@@ -18,6 +18,8 @@ use azure_blob_core::{
     ops::{self, BulkAction, OpError},
     storage::{CancelToken, LinkRequest, TransferError},
     transfers::{download_blob, download_version, read_start, resume_download, resume_upload, Checkpoint, Progress, ReportFn},
+    compare::{Folder, Kind},
+    sync::{plan, Direction, Plan},
     usage::{usage, Groups, Total},
     AccountClient, ConnectionString, Storage,
 };
@@ -393,4 +395,77 @@ async fn usage_adds_up_a_container_and_a_folder() {
     stopped.cancel();
     assert!(!usage(&c, &container, "", &|_| {}, &stopped).await.unwrap().complete);
     c.delete_root(&container).await.unwrap();
+}
+
+/// Sync up, change things on both sides, sync up again, then down elsewhere.
+#[tokio::test]
+#[ignore]
+async fn one_way_sync() {
+    let c = client();
+    let container = fresh_container(&c).await;
+    let top = std::env::temp_dir().join(format!("abc-sync-{}", new_account_id()));
+    let (dir, other) = (top.join("here"), top.join("other"));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    for (name, text) in [("a.txt", "one"), ("sub/b & ü.txt", "two"), ("c.txt", "three")] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let check = async |dir: &std::path::Path, way: Direction| -> Plan {
+        let remote = Folder { storage: &c, container: &container, prefix: "backup/" };
+        plan(dir.to_path_buf(), remote, way, &|_| {}, &CancelToken::new()).await.unwrap().unwrap()
+    };
+    let kinds = |p: &Plan| p.steps.iter().map(|s| (s.difference.kind, s.difference.path.clone())).collect::<Vec<_>>();
+    let run = async |p: &Plan, way: Direction| {
+        for s in p.steps.iter().filter(|s| s.difference.kind != Kind::Conflict) {
+            let Some(i) = &s.item else { continue };
+            let (local, point, none) = (std::path::Path::new(&i.local_path), Checkpoint::default(), CancelToken::new());
+            let quiet: ReportFn = Arc::new(|_: Progress| {});
+            match way {
+                Direction::Up => resume_upload(&c, &container, &i.blob_name, local, &point, quiet, &none).await.unwrap(),
+                Direction::Down => resume_download(&c, &container, &i.blob_name, None, local, &point, quiet, &none).await.unwrap(),
+            };
+        }
+    };
+    // The service's dates are whole seconds.
+    let pause = || tokio::time::sleep(Duration::from_millis(1100));
+
+    pause().await;
+    let p = check(&dir, Direction::Up).await;
+    assert_eq!((p.steps.len(), p.same), (3, 0));
+    run(&p, Direction::Up).await;
+    let p = check(&dir, Direction::Up).await;
+    assert_eq!((kinds(&p), p.same), (vec![], 3), "nothing to do the second time");
+
+    pause().await;
+    std::fs::write(dir.join("a.txt"), "ONE").unwrap(); // same size
+    std::fs::write(dir.join("sub/b & ü.txt"), "two and more").unwrap();
+    std::fs::remove_file(dir.join("c.txt")).unwrap();
+    put(&c, &container, "backup/theirs.txt", b"x").await;
+    let p = check(&dir, Direction::Up).await;
+    let expected = [(Kind::Size, "sub/b & ü.txt"), (Kind::Newer, "a.txt"), (Kind::Extra, "c.txt"), (Kind::Extra, "theirs.txt")];
+    assert_eq!(kinds(&p), expected.map(|(k, n)| (k, n.to_string())));
+    pause().await;
+    run(&p, Direction::Up).await;
+    assert_eq!(read_start(&c, &container, "backup/a.txt", 10).await.unwrap(), b"ONE");
+    assert_eq!(names(&c, &container, "backup/").await.1.len(), 3, "nothing was deleted");
+
+    pause().await;
+    let p = check(&other, Direction::Down).await;
+    assert_eq!(p.steps.len(), 4);
+    run(&p, Direction::Down).await;
+    assert_eq!(std::fs::read(other.join("sub").join("b & ü.txt")).unwrap(), b"two and more");
+    assert_eq!(check(&other, Direction::Down).await.same, 4);
+
+    // Changed here since: not to be replaced by the older one there.
+    std::fs::write(other.join("c.txt"), "my own version").unwrap();
+    assert_eq!(kinds(&check(&other, Direction::Down).await), [(Kind::Conflict, "c.txt".to_string())]);
+
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    let remote = Folder { storage: &c, container: &container, prefix: "" };
+    assert!(plan(dir, remote, Direction::Up, &|_| {}, &stopped).await.unwrap().is_none());
+    let missing = Folder { storage: &c, container: &container, prefix: "" };
+    assert!(plan(top.join("no"), missing, Direction::Down, &|_| {}, &CancelToken::new()).await.is_err());
+    c.delete_root(&container).await.unwrap();
+    std::fs::remove_dir_all(top).unwrap();
 }

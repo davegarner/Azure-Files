@@ -100,6 +100,7 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open, 
     copyToPane: toPane("copy"),
     moveToPane: toPane("move"),
     usage: { enabled: usageFolder !== null, run: () => (extras.usageOf = usageFolder), reason: searching },
+    sync: { enabled: !busy && inFolder, run: () => (extras.syncing = true), reason: searching },
     compare: { enabled: !busy && inFolder, run: copy.compareWithNextPane, reason: searching },
   };
 }

@@ -7,6 +7,7 @@
 //! ops  transfers      use cases for files and folders
 //! rename              many files and folders at once
 //! compare             what one folder has that another lacks
+//! sync                what to transfer to bring a folder up to date with a local one, or back
 //! usage               what takes up the space in a folder
 //! listing  search     recursive listings, shared by the use cases; finding files
 //! backends            Azure Blob, Amazon S3, Microsoft Graph
@@ -31,6 +32,7 @@ pub mod search;
 pub mod secrets;
 pub mod speed;
 pub mod storage;
+pub mod sync;
 mod time;
 pub mod transfers;
 pub mod usage;

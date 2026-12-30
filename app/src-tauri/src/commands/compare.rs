@@ -18,9 +18,9 @@ pub struct Comparing;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderArg {
-    account_id: String,
-    container: String,
-    prefix: String,
+    pub(super) account_id: String,
+    pub(super) container: String,
+    pub(super) prefix: String,
 }
 
 /// What `source` has that `dest` lacks, and the other way round. `None` when

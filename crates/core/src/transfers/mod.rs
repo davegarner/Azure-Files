@@ -8,6 +8,7 @@ pub mod between;
 pub mod plan;
 mod resume;
 
+pub(crate) use resume::is_partial;
 pub use resume::{resume_download, resume_upload, Checkpoint, Progress, ReportFn, ResumePoint};
 
 use std::{

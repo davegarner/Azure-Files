@@ -49,6 +49,7 @@ storage the way you would in Finder or Explorer. It works with:
 - Drag files in from Finder or Explorer, and out again
 - Pause and resume transfers, even after closing the app
 - Carry on by itself after a dropped connection
+- Sync a folder one way, up or down: see what is new or changed, then transfer only that
 - Choose whether to overwrite or skip when a name is already taken
 - Limit the upload and download speed
 - Get a notification when longer transfers finish
@@ -295,6 +296,20 @@ there replaces it. Files that are only in the other folder are listed and left a
 does not look inside the files, so a change that keeps the size can be missed if the copy
 there is newer.
 
+**Sync a folder.** Open the folder in storage and choose **Sync**, then choose a folder on
+your computer and the direction: upload changes from this computer, or download changes to
+it. **Check** lists what is new or changed, subfolders included, and nothing is transferred
+until you confirm. The app remembers the pair, so the next time you only need **Check**.
+
+- A sync goes one way and never deletes anything. Files that are only on the receiving side
+  are listed and left alone.
+- A file that was changed last on the receiving side, and has another size there, is listed
+  separately and not ticked, because syncing would undo that change.
+- It goes by names, sizes and dates and does not look inside the files. A change that keeps
+  the size can be missed if the copy on the receiving side is newer.
+- It runs when you ask for it, not by itself.
+- Empty folders, links to other places, and system files such as `.DS_Store` are left out.
+
 **Speed limits and notifications.** Under **Settings** (the gear button) you can limit
 how fast the app uploads and downloads, from 0.1 MB/s. A limit counts for all transfers
 together and also applies to those already running. The app tells you when transfers
@@ -410,8 +425,10 @@ though GitHub sees your IP address as any website does. You can turn it off in
 - Drives and document libraries can't be created or deleted from the app.
 - OneDrive and SharePoint support has only been tested against a simulated service.
 - Amazon S3 support has only been tested against a local S3-compatible server.
-- There is no automatic folder sync. **Compare** shows what differs and copies it when
-  you say so.
+- **Sync** goes one way, runs only when you ask, and never deletes or renames anything: a
+  file you renamed or moved is transferred again under its new name, and the old one stays.
+- SharePoint can change the size of Office files when they are uploaded. A sync then lists
+  them as changed there each time; leave them unticked.
 
 If you try one of the less-tested services, please
 [report how it went](https://github.com/davegarner/Azure-Files/issues).

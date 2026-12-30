@@ -88,6 +88,11 @@ export class Selection {
     this.#anchor = this.#cursor = null;
   };
 
+  /** After a refresh, which can come at any time: only rows that are gone are deselected. */
+  keepListed() {
+    if (this.count > 0) this.#set(this.#listing.items.filter((i) => this.has(i) && this.isSelectable(i)));
+  }
+
   only(it: Item) {
     this.#set([it]);
     this.#anchor = this.#cursor = it.key;

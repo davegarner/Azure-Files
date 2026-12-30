@@ -134,6 +134,12 @@ fn part_path(dest: &Path, tag: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Named like the partial file of a download, perhaps one that is paused.
+pub(crate) fn is_partial(name: &str) -> bool {
+    let tag = name.strip_suffix(".part").and_then(|n| n.rsplit_once('.')).map(|(_, tag)| tag);
+    tag.is_some_and(|t| t.len() == 6 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 fn new_tag() -> String {
     let mut b = [0u8; 3];
     getrandom::fill(&mut b).expect("OS random number generator unavailable");

@@ -62,6 +62,7 @@ pub fn run() {
             app.manage(watch::OpenedFiles::default());
             app.manage(updates::FoundUpdate::default());
             app.manage(commands::current::Current::<commands::compare::Comparing>::default());
+            app.manage(commands::current::Current::<commands::sync::Planning>::default());
             app.manage(commands::current::Current::<commands::usage::Counting>::default());
             watch::start_watcher(app.handle().clone());
 
@@ -133,6 +134,8 @@ pub fn run() {
             commands::between::start_between_accounts,
             commands::compare::compare_folders,
             commands::compare::stop_compare,
+            commands::sync::plan_sync,
+            commands::sync::stop_sync,
             commands::usage::folder_usage,
             commands::usage::stop_usage,
             commands::items::share_link,

@@ -27,6 +27,7 @@ export type CommandId =
   | "copyToPane"
   | "moveToPane"
   | "compare"
+  | "sync"
   | "usage";
 
 export interface Command {

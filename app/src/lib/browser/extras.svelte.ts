@@ -19,6 +19,9 @@ export class Extras {
   /** The folder whose use of space is shown ("" for the container). */
   usageOf = $state<string | null>(null);
 
+  /** The sync dialog is open. */
+  syncing = $state(false);
+
   readonly #place: Place;
   readonly #status: Status;
   readonly #selection: Selection;
@@ -45,6 +48,7 @@ export class Extras {
     this.choosingTier = false;
     this.detailsOf = null;
     this.usageOf = null;
+    this.syncing = false;
   };
 
   editDetails = () => {

@@ -23,11 +23,15 @@ pub struct Folder<'a> {
 pub enum Kind {
     /// Not in the destination.
     Missing,
-    /// In both, with different sizes.
+    /// In both, with different sizes. In a sync plan the source is also the
+    /// one changed last (see [`Kind::Conflict`]).
     Size,
     /// In both with the same size, but the source was changed after the
     /// destination: it may have other contents.
     Newer,
+    /// In both with different sizes, but the destination was changed last, or
+    /// nobody can tell. Only in a sync plan: copying would undo that change.
+    Conflict,
     /// Only in the destination.
     Extra,
 }
@@ -88,7 +92,7 @@ pub async fn compare(
 }
 
 /// Every file below the folder, with its name below it.
-async fn files(f: Folder<'_>, count: &(dyn Fn(usize) + Sync), cancel: &CancelToken) -> Result<Option<Vec<BlobEntry>>> {
+pub(crate) async fn files(f: Folder<'_>, count: &(dyn Fn(usize) + Sync), cancel: &CancelToken) -> Result<Option<Vec<BlobEntry>>> {
     let mut out: Vec<BlobEntry> = Vec::new();
     let mut marker: Option<String> = None;
     loop {
@@ -116,7 +120,12 @@ async fn files(f: Folder<'_>, count: &(dyn Fn(usize) + Sync), cancel: &CancelTok
 }
 
 /// `fold`: names differing only in upper and lower case are the same file.
-fn differences(source: Vec<BlobEntry>, dest: Vec<BlobEntry>, fold: bool, dest_folds: bool) -> std::result::Result<Comparison, OpError> {
+pub(crate) fn differences(
+    source: Vec<BlobEntry>,
+    dest: Vec<BlobEntry>,
+    fold: bool,
+    dest_folds: bool,
+) -> std::result::Result<Comparison, OpError> {
     let info = |b: &BlobEntry| FileInfo { size: b.size, last_modified_ms: b.last_modified_ms };
     let mut exact: HashMap<&str, usize> = HashMap::new();
     let mut folded: HashMap<String, usize> = HashMap::new();

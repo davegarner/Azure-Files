@@ -26,6 +26,8 @@ import type {
   SearchPage,
   Settings,
   ShareLink,
+  SyncDirection,
+  SyncPlan,
   Total,
   TransferInfo,
   TransferItem,
@@ -147,6 +149,12 @@ export const api = {
   /** Files found so far. */
   onCompareProgress: (cb: (found: number) => void): Promise<UnlistenFn> =>
     listen<number>("compare-progress", (e) => cb(e.payload)),
+  /** What a one-way sync of a local folder and `folder` would transfer; null when stopped. Changes nothing. */
+  planSync: (localDir: string, folder: FolderRef, direction: SyncDirection) =>
+    invoke<SyncPlan | null>("plan_sync", { localDir, folder, direction }),
+  stopSync: () => invoke<void>("stop_sync"),
+  /** Files found so far. */
+  onSyncProgress: (cb: (found: number) => void): Promise<UnlistenFn> => listen<number>("sync-progress", (e) => cb(e.payload)),
   /** What takes up the space below `prefix`; one at a time. */
   folderUsage: (accountId: string, container: string, prefix: string) =>
     invoke<Usage>("folder_usage", { accountId, container, prefix }),

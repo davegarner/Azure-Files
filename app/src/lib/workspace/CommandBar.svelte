@@ -33,6 +33,8 @@
     { id: "upload", label: "Upload", tip: "Upload files", icon: ["M12 15V4", "M7 9l5-5 5 5", tray] },
     { id: "uploadFolder", label: "Upload Folder", tip: "Upload a folder", icon: [folder, "M12 16v-5", "M9.5 13.5 12 11l2.5 2.5"] },
     { id: "download", label: "Download", tip: "Download selected items", icon: ["M12 4v11", "M7 10l5 5 5-5", tray] },
+    { id: "sync", label: "Sync", tip: "Sync this folder with one on this computer",
+      icon: ["M4 9h15", "M15 5l4 4-4 4", "M20 16H5", "M9 12.5 5.5 16 9 19.5"] },
   ];
   const EDIT: Button[] = [
     { id: "cut", label: "Cut", tip: "Cut", keys: { mac: "⌘X", win: "Ctrl+X" }, icon: [circle(6, 6, 3), circle(6, 18, 3), "M8.2 8.2 20 20", "M8.2 15.8 20 4"] },

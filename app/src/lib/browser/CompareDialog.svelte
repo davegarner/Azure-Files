@@ -4,19 +4,19 @@
   import { onDestroy, onMount } from "svelte";
   import { api, toError, type Comparison, type Difference, type DifferenceKind } from "$lib/api";
   import Dialog from "$lib/shared/Dialog.svelte";
-  import { formatDate, formatSize, plural } from "$lib/shared/format";
+  import { formatSize, plural } from "$lib/shared/format";
   import { contentChanged, type PaneLocation } from "$lib/shared/panes.svelte";
+  import DifferenceList from "./DifferenceList.svelte";
 
   let { here, there, onclose }: { here: PaneLocation; there: PaneLocation; onclose: () => void } = $props();
 
-  const GROUPS: { kind: DifferenceKind; title: string; replaces?: boolean }[] = [
+  const REPLACES = "copying replaces the file there";
+  const GROUPS: { kind: DifferenceKind; title: string; hint?: string }[] = [
     { kind: "missing", title: "Missing there" },
-    { kind: "size", title: "Different size", replaces: true },
-    { kind: "newer", title: "Changed here since", replaces: true },
-    { kind: "extra", title: "Only there" },
+    { kind: "size", title: "Different size", hint: REPLACES },
+    { kind: "newer", title: "Changed here since", hint: REPLACES },
+    { kind: "extra", title: "Only there", hint: "left alone; Swap to copy these" },
   ];
-  /** Rows drawn per group; ticking a group covers all of it. */
-  const SHOWN = 250;
   /** Files per request, so there is progress and a way to stop. */
   const CHUNK = 40;
 
@@ -64,12 +64,6 @@
   function swap() {
     swapped = !swapped;
     void compare(); // reports its own errors
-  }
-
-  function tick(items: Difference[], on: boolean) {
-    const next = new Set(ticked);
-    for (const d of items) on ? next.add(d) : next.delete(d);
-    ticked = next;
   }
 
   async function copy() {
@@ -156,49 +150,7 @@
       {/if}
     </p>
     {#if groups.length > 0}
-      <div class="groups">
-        {#each groups as g (g.kind)}
-          {@const on = g.items.filter((d) => ticked.has(d)).length}
-          <section aria-label={g.title}>
-            <h3>
-              {#if g.kind === "extra"}
-                {g.title} ({g.items.length.toLocaleString()})
-              {:else}
-                <label>
-                  <input type="checkbox" checked={on === g.items.length} indeterminate={on > 0 && on < g.items.length}
-                    disabled={copying !== null} onchange={(e) => tick(g.items, e.currentTarget.checked)} />
-                  {g.title} ({g.items.length.toLocaleString()})
-                </label>
-              {/if}
-              <span class="muted">{g.replaces ? "copying replaces the file there" : g.kind === "extra" ? "left alone; Swap to copy these" : ""}</span>
-            </h3>
-            <ul>
-              {#each g.items.slice(0, SHOWN) as d (d.path)}
-                {@const file = d.source ?? d.dest}
-                <li>
-                  <label title={d.path}>
-                    {#if g.kind !== "extra"}
-                      <input type="checkbox" checked={ticked.has(d)} disabled={copying !== null}
-                        onchange={(e) => tick([d], e.currentTarget.checked)} />
-                    {/if}
-                    <span class="name">{d.path}</span>
-                  </label>
-                  <span class="muted facts">
-                    {#if g.kind === "size"}
-                      {formatSize(d.source?.size ?? 0)}, there {formatSize(d.dest?.size ?? 0)}
-                    {:else if g.kind === "newer"}
-                      {formatDate(d.source?.lastModifiedMs)}, there {formatDate(d.dest?.lastModifiedMs)}
-                    {:else}
-                      {formatSize(file?.size ?? 0)}
-                    {/if}
-                  </span>
-                </li>
-              {/each}
-            </ul>
-            {#if g.items.length > SHOWN}<p class="muted">and {(g.items.length - SHOWN).toLocaleString()} more</p>{/if}
-          </section>
-        {/each}
-      </div>
+      <DifferenceList {groups} bind:ticked disabled={copying !== null} />
     {/if}
   {/if}
 
@@ -248,51 +200,5 @@
   dd {
     margin: 0;
     overflow-wrap: anywhere;
-  }
-  .groups {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    max-height: 45vh;
-    overflow-y: auto;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 10px 12px;
-  }
-  h3 {
-    margin: 0 0 4px;
-    font-size: 0.95rem;
-    display: flex;
-    gap: 10px;
-    align-items: baseline;
-  }
-  h3 .muted {
-    font-weight: 400;
-  }
-  ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    font-size: 0.9rem;
-  }
-  li {
-    display: flex;
-    gap: 12px;
-    justify-content: space-between;
-    padding: 2px 0;
-  }
-  label {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-    min-width: 0;
-  }
-  .name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .facts {
-    flex: none;
   }
 </style>

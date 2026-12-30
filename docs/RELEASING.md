@@ -40,6 +40,14 @@ first install.
    npm run tauri build -- --config src-tauri/tauri.release.conf.json
    ```
 
+   Built the Windows installers without the key? Sign them as they are, which keeps
+   their checksums. This writes a `.sig` next to each file:
+
+   ```powershell
+   $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
+   npx tauri signer sign -f "$HOME\.tauri\azure-blob-client.key" --app-version <version> "<installer>"
+   ```
+
 3. Write a few lines of plain text about what is new (`notes.txt`; the app shows
    them as they are), then make `latest.json` and the renamed packages:
 

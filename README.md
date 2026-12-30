@@ -74,7 +74,7 @@ storage the way you would in Finder or Explorer. It works with:
 - Add as many accounts as you like, and keep their keys in the macOS Keychain or
   Windows Credential Manager
 - Sign in with Microsoft Entra ID, or use a connection string or access key
-- Install new versions from inside the app (macOS only for now)
+- Install new versions from inside the app
 
 ### What works with which storage
 
@@ -117,13 +117,10 @@ Everything not in this table works with all of them.
 
 ### Updates
 
-On Windows, updating from inside the app is not available yet: download and run the new
-installer. The rest of this section is about macOS.
-
-From version 0.5.0 the app tells you when there is a new version: an **Update** button
-appears at the top of the window. Click it to see what is new, then **Update and
-restart**. Nothing is installed until you do. Older versions can't update themselves,
-so install 0.5.0 or later by hand once.
+From version 0.5.0 on a Mac, and 0.8.0 on Windows, the app tells you when there is a new
+version: an **Update** button appears at the top of the window. Click it to see what is
+new, then **Update and restart**. Nothing is installed until you do. Older versions can't
+update themselves, so install the latest one by hand once.
 
 The app looks for updates on GitHub when it starts, and once a day while it runs. To
 stop that, or to check now, open **Settings** (the gear button).

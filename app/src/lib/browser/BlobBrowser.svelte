@@ -17,12 +17,14 @@
   import CompareDialog from "./CompareDialog.svelte";
   import ConflictDialog from "./ConflictDialog.svelte";
   import DeleteDialog from "./DeleteDialog.svelte";
+  import DetailsDialog from "./DetailsDialog.svelte";
   import FileTable from "./FileTable.svelte";
   import FindBar from "./FindBar.svelte";
   import { handleKey } from "./keyboard";
   import type { Item } from "./listing.svelte";
   import { backgroundMenu, selectionMenu } from "./menu";
   import PropertiesDialog from "./PropertiesDialog.svelte";
+  import RenameManyDialog from "./RenameManyDialog.svelte";
   import ShareDialog from "./ShareDialog.svelte";
   import TierDialog from "./TierDialog.svelte";
   import VersionsDialog from "./VersionsDialog.svelte";
@@ -191,6 +193,8 @@
     onsubmit={edit.rename}
     oncancel={() => (edit.prompt = null)}
   />
+{:else if edit.prompt === "renameMany"}
+  <RenameManyDialog keys={edit.selectedKeys} onsubmit={edit.renameMany} onclose={() => (edit.prompt = null)} />
 {:else if edit.prompt === "newFolder"}
   <PromptDialog
     title="New folder"
@@ -215,7 +219,13 @@
 {/if}
 
 {#if edit.propertiesTarget}
-  <PropertiesDialog accountId={props.accountId} container={props.container} target={edit.propertiesTarget} onclose={() => (edit.propertiesOf = null)} />
+  <PropertiesDialog accountId={props.accountId} container={props.container} target={edit.propertiesTarget} onclose={() => (edit.propertiesOf = null)}
+    onedit={extras.features?.details && edit.propertiesTarget.kind === "file"
+      ? () => {
+          edit.propertiesOf = null;
+          extras.editDetails();
+        }
+      : undefined} />
 {/if}
 
 {#if extras.sharing && extras.features?.shareLinks}
@@ -224,6 +234,9 @@
 {:else if extras.versionsOf}
   <VersionsDialog accountId={props.accountId} container={props.container} name={extras.versionsOf} explain={extras.explain}
     onclose={extras.close} />
+{:else if extras.detailsOf && extras.features?.details}
+  <DetailsDialog accountId={props.accountId} container={props.container} {...extras.detailsOf} hint={extras.features.details.hint}
+    explain={extras.explain} onsaved={extras.detailsSaved} onclose={extras.close} />
 {:else if extras.choosingTier && extras.features}
   <TierDialog tiers={extras.features.tiers} files={selection.liveBlobs.length} folders={selection.folders.size}
     current={extras.currentTier} onconfirm={extras.setTier} onclose={extras.close} />

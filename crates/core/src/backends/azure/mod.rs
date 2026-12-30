@@ -6,6 +6,7 @@
 pub mod blob;
 pub mod client;
 pub mod dfs;
+mod details;
 mod http;
 pub mod listing;
 pub mod sas;
@@ -21,7 +22,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use crate::speed::DOWNLOADS;
 use crate::storage::{
-    content_range, is_busy, BlobProperties, ByteStream, CancelToken, ContinueFrom, DeletePolicy, Download, ErrorKind, Features,
+    content_range, is_busy, BlobProperties, ByteStream, CancelToken, ContinueFrom, DeletePolicy, DetailRules, Details, DetailsChange, Download, ErrorKind, Features,
     FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, PurgeOutcome, Result, SessionSlot, ShareLink, Storage, StorageError,
     TransferError,
 };
@@ -140,7 +141,7 @@ impl Storage for AccountClient {
             ),
             LinkSigner::None => (None, Some("Accounts added with a shared access signature can't make links".into())),
         };
-        Features { share_links, no_links_reason, tiers: TIERS.map(String::from).to_vec(), versions: true }
+        Features { share_links, no_links_reason, tiers: TIERS.map(String::from).to_vec(), versions: true, details: Some(DetailRules { metadata_words: true, hint: "Azure keeps metadata names in lower case once they are edited here." }) }
     }
 
     async fn share_link(&self, container: &str, name: &str, request: &LinkRequest) -> Result<ShareLink> {
@@ -154,6 +155,14 @@ impl Storage for AccountClient {
         let tier: AccessTier = tier.parse().unwrap_or_else(|_| AccessTier::UnknownValue(tier.to_string()));
         self.service.blob_container_client(container).blob_client(name).set_tier(tier, None).await.map_err(StorageError::from)?;
         Ok(())
+    }
+
+    async fn details(&self, container: &str, name: &str) -> Result<Details> {
+        details::read(self, container, name).await
+    }
+
+    async fn set_details(&self, container: &str, name: &str, change: &DetailsChange) -> Result<()> {
+        details::change(self, container, name, change).await
     }
 
     async fn list_versions(&self, container: &str, name: &str) -> Result<Vec<FileVersion>> {

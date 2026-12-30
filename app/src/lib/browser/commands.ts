@@ -69,7 +69,12 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open, 
     duplicate: { enabled: canCopy && !busy && inFolder, run: copy.duplicate, reason: searching || nothing },
     ...(isMac ? { view: { enabled: isOneFile, run: open.quickLook, reason: isOneFile ? "" : "Select one file" } } : {}),
     open: { enabled: selection.canOpen, run: open.selected, reason: nothing },
-    rename: { enabled: !busy && single !== null, run: () => (edit.prompt = "rename"), reason: notSingle },
+    rename: {
+      enabled: !busy && (single !== null || canCopy),
+      run: () => (edit.prompt = single === null ? "renameMany" : "rename"),
+      label: counted("Rename", count),
+      reason: nothing,
+    },
     properties: { enabled: edit.canShowProperties, run: edit.showProperties, reason: notSingle },
     share: {
       enabled: canShare,
@@ -78,6 +83,9 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open, 
     },
     ...(features?.tiers.length
       ? { tier: { enabled: canCopy && !working, run: () => (extras.choosingTier = true), reason: nothing } }
+      : {}),
+    ...(features?.details
+      ? { details: { enabled: canCopy && !working, run: extras.editDetails, reason: nothing } }
       : {}),
     ...(features?.versions
       ? { versions: { enabled: isOneFile, run: () => (extras.versionsOf = single), reason: isOneFile ? "" : "Select one file" } }

@@ -36,6 +36,8 @@ storage the way you would in Finder or Explorer. It works with:
 - Copy and move between accounts, even of different kinds, such as Azure to S3
 - Filter and sort a folder, or search everything below it by name
 - Preview images, PDFs and text beside the file list
+- Rename many files at once: replace text, add text or number them
+- Edit a file's content type, metadata and tags, one file or many
 - Compare two folders, even in different accounts, and copy over what is missing
 - Keep favourite folders, and go back to recent ones
 - Work in up to four panes at once, each showing its own account and folder
@@ -70,8 +72,8 @@ storage the way you would in Finder or Explorer. It works with:
 
 The newest Windows version is 0.1.7. Search, sorting, previews, favourites, copying
 between accounts, share links, access tiers, earlier versions, resuming transfers,
-updates from inside the app, comparing folders, speed limits and notifications came
-later, so for now they are only in the macOS version.
+updates from inside the app, comparing folders, speed limits, notifications, renaming many
+files and editing file details came later, so for now they are only in the macOS version.
 
 1. Download the file ending in `x64-setup.exe` from
    [v0.1.7](https://github.com/davegarner/Azure-Files/releases/tag/v0.1.7)
@@ -146,7 +148,10 @@ is not enough.
 For full use, the key needs `s3:ListAllMyBuckets` (unless you name a bucket),
 `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject`. Creating
 and deleting buckets needs `s3:CreateBucket` and `s3:DeleteBucket`. Earlier versions
-need `s3:ListBucketVersions`, `s3:GetObjectVersion` and `s3:GetBucketVersioning`.
+need `s3:ListBucketVersions`, `s3:GetObjectVersion` and `s3:GetBucketVersioning`. Tags need
+`s3:GetObjectTagging` and `s3:PutObjectTagging`, and removing the last one
+`s3:DeleteObjectTagging`. If your bucket uses object permissions (ACLs), editing details
+needs `s3:GetObjectAcl` and `s3:PutObjectAcl` to keep them.
 
 ### OneDrive and SharePoint Online
 
@@ -250,6 +255,21 @@ once whether to allow this; you can change it in System Settings under **Notific
 Blob Client asks whether to upload the change, and checks whether the stored file
 has changed in the meantime.
 
+**Rename many files.** Select them, then choose **Rename**. You can replace text in the
+names, add text before or after them, or give them a name with a number, in the order
+they are listed. Type `001` as the first number to get 001, 002 and so on. You see the
+new names before anything happens, and file extensions stay as they are. If a new name is
+already in use, nothing is renamed. Swapping names between the selected files works.
+
+**Edit file details (Azure and S3).** Right-click files or folders and choose **Edit
+Details** to change the content type, other headers, metadata and tags. With several
+files or a folder, you fill in only what should change, and the rest stays as it is.
+
+- Metadata names end up in lower case.
+- Azure accounts with a hierarchical namespace have no tags.
+- S3 can only change headers and metadata by writing the file again. That changes the
+  file's date and, in a bucket with versioning, keeps the file as it was as a version.
+
 **Share a link.** Select a file and choose **Share**. The link lets people view and
 download the file, not change it.
 
@@ -332,6 +352,7 @@ though GitHub sees your IP address as any website does. You can turn it off in
 - A filter or sort covers the first 10,000 items of a folder by itself. Choose
   **Load more** for the rest. A search shows up to 2,000 files.
 - Restoring an earlier version in Azure puts the file in the account's default tier.
+- The headers and metadata of S3 files over 5 GB can't be edited; tags can.
 - Drives and document libraries can't be created or deleted from the app.
 - OneDrive and SharePoint support has only been tested against a simulated service.
 - Amazon S3 support has only been tested against a local S3-compatible server.

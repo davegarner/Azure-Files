@@ -114,6 +114,88 @@ pub struct Features {
     /// Earlier versions of a file can be listed, saved and restored (where
     /// the service keeps any).
     pub versions: bool,
+    /// Headers, metadata and tags can be edited; `None` = they can't.
+    pub details: Option<DetailRules>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailRules {
+    /// Metadata names are like names in a program: no "-", no digit first.
+    pub metadata_words: bool,
+    /// What else happens when a file is edited, for the user to read.
+    pub hint: &'static str,
+}
+
+/// Tags a file can have, at both Azure and S3.
+pub const MAX_TAGS: usize = 10;
+
+/// Sent along with the content to whoever reads the file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Headers {
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_language: Option<String>,
+    pub content_disposition: Option<String>,
+    pub cache_control: Option<String>,
+}
+
+impl Headers {
+    /// These with the ones in `change` replaced; an empty one is removed.
+    pub fn with(self, change: &Headers) -> Headers {
+        let pick = |old: Option<String>, new: &Option<String>| match new {
+            None => old,
+            Some(v) => Some(v.trim().to_string()).filter(|v| !v.is_empty()),
+        };
+        Headers {
+            content_type: pick(self.content_type, &change.content_type),
+            content_encoding: pick(self.content_encoding, &change.content_encoding),
+            content_language: pick(self.content_language, &change.content_language),
+            content_disposition: pick(self.content_disposition, &change.content_disposition),
+            cache_control: pick(self.cache_control, &change.cache_control),
+        }
+    }
+}
+
+/// What of a file can be edited.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Details {
+    pub headers: Headers,
+    pub metadata: BTreeMap<String, String>,
+    /// `None` when they can't be read; `no_tags_reason` says why.
+    pub tags: Option<BTreeMap<String, String>>,
+    pub no_tags_reason: Option<String>,
+}
+
+/// A change of [`Details`]; what it leaves out stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DetailsChange {
+    /// `None` = leave, empty = remove.
+    pub headers: Headers,
+    /// `None` = remove.
+    pub metadata: BTreeMap<String, Option<String>>,
+    pub tags: BTreeMap<String, Option<String>>,
+}
+
+impl DetailsChange {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `old` with `change` made to it, if that makes a difference.
+pub fn changed(old: &BTreeMap<String, String>, change: &BTreeMap<String, Option<String>>) -> Option<BTreeMap<String, String>> {
+    let mut new = old.clone();
+    for (k, v) in change {
+        match v {
+            Some(v) => new.insert(k.trim().to_string(), v.trim().to_string()),
+            None => new.remove(k.trim()),
+        };
+    }
+    (new != *old).then_some(new)
 }
 
 /// What share links an account can make.

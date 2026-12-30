@@ -1,11 +1,11 @@
-import { api, toError, type Features } from "$lib/api";
+import { api, toError, type BulkResult, type Features } from "$lib/api";
 import { plural } from "$lib/shared/format";
 import { contentChanged } from "$lib/shared/panes.svelte";
 import type { Place } from "./listing.svelte";
 import type { Selection } from "./selection.svelte";
 import type { Status } from "./status.svelte";
 
-/** What only some accounts can do: share links, access tiers, earlier versions. */
+/** What only some accounts can do: share links, access tiers, details, earlier versions. */
 export class Extras {
   /** Null until read. */
   features = $state<Features | null>(null);
@@ -13,6 +13,8 @@ export class Extras {
   sharing = $state<string | null>(null);
   versionsOf = $state<string | null>(null);
   choosingTier = $state(false);
+  /** The items whose details are being edited. */
+  detailsOf = $state.raw<{ blobs: string[]; folders: string[] } | null>(null);
 
   readonly #place: Place;
   readonly #status: Status;
@@ -38,6 +40,21 @@ export class Extras {
   close = () => {
     this.sharing = this.versionsOf = null;
     this.choosingTier = false;
+    this.detailsOf = null;
+  };
+
+  editDetails = () => {
+    const { blobs, folders } = this.#selection.names;
+    this.detailsOf = { blobs, folders };
+  };
+
+  detailsSaved = (r: BulkResult) => {
+    this.close();
+    const status = this.#status;
+    status.clear();
+    status.notice = `Changed ${plural(r.succeeded, "file")}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
+    if (r.failed.length) status.failures(r.failed);
+    contentChanged(this.#place.accountId, this.#place.container);
   };
 
   /**

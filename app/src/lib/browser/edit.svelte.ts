@@ -1,4 +1,5 @@
 import { api, toError, type BulkActionKind, type DeletePolicy, type RenameItem } from "$lib/api";
+import { plural } from "$lib/shared/format";
 import { contentChanged } from "$lib/shared/panes.svelte";
 import type { Conflicts } from "./conflicts.svelte";
 import type { Listing, Place } from "./listing.svelte";
@@ -7,7 +8,7 @@ import type { Status } from "./status.svelte";
 
 /** Rename, new folder, delete / restore / purge and Properties, with their dialogs. */
 export class Edit {
-  prompt = $state<"rename" | "newFolder" | null>(null);
+  prompt = $state<"rename" | "renameMany" | "newFolder" | null>(null);
   confirm = $state<"delete" | "purge" | null>(null);
   /** Key of the item whose Properties are shown (prefix for folders). */
   propertiesOf = $state<string | null>(null);
@@ -77,6 +78,27 @@ export class Edit {
       status.fail(e);
     } finally {
       status.working = false;
+    }
+  };
+
+  /** The selected items, in the order they are listed. */
+  get selectedKeys(): string[] {
+    return this.#listing.items.filter((it) => this.#selection.has(it)).map((it) => it.key);
+  }
+
+  /** Rename many items, or none if a name is taken. Returns the error for the dialog. */
+  renameMany = async (names: { from: string; name: string }[]): Promise<string | void> => {
+    const { accountId, container } = this.#place;
+    const status = this.#status;
+    status.clear();
+    try {
+      const r = await api.renameMany(accountId, container, names);
+      this.prompt = null;
+      status.notice = `Renamed ${plural(r.succeeded, "item")}${r.failed.length ? `, ${r.failed.length} failed` : ""}.`;
+      if (r.failed.length) status.failures(r.failed);
+      contentChanged(accountId, container);
+    } catch (e) {
+      return this.#promptError(e);
     }
   };
 

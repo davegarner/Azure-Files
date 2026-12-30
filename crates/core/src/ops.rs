@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::{
     listing::{existing_names, list_flat},
-    storage::{self, ErrorKind, LinkRequest, PurgeOutcome, ShareLink, Storage, StorageError},
+    storage::{self, DetailRules, DetailsChange, ErrorKind, LinkRequest, PurgeOutcome, ShareLink, Storage, StorageError, MAX_TAGS},
 };
 
 /// Concurrent requests for bulk operations.
@@ -56,7 +56,7 @@ pub async fn delete_selection(
         return Ok(bulk(s, container, names, BulkAction::Delete).await);
     }
     let mut out = bulk(s, container, blobs.to_vec(), BulkAction::Delete).await;
-    let dirs = run_each(folders.to_vec(), |f| async move {
+    let dirs = bulk_each(folders.to_vec(), |f| async move {
         let r = s.delete_directory(container, &f).await;
         (f, r)
     })
@@ -87,7 +87,7 @@ pub struct BulkFailure {
 }
 
 impl BulkFailure {
-    fn new(name: String, error: String, e: &StorageError) -> Self {
+    pub(crate) fn new(name: String, error: String, e: &StorageError) -> Self {
         Self { name, error, auth: e.is_auth() }
     }
 
@@ -119,22 +119,30 @@ impl BulkResult {
         self.sort_failures();
     }
 
-    fn sort_failures(&mut self) {
+    pub(crate) fn sort_failures(&mut self) {
         self.failed.sort_by(|a, b| a.name.cmp(&b.name));
     }
 }
 
-/// Run `op` on every item, `BULK_PARALLEL` at a time, never stopping early;
-/// each call returns the item's name and outcome. Failures are sorted by name.
-async fn run_each<T, F, Fut>(items: Vec<T>, op: F) -> BulkResult
+/// Run `op` on every item, `BULK_PARALLEL` at a time, never stopping early.
+/// Returns what each call did, in no particular order.
+pub(crate) async fn run_each<T, F, Fut>(items: Vec<T>, op: F) -> Vec<Fut::Output>
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future,
+{
+    futures::stream::iter(items).map(op).buffer_unordered(BULK_PARALLEL).collect().await
+}
+
+/// [`run_each`] for calls that return the item's name and outcome. Failures
+/// are sorted by name.
+async fn bulk_each<T, F, Fut>(items: Vec<T>, op: F) -> BulkResult
 where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = (String, storage::Result<()>)>,
 {
-    let results: Vec<(String, storage::Result<()>)> =
-        futures::stream::iter(items).map(op).buffer_unordered(BULK_PARALLEL).collect().await;
     let mut out = BulkResult::default();
-    for (name, r) in results {
+    for (name, r) in run_each(items, op).await {
         out.record(name, r);
     }
     out.sort_failures();
@@ -221,18 +229,75 @@ pub async fn set_tier(
         return Err(format!("this account has no access tier called {tier}").into());
     }
     let names = expand_targets(s, container, blobs, folders, false).await?;
-    Ok(run_each(names, |name| async move {
+    Ok(bulk_each(names, |name| async move {
         let r = s.set_tier(container, &name, tier).await;
         (name, r)
     })
     .await)
 }
 
+// ---------- details ----------
+
+/// Change headers, metadata and tags of files, and of every file under
+/// `folders`. What `change` doesn't mention stays as it is.
+pub async fn set_details(
+    s: &dyn Storage,
+    container: &str,
+    blobs: &[String],
+    folders: &[String],
+    mut change: DetailsChange,
+) -> Result<BulkResult, OpError> {
+    let Some(rules) = s.features().details else {
+        return Err("this account's files have no details to edit".into());
+    };
+    // Sent as header names, which have no upper case.
+    change.metadata = change.metadata.into_iter().map(|(k, v)| (k.trim().to_lowercase(), v)).collect();
+    check_details(&change, rules)?;
+    if change.is_empty() {
+        return Err("nothing to change".into());
+    }
+    let names = expand_targets(s, container, blobs, folders, false).await?;
+    let change = &change;
+    Ok(bulk_each(names, |name| async move {
+        let r = s.set_details(container, &name, change).await;
+        (name, r)
+    })
+    .await)
+}
+
+fn check_details(change: &DetailsChange, rules: DetailRules) -> Result<(), String> {
+    // They travel in HTTP headers.
+    let plain = |v: &str| v.bytes().all(|b| (b' '..=b'~').contains(&b));
+    let h = &change.headers;
+    for v in [&h.content_type, &h.content_encoding, &h.content_language, &h.content_disposition, &h.cache_control].into_iter().flatten() {
+        if !plain(v) {
+            return Err(format!("“{v}” contains characters that can't be used here; only plain English letters, digits and signs can"));
+        }
+    }
+    for (name, value) in &change.metadata {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || (c == '-' && !rules.metadata_words);
+        if name.is_empty() || !name.chars().all(word) || (rules.metadata_words && name.starts_with(|c: char| c.is_ascii_digit())) {
+            let signs = if rules.metadata_words { "and _, and can't start with a digit" } else { "- and _" };
+            return Err(format!("“{name}” can't be a metadata name: use only English letters, digits {signs}"));
+        }
+        if value.as_deref().is_some_and(|v| !plain(v)) {
+            return Err(format!("the value of “{name}” contains characters metadata can't hold; only plain English letters, digits and signs can"));
+        }
+    }
+    if change.tags.keys().any(|k| k.trim().is_empty()) {
+        return Err("a tag needs a name".into());
+    }
+    if change.tags.values().filter(|v| v.is_some()).count() > MAX_TAGS {
+        return Err(format!("a file can have at most {MAX_TAGS} tags"));
+    }
+    Ok(())
+}
+
 // ---------- rename / copy ----------
 
 /// Copy `from` to `to`, then delete `from`. If the delete fails after a good
 /// copy, the error says so: the data then exists under both names.
-async fn move_blob(
+pub(crate) async fn move_blob(
     s: &dyn Storage,
     src_container: &str,
     from: &str,
@@ -380,7 +445,7 @@ pub async fn run_renames(s: &dyn Storage, container: &str, items: Vec<RenameItem
         Ok(h) => h,
         Err(e) => return BulkResult::all_failed(items.into_iter().map(|it| it.from), &e),
     };
-    run_each(items, |it| async move {
+    bulk_each(items, |it| async move {
         let r = if hns {
             s.rename_path(container, &it.from, &it.to, it.exists).await
         } else {
@@ -401,13 +466,13 @@ pub enum PasteMode {
 }
 
 /// Last path segment: "a/b/c.txt" -> "c.txt", "a/b/" -> "b".
-fn leaf(key: &str) -> &str {
+pub(crate) fn leaf(key: &str) -> &str {
     let t = key.trim_end_matches('/');
     t.rsplit('/').next().unwrap_or(t)
 }
 
 /// Folder containing `key`: "a/b/c.txt" -> "a/b/", "a/b/" -> "a/", "c" -> "".
-fn parent(key: &str) -> &str {
+pub(crate) fn parent(key: &str) -> &str {
     let t = key.trim_end_matches('/');
     t.rfind('/').map(|i| &t[..=i]).unwrap_or("")
 }
@@ -545,7 +610,7 @@ pub async fn run_paste(
     if mode == PasteMode::Move && hns && src_container == dest_container {
         return run_renames(s, src_container, items).await;
     }
-    let mut out = run_each(items, |it| async move {
+    let mut out = bulk_each(items, |it| async move {
         let r = match mode {
             PasteMode::Move => move_blob(s, src_container, &it.from, dest_container, &it.to).await,
             PasteMode::Copy => s.copy(src_container, &it.from, dest_container, &it.to).await,
@@ -606,9 +671,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_each_counts_and_sorts_failures() {
+    async fn bulk_each_counts_and_sorts_failures() {
         let names = vec!["c", "a", "b", "d"];
-        let out = run_each(names, |n| async move {
+        let out = bulk_each(names, |n| async move {
             let r = match n {
                 "a" => Err(err(ErrorKind::Auth, "expired")),
                 "c" => Err(err(ErrorKind::Other, "boom")),
@@ -668,6 +733,22 @@ mod tests {
             Err(e @ OpError::Invalid(_)) => assert_eq!(e.to_string(), "name cannot contain / or \\"),
             other => panic!("expected invalid, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn details_are_checked() {
+        let change = |name: &str, value: &str| DetailsChange {
+            metadata: [(name.to_string(), Some(value.to_string()))].into(),
+            ..Default::default()
+        };
+        let (azure, s3) = (DetailRules { metadata_words: true, hint: "" }, DetailRules { metadata_words: false, hint: "" });
+        assert!(check_details(&change("project_1", "a b"), azure).is_ok());
+        assert!(check_details(&change("cost-centre", "x"), s3).is_ok());
+        for bad in ["", "a b", "1a", "cost-centre", "é"] {
+            assert!(check_details(&change(bad, "x"), azure).is_err(), "{bad}");
+        }
+        assert!(check_details(&change("a", "é"), s3).is_err());
+        assert!(check_details(&change("a", "x\ny"), s3).is_err());
     }
 
     #[test]

@@ -12,6 +12,8 @@ import type {
   CommandError,
   Comparison,
   DeletePolicy,
+  Details,
+  DetailsChange,
   DragOutResult,
   Features,
   FileVersion,
@@ -84,6 +86,9 @@ export const api = {
     invoke<RenameItem[]>("plan_rename", { accountId, container, from, newName }),
   runRenames: (accountId: string, container: string, items: RenameItem[]) =>
     invoke<BulkResult>("run_renames", { accountId, container, items }),
+  /** Rename many items, or none if a new name is taken (rejects). */
+  renameMany: (accountId: string, container: string, names: { from: string; name: string }[]) =>
+    invoke<BulkResult>("rename_many", { accountId, container, names }),
   planPaste: (
     accountId: string,
     srcContainer: string,
@@ -152,6 +157,10 @@ export const api = {
     invoke<ShareLink>("share_link", { accountId, container, name, lifetimeSecs, organization }),
   setTier: (accountId: string, container: string, blobs: string[], folders: string[], tier: string) =>
     invoke<BulkResult>("set_tier", { accountId, container, blobs, folders, tier }),
+  getDetails: (accountId: string, container: string, name: string) =>
+    invoke<Details>("get_details", { accountId, container, name }),
+  setDetails: (accountId: string, container: string, blobs: string[], folders: string[], change: DetailsChange) =>
+    invoke<BulkResult>("set_details", { accountId, container, blobs, folders, change }),
   /** Newest first, the current one included. */
   listVersions: (accountId: string, container: string, name: string) =>
     invoke<FileVersion[]>("list_versions", { accountId, container, name }),

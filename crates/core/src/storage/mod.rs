@@ -23,8 +23,9 @@ pub use error::{ErrorKind, StorageError, TransferError};
 pub(crate) use error::is_busy;
 pub(crate) use types::{check, content_range, unless_cancelled, CANCEL_CHECK};
 pub use types::{
-    BlobEntry, BlobProperties, CancelToken, ContinueFrom, DeletePolicy, Download, Features, FileVersion, LinkRequest, LinkRules,
-    ListPage, ProgressFn, PurgeOutcome, SessionSlot, ShareLink, UploadSession,
+    changed, BlobEntry, BlobProperties, CancelToken, ContinueFrom, DeletePolicy, DetailRules, Details, DetailsChange, Download, Features,
+    FileVersion, Headers, LinkRequest, LinkRules,
+    ListPage, ProgressFn, PurgeOutcome, SessionSlot, ShareLink, UploadSession, MAX_TAGS,
 };
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -115,7 +116,7 @@ pub trait Storage: Send + Sync {
     /// returns when the copy is complete. Overwrites `to`.
     async fn copy(&self, src_container: &str, from: &str, dest_container: &str, to: &str) -> Result<()>;
 
-    // ---- share links, tiers, versions ----
+    // ---- share links, tiers, details, versions ----
 
     /// Which of the abilities below this account has.
     fn features(&self) -> Features {
@@ -132,6 +133,18 @@ pub trait Storage: Send + Sync {
     /// starts here; the service finishes it hours later.
     async fn set_tier(&self, _container: &str, _name: &str, _tier: &str) -> Result<()> {
         unsupported("access tiers")
+    }
+
+    /// What of a file can be edited.
+    async fn details(&self, _container: &str, _name: &str) -> Result<Details> {
+        unsupported("editing details")
+    }
+
+    /// Change what `change` mentions and nothing else. Fails with
+    /// [`ErrorKind::Changed`] if the file is changed at the same time.
+    /// Callers check `change` first (`ops::set_details` does).
+    async fn set_details(&self, _container: &str, _name: &str, _change: &DetailsChange) -> Result<()> {
+        unsupported("editing details")
     }
 
     /// The versions kept of a file, newest first, the current one included.

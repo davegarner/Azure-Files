@@ -53,6 +53,39 @@ export interface Features {
   /** Access tiers a file can be moved to; empty when it can't. */
   tiers: string[];
   versions: boolean;
+  /** Headers, metadata and tags can be edited; null = they can't. */
+  details: DetailRules | null;
+}
+
+export interface DetailRules {
+  /** What else happens when a file is edited. */
+  hint: string;
+}
+
+export interface Headers {
+  contentType: string | null;
+  contentEncoding: string | null;
+  contentLanguage: string | null;
+  contentDisposition: string | null;
+  cacheControl: string | null;
+}
+
+/** What of a file can be edited. */
+export interface Details {
+  headers: Headers;
+  metadata: Record<string, string>;
+  /** Null when they can't be read; `noTagsReason` says why. */
+  tags: Record<string, string> | null;
+  noTagsReason: string | null;
+}
+
+/** What it leaves out stays. */
+export interface DetailsChange {
+  /** Empty = remove. */
+  headers: Partial<Headers>;
+  /** Null = remove. */
+  metadata: Record<string, string | null>;
+  tags: Record<string, string | null>;
 }
 
 export interface LinkRules {

@@ -28,14 +28,16 @@ storage/        the interface every backend implements; depends on nothing here
   error.rs        StorageError, TransferError
 backends/       implementations of Storage
   azure/  s3.rs  graph.rs
+  azure/details.rs  s3/details.rs   headers, metadata and tags of a file
   azure/http.rs   sends large bodies without the SDK's 60 s limit for a whole request
   upload.rs       shared by their uploads: block reads, content types, pacing, and giving
                   up on a connection that stands still
 listing.rs      recursive listing, existence checks, folder totals
 search.rs       find files by name, a page at a time
+rename.rs       rename many at once, in an order that never overwrites
 compare.rs      what one folder has that another lacks, by name, size and date
 speed.rs        the upload and download limits, shared by the whole process
-ops.rs          delete, restore, purge, rename, paste, new folder
+ops.rs          delete, restore, purge, rename, paste, new folder, tiers, details
 transfers/
   mod.rs          one-go downloads; start of a file for previews
   resume.rs       uploads and downloads that wait out dropped connections and can go on
@@ -119,10 +121,10 @@ connects them; each part is given only the parts it uses.
 | `status` | error, notice, busy flags; sends sign-in errors to the pane |
 | `listing` | folder shown, paging, filter, sort, totals; drops out-of-date responses |
 | `search` | search below a folder; its results replace the rows of `listing` |
-| `extras` | what only some accounts can do: share links, access tiers, earlier versions |
+| `extras` | what only some accounts can do: share links, access tiers, details, earlier versions |
 | `selection` | selected rows, ranges, what the selection allows |
 | `conflicts` | the Overwrite / Skip question |
-| `edit` | rename, new folder, delete, restore, purge, Properties |
+| `edit` | rename one or many (`newNames.ts` makes the names), new folder, delete, restore, purge, Properties |
 | `copy` | clipboard, paste, duplicate, copy / move to pane or from another account, which folders to compare |
 | `transfer` | upload, download |
 | `open` | open, open with, Quick Look |

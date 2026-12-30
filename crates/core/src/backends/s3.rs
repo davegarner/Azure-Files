@@ -15,6 +15,8 @@
 //!   upload, `PARALLEL_PARTS` parts at a time. An interrupted one continues
 //!   with the parts S3 doesn't have yet, or is aborted when given up.
 
+mod details;
+
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -44,7 +46,7 @@ use crate::{
     backends::upload::{guess_content_type, parallel, read_block_async, Gate, PIECE},
     speed::UPLOADS,
     storage::{
-        check, content_range, is_busy, unless_cancelled, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, Download, ErrorKind,
+        check, content_range, is_busy, unless_cancelled, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, DetailRules, Details, DetailsChange, Download, ErrorKind,
         Features, FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, Result, SessionSlot, ShareLink, Storage, StorageError,
         TransferError, UploadSession,
     },
@@ -675,6 +677,10 @@ impl Storage for S3Client {
                 cancel_hint: "To end it sooner, move or delete the file, or deactivate this account's access key.".into(),
             }),
             versions: true,
+            details: Some(DetailRules {
+                metadata_words: false,
+                hint: "S3 can only change these, tags aside, by writing the file again. Its date changes, and a bucket with versioning keeps the file as it was.",
+            }),
             ..Features::default()
         }
     }
@@ -696,6 +702,14 @@ impl Storage for S3Client {
             .await
             .map_err(s3_error)?;
         Ok(ShareLink { url: signed.uri().to_string(), expires_ms: Some(expires_ms) })
+    }
+
+    async fn details(&self, container: &str, name: &str) -> Result<Details> {
+        details::read(&self.client(container).await, container, name).await
+    }
+
+    async fn set_details(&self, container: &str, name: &str, change: &DetailsChange) -> Result<()> {
+        details::change(&self.client(container).await, container, name, change).await
     }
 
     async fn list_versions(&self, container: &str, name: &str) -> Result<Vec<FileVersion>> {

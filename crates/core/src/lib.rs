@@ -5,6 +5,7 @@
 //! ```text
 //! accounts            use cases for accounts; the only code naming backends
 //! ops  transfers      use cases for files and folders
+//! rename              many files and folders at once
 //! compare             what one folder has that another lacks
 //! listing  search     recursive listings, shared by the use cases; finding files
 //! backends            Azure Blob, Amazon S3, Microsoft Graph
@@ -24,6 +25,7 @@ pub mod backends;
 pub mod compare;
 pub mod listing;
 pub mod ops;
+pub mod rename;
 pub mod search;
 pub mod secrets;
 pub mod speed;

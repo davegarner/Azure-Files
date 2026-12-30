@@ -420,3 +420,56 @@ async fn a_forgotten_upload_starts_over_and_a_changed_object_is_noticed() {
     let _ = std::fs::remove_dir_all(dir);
     remove_bucket(&c, &bucket).await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn details_change_only_what_is_asked() {
+    use azure_blob_core::storage::{DetailsChange, Headers};
+    use aws_sdk_s3::{primitives::DateTime, types::{ObjectCannedAcl, StorageClass}};
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    let sdk = sdk();
+    sdk.put_object()
+        .bucket(&bucket)
+        .key("a b.txt")
+        .body(b"hello".to_vec().into())
+        .content_type("text/plain")
+        .content_language("en")
+        .expires(DateTime::from_secs(2_000_000_000))
+        .metadata("project", "Apollo 11")
+        .tagging("state=draft")
+        .storage_class(StorageClass::StandardIa)
+        .acl(ObjectCannedAcl::PublicRead)
+        .send()
+        .await
+        .unwrap();
+    let one = |k: &str, v: Option<&str>| [(k.to_string(), v.map(str::to_owned))].into();
+    let change = DetailsChange {
+        headers: Headers { content_type: Some("text/markdown".into()), ..Default::default() },
+        metadata: one("cost-centre", Some("7")),
+        tags: one("team", Some("red")),
+    };
+    let r = ops::set_details(&c, &bucket, &["a b.txt".into()], &[], change).await.unwrap();
+    assert_eq!((r.succeeded, r.failed.len()), (1, 0), "{:?}", r.failed);
+
+    let d = c.details(&bucket, "a b.txt").await.unwrap();
+    assert_eq!((d.headers.content_type.as_deref(), d.headers.content_language.as_deref()), (Some("text/markdown"), Some("en")));
+    assert_eq!(d.metadata.into_iter().collect::<Vec<_>>(), [("cost-centre".into(), "7".into()), ("project".into(), "Apollo 11".to_string())]);
+    assert_eq!(d.tags.unwrap().into_iter().collect::<Vec<_>>(), [("state".into(), "draft".into()), ("team".into(), "red".to_string())]);
+    let head = sdk.head_object().bucket(&bucket).key("a b.txt").send().await.unwrap();
+    assert_eq!(head.storage_class(), Some(&StorageClass::StandardIa));
+    assert!(head.expires_string().is_some());
+    let acl = sdk.get_object_acl().bucket(&bucket).key("a b.txt").send().await.unwrap();
+    assert!(acl.grants().iter().any(|g| g.grantee().and_then(|g| g.uri()).is_some()), "still public");
+    assert_eq!(get(&c, &bucket, "a b.txt").await, b"hello");
+
+    let change = DetailsChange {
+        headers: Headers { content_language: Some(String::new()), ..Default::default() },
+        metadata: one("project", None),
+        tags: [("state".to_string(), None), ("team".to_string(), None)].into(),
+    };
+    ops::set_details(&c, &bucket, &["a b.txt".into()], &[], change).await.unwrap();
+    let d = c.details(&bucket, "a b.txt").await.unwrap();
+    assert_eq!((d.headers.content_language, d.metadata.len(), d.tags.unwrap().len()), (None, 1, 0));
+    remove_bucket(&c, &bucket).await;
+}

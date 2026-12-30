@@ -300,3 +300,64 @@ async fn transfers_survive_cut_connections() {
     let _ = std::fs::remove_dir_all(dir);
     direct.delete_root(&container).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore]
+async fn details_change_only_what_is_asked() {
+    use azure_blob_core::storage::{DetailsChange, Headers};
+    let c = client();
+    let container = fresh_container(&c).await;
+    put(&c, &container, "d/a.txt", b"hello").await;
+    put(&c, &container, "d/b.txt", b"there").await;
+    let md5 = c.properties(&container, "d/a.txt").await.unwrap().content_md5;
+    assert!(md5.is_some());
+
+    let one = |k: &str, v: Option<&str>| [(k.to_string(), v.map(str::to_owned))].into();
+    let change = DetailsChange {
+        headers: Headers { content_type: Some("text/markdown".into()), cache_control: Some("max-age=60".into()), ..Default::default() },
+        metadata: one("Project", Some("Apollo 11")),
+        tags: one("state", Some("draft")),
+    };
+    let r = ops::set_details(&c, &container, &[], &["d/".into()], change).await.unwrap();
+    assert_eq!((r.succeeded, r.failed.len()), (2, 0), "{:?}", r.failed);
+
+    // Another round: the rest stays, and an empty header goes.
+    let change = DetailsChange {
+        headers: Headers { cache_control: Some(String::new()), ..Default::default() },
+        metadata: one("owner", Some("me")),
+        tags: one("team", Some("red")),
+    };
+    ops::set_details(&c, &container, &["d/a.txt".into()], &[], change).await.unwrap();
+    let d = c.details(&container, "d/a.txt").await.unwrap();
+    assert_eq!(d.headers, Headers { content_type: Some("text/markdown".into()), ..Default::default() });
+    assert_eq!(d.metadata.into_iter().collect::<Vec<_>>(), [("owner".into(), "me".into()), ("project".into(), "Apollo 11".to_string())]);
+    assert_eq!(d.tags.unwrap().into_iter().collect::<Vec<_>>(), [("state".into(), "draft".into()), ("team".into(), "red".to_string())]);
+    assert_eq!(c.properties(&container, "d/a.txt").await.unwrap().content_md5, md5, "the checksum survives");
+
+    let change = DetailsChange { metadata: one("project", None), tags: one("state", None), ..Default::default() };
+    ops::set_details(&c, &container, &["d/a.txt".into(), "d/b.txt".into()], &[], change).await.unwrap();
+    let d = c.details(&container, "d/b.txt").await.unwrap();
+    assert_eq!((d.metadata.len(), d.tags.unwrap().len()), (0, 0));
+    assert_eq!(d.headers.cache_control.as_deref(), Some("max-age=60"));
+    c.delete_root(&container).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn many_are_renamed_at_once() {
+    use azure_blob_core::rename::{rename_many, NewName};
+    let c = client();
+    let container = fresh_container(&c).await;
+    for n in ["1", "2", "f/x", "f/s/y", "taken"] {
+        put(&c, &container, n, n.as_bytes()).await;
+    }
+    let to = |from: &str, name: &str| NewName { from: from.into(), name: name.into() };
+    let e = rename_many(&c, &container, vec![to("1", "9"), to("2", "taken")]).await.unwrap_err();
+    assert!(e.to_string().contains("taken"));
+    let r = rename_many(&c, &container, vec![to("1", "2"), to("2", "1"), to("f/", "g")]).await.unwrap();
+    assert_eq!((r.succeeded, r.failed.len()), (3, 0), "{:?}", r.failed);
+    assert_eq!(names(&c, &container, "").await, (vec!["g/".to_string()], vec!["1".into(), "2".into(), "taken".into()]));
+    assert_eq!(names(&c, &container, "g/").await, (vec!["g/s/".to_string()], vec!["g/x".into()]));
+    assert_eq!(read_start(&c, &container, "1", 9).await.unwrap(), b"2"[..]);
+    c.delete_root(&container).await.unwrap();
+}

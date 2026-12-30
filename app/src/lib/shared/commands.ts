@@ -19,6 +19,7 @@ export type CommandId =
   | "properties"
   | "share"
   | "tier"
+  | "details"
   | "versions"
   | "delete"
   | "restore"

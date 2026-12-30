@@ -14,7 +14,7 @@ strip = true
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-only"
-version = "0.6.0"
+version = "0.7.0"
 
 [workspace.dependencies]
 async-trait = "0.1.92"

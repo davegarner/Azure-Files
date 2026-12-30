@@ -13,11 +13,14 @@
     container,
     target,
     onclose,
+    onedit,
   }: {
     accountId: string;
     container: string;
     target: Target;
     onclose: () => void;
+    /** Set when the details can be edited. */
+    onedit?: () => void;
   } = $props();
 
   let info = $state<BlobProperties | null>(null);
@@ -113,6 +116,7 @@
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <div class="actions">
+      {#if onedit}<button class="secondary" onclick={onedit}>Edit Details…</button>{/if}
       <button bind:this={closeBtn} onclick={onclose}>Close</button>
     </div>
   </div>
@@ -179,5 +183,6 @@
   .actions {
     display: flex;
     justify-content: flex-end;
+    gap: 8px;
   }
 </style>

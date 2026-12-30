@@ -1,12 +1,13 @@
 //! Tauri commands that change files, folders and containers: delete, restore,
-//! permanent delete, rename, paste, create, share, tiers, versions.
+//! permanent delete, rename, paste, create, share, tiers, details, versions.
 
 use std::time::Duration;
 
 use azure_blob_core::{
     accounts::AccountService,
     ops::{self, BulkAction, BulkResult},
-    storage::{LinkRequest, ShareLink},
+    rename::{rename_many as rename_all, NewName},
+    storage::{Details, DetailsChange, LinkRequest, ShareLink},
 };
 use serde::Deserialize;
 use tauri::State;
@@ -97,6 +98,32 @@ pub async fn set_tier(
     bulk_outcome(ops::set_tier(&*client, &container, &blobs, &folders, &tier).await?)
 }
 
+/// What of a file can be edited.
+#[tauri::command]
+pub async fn get_details(
+    accounts: State<'_, AccountService>,
+    account_id: String,
+    container: String,
+    name: String,
+) -> Result<Details, CommandError> {
+    let client = accounts.client(&account_id).await?;
+    Ok(client.details(&container, &name).await?)
+}
+
+/// Change headers, metadata and tags of `blobs` and everything under `folders`.
+#[tauri::command]
+pub async fn set_details(
+    accounts: State<'_, AccountService>,
+    account_id: String,
+    container: String,
+    blobs: Vec<String>,
+    folders: Vec<String>,
+    change: DetailsChange,
+) -> Result<BulkResult, CommandError> {
+    let client = accounts.client(&account_id).await?;
+    bulk_outcome(ops::set_details(&*client, &container, &blobs, &folders, change).await?)
+}
+
 /// Make an earlier version the current one; what is current is kept.
 #[tauri::command]
 pub async fn restore_version(
@@ -134,6 +161,18 @@ pub async fn run_renames(
 ) -> Result<BulkResult, CommandError> {
     let client = accounts.client(&account_id).await?;
     bulk_outcome(ops::run_renames(&*client, &container, items).await)
+}
+
+/// Rename many items, or none if a new name is taken.
+#[tauri::command]
+pub async fn rename_many(
+    accounts: State<'_, AccountService>,
+    account_id: String,
+    container: String,
+    names: Vec<NewName>,
+) -> Result<BulkResult, CommandError> {
+    let client = accounts.client(&account_id).await?;
+    bulk_outcome(rename_all(&*client, &container, names).await?)
 }
 
 /// Plan pasting items from `src_container` into `dest_prefix` (same account).

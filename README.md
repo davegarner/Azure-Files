@@ -18,7 +18,7 @@ storage the way you would in Finder or Explorer. It works with:
 
 ## Contents
 
-- [What it does](#what-it-does)
+- [Features](#features)
 - [Install](#install)
 - [Add an account](#add-an-account)
 - [Use the app](#use-the-app)
@@ -29,27 +29,65 @@ storage the way you would in Finder or Explorer. It works with:
 - [Build from source](#build-from-source)
 - [License](#license)
 
-## What it does
+## Features
 
-- Upload and download files and whole folders, with progress, cancel and retry
-- Create folders, rename, copy, move, duplicate and delete
-- Copy and move between accounts, even of different kinds, such as Azure to S3
-- Filter and sort a folder, or search everything below it by name
-- Preview images, PDFs and text beside the file list
-- Rename many files at once: replace text, add text or number them
-- Edit a file's content type, metadata and tags, one file or many
-- Compare two folders, even in different accounts, and copy over what is missing
-- Keep favourite folders, and go back to recent ones
+### Browse and find
+
+- Browse containers, buckets, drives and libraries as folders and files
 - Work in up to four panes at once, each showing its own account and folder
-- Open a file in its usual app, then upload your changes when you save
-- Drag files in from Finder or Explorer, and out again
-- Share a file with a read-only link that expires
-- See, save and restore earlier versions of a file, where the storage keeps them
-- Move Azure files between the Hot, Cool, Cold and Archive tiers
-- Restore deleted files where Azure soft delete is turned on
+- Filter and sort a folder, or search everything below it by name
+- Preview images, PDFs and text beside the file list, or use Quick Look on a Mac
 - See folder sizes, file counts and file properties
-- Limit the upload and download speed, and be told when transfers finish
-- Get new versions from inside the app
+- Keep favourite folders, and go back to recent ones
+
+### Upload and download
+
+- Upload and download files and whole folders, with progress for each file
+- Drag files in from Finder or Explorer, and out again
+- Pause and resume transfers, even after closing the app
+- Carry on by itself after a dropped connection
+- Choose whether to overwrite or skip when a name is already taken
+- Limit the upload and download speed
+- Get a notification when longer transfers finish
+
+### Organise
+
+- Create folders, rename, copy, move, duplicate and delete
+- Rename many files at once: replace text, add text or number them
+- Copy and move between accounts, even of different kinds, such as Azure to S3
+- Compare two folders, even in different accounts, and copy over what is missing
+- Open a file in its usual app, then upload your changes when you save
+
+### Share, protect and manage
+
+- Share a file with a read-only link that expires
+- See, save and restore earlier versions of a file
+- Restore deleted files
+- Edit content type, other headers, metadata and tags, for one file or many
+- Move files between the Hot, Cool, Cold and Archive tiers
+
+### Accounts and the app
+
+- Add as many accounts as you like, and keep their keys in the macOS Keychain or
+  Windows Credential Manager
+- Sign in with Microsoft Entra ID, or use a connection string or access key
+- Install new versions from inside the app
+
+### What works with which storage
+
+Everything not in this table works with all of them.
+
+| Feature | Azure Blob Storage | Amazon S3 | OneDrive and SharePoint |
+|---|---|---|---|
+| Share links | Yes, unless added with a SAS | Yes | Yes, folders too |
+| Earlier versions | If the account keeps them | If the bucket keeps them | Yes |
+| Restore deleted files | If soft delete is on | No | On the web, from the recycle bin |
+| Edit headers and metadata | Yes | Yes, up to 5 GB | No |
+| Edit tags | Yes, without hierarchical namespace | Yes | No |
+| Access tiers | Yes | No | No |
+| Create and delete containers | Yes | Yes | No |
+
+The Windows version is older and [lacks some of these](#windows-64-bit).
 
 ## Install
 

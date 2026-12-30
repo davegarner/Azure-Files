@@ -298,4 +298,15 @@ To find your way around the code, start with
 
 ## License
 
-MIT
+Copyright (c) 2026 Dave Garner
+
+Azure Blob Client is free software, licensed under the
+[GNU General Public License, version 3](LICENSE). You may use, copy, change and
+share it, including commercially. If you distribute it or a modified version, you
+must pass on the same rights and make the source code available under the same
+license.
+
+It comes with **no warranty**, to the extent permitted by law. See the
+[license](LICENSE) for details.
+
+The libraries it uses keep their own licenses.

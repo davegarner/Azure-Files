@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use azure_blob_core::{
     accounts::new_account_id,
     client_from_conn_string,
+    compare::{compare, Folder, Kind},
     ops::PasteMode,
     search::search_page,
     storage::{
@@ -371,4 +372,29 @@ async fn azure_to_s3_and_back() {
     s3.delete(&root, &plan[0].to).await.unwrap();
     s3.delete_root(&root).await.unwrap();
     assert!(t.is_empty());
+}
+
+#[tokio::test]
+async fn folders_are_compared_whole() {
+    let a = Mem::with("a", &["x/1", "x/2", "x/sub/3", "x/.keep/no", "other"]);
+    let b = Mem::with("b", &["y/2", "y/sub/3", "y/sub/4"]);
+    a.files.lock().unwrap().insert("x/empty/.keep".into(), (vec![], 0));
+    b.write("y/1", b"longer");
+    let folder = |s, prefix| Folder { storage: s, container: "c", prefix };
+    let (from, to) = (folder(&a as &dyn Storage, "x/"), folder(&b as &dyn Storage, "y/"));
+    let found = AtomicU64::new(0);
+    let count = |n: usize| found.store(n as u64, Ordering::SeqCst);
+    let c = compare(from, to, false, &count, &CancelToken::new()).await.unwrap().unwrap();
+    let got: Vec<_> = c.differences.iter().map(|d| (d.kind, d.path.as_str())).collect();
+    assert_eq!(got[..2], [(Kind::Missing, ".keep/no"), (Kind::Size, "1")]);
+    assert_eq!(got.last(), Some(&(Kind::Extra, "sub/4")));
+    assert_eq!(found.load(Ordering::SeqCst), 8);
+
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    assert_eq!(compare(from, to, false, &|_| {}, &stopped).await.unwrap(), None);
+    for (x, y) in [("x/", "x/"), ("", "x/"), ("x/sub/", "x/")] {
+        assert!(compare(folder(&a, x), folder(&a, y), true, &|_| {}, &CancelToken::new()).await.is_err());
+    }
+    assert!(compare(folder(&a, "x/"), folder(&b, "x/"), false, &|_| {}, &CancelToken::new()).await.is_ok());
 }

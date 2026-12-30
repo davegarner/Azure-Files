@@ -33,9 +33,9 @@ use serde_json::json;
 
 use crate::{
     auth::entra::EntraCredential,
-    backends::upload::{guess_content_type, read_block_async},
+    backends::upload::{guess_content_type, read_block_async, Flow, PacedBody},
     storage::{
-        check, content_range, is_busy, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, DeletePolicy, Download,
+        check, content_range, is_busy, unless_cancelled, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, DeletePolicy, Download,
         ErrorKind, Features, FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, Result, SessionSlot, ShareLink, Storage,
         StorageError, TransferError, UploadSession,
     },
@@ -354,6 +354,18 @@ async fn send_with_retry(make: impl Fn() -> RequestBuilder) -> Result<Response> 
     }
 }
 
+/// Send a request with `data` as its body (see [`send_with_retry`]), no faster
+/// than the user allows.
+async fn send_data(data: Bytes, make: impl Fn(reqwest::Body) -> RequestBuilder) -> Result<Response> {
+    let flow = Flow::new();
+    let sent = send_with_retry(|| {
+        let body = PacedBody::new(data.clone(), flow.clone());
+        make(reqwest::Body::wrap_stream(body)).header(header::CONTENT_LENGTH, data.len())
+    });
+    let sent = flow.watch(sent).await;
+    sent.unwrap_or_else(|| Err(StorageError::new(ErrorKind::Interrupted, "the upload stalled")))
+}
+
 impl GraphClient {
     pub fn new(token: Arc<dyn TokenSource>, drives: DriveSet) -> Self {
         Self::with_base(token, drives, GRAPH_BASE)
@@ -538,14 +550,10 @@ impl GraphClient {
         }
     }
 
-    async fn upload_small(&self, drive_id: &str, name: &str, data: Vec<u8>, content_type: &str) -> Result<()> {
+    async fn upload_small(&self, drive_id: &str, name: &str, data: Bytes, content_type: &str) -> Result<()> {
         let url = format!("{}?@microsoft.graph.conflictBehavior=replace", self.item_url(drive_id, name, "content"));
         let token = self.token.token().await?;
-        let data = Bytes::from(data);
-        send_with_retry(|| {
-            self.http.put(&url).bearer_auth(&token).header(header::CONTENT_TYPE, content_type).body(data.clone())
-        })
-        .await?;
+        send_data(data, |body| self.http.put(&url).bearer_auth(&token).header(header::CONTENT_TYPE, content_type).body(body)).await?;
         Ok(())
     }
 
@@ -583,14 +591,9 @@ impl GraphClient {
             check(cancel)?;
             let range = format!("bytes {offset}-{}/{size}", offset + len - 1);
             // The upload URL carries its own authorisation.
-            let sent = send_with_retry(|| {
-                self.http
-                    .put(upload_url)
-                    .header(header::CONTENT_LENGTH, len)
-                    .header(header::CONTENT_RANGE, &range)
-                    .body(data.clone())
-            })
-            .await;
+            let put = send_data(data, |body| self.http.put(upload_url).header(header::CONTENT_RANGE, &range).body(body));
+            // Cancelled or not, the outer result; the inner one is Graph's.
+            let sent = unless_cancelled(cancel, async { Ok::<_, StorageError>(put.await) }).await?;
             if let Err(e) = sent {
                 return Err(match e.kind() {
                     // The session ended: another try starts a new one.
@@ -911,7 +914,7 @@ impl Storage for GraphClient {
 
     async fn create_empty_file(&self, container: &str, name: &str) -> Result<()> {
         let drive = self.drive_id(container).await?;
-        self.upload_small(&drive, name, Vec::new(), guess_content_type(Path::new(name))).await
+        self.upload_small(&drive, name, Bytes::new(), guess_content_type(Path::new(name))).await
     }
 
     async fn upload(
@@ -941,7 +944,7 @@ impl Storage for GraphClient {
         if size <= SIMPLE_UPLOAD_MAX {
             let data = read_block_async(path.to_path_buf(), 0, size as usize).await?;
             check(cancel)?;
-            self.upload_small(&drive, name, data, guess_content_type(path)).await?;
+            unless_cancelled(cancel, self.upload_small(&drive, name, data.into(), guess_content_type(path))).await?;
             progress(size);
             return Ok(size);
         }

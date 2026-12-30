@@ -58,6 +58,8 @@ export function backgroundMenu(b: Browser): MenuEntry[] {
     SEP,
     entry(c.paste, c.paste?.label ?? "Paste", "CmdOrCtrl+V"),
     SEP,
+    entry(c.compare, "Compare with Next Pane…"),
+    SEP,
     refreshItem,
     { text: "Select All", enabled: b.listing.items.length > 0, accelerator: "CmdOrCtrl+A", action: b.selection.selectAll },
   ];

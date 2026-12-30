@@ -5,8 +5,10 @@
 //! ```text
 //! accounts            use cases for accounts; the only code naming backends
 //! ops  transfers      use cases for files and folders
+//! compare             what one folder has that another lacks
 //! listing  search     recursive listings, shared by the use cases; finding files
 //! backends            Azure Blob, Amazon S3, Microsoft Graph
+//! speed               the user's speed limits; depends on nothing here
 //! storage             the interface and its types; depends on nothing here
 //! ```
 //!
@@ -19,10 +21,12 @@
 pub mod accounts;
 pub mod auth;
 pub mod backends;
+pub mod compare;
 pub mod listing;
 pub mod ops;
 pub mod search;
 pub mod secrets;
+pub mod speed;
 pub mod storage;
 mod time;
 pub mod transfers;

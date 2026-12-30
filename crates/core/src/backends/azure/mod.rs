@@ -6,10 +6,12 @@
 pub mod blob;
 pub mod client;
 pub mod dfs;
+mod http;
 pub mod listing;
 pub mod sas;
 mod versions;
 
+use std::num::NonZero;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -17,6 +19,7 @@ use azure_core::http::StatusCode;
 use azure_storage_blob::models::{AccessTier, BlobClientDownloadOptions};
 use futures::{StreamExt, TryStreamExt};
 
+use crate::speed::DOWNLOADS;
 use crate::storage::{
     content_range, is_busy, BlobProperties, ByteStream, CancelToken, ContinueFrom, DeletePolicy, Download, ErrorKind, Features,
     FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, PurgeOutcome, Result, SessionSlot, ShareLink, Storage, StorageError,
@@ -207,12 +210,17 @@ impl Storage for AccountClient {
 
     async fn download_from(&self, container: &str, name: &str, from: Option<&ContinueFrom>) -> Result<Download> {
         let blob = self.service.blob_container_client(container).blob_client(name);
-        let options = from.map(|f| BlobClientDownloadOptions {
-            range: Some((f.offset..).into()),
-            if_match: Some(f.etag.clone().into()),
+        // The SDK fetches several large pieces ahead. Under a speed limit that
+        // would be bursts at full speed, with long pauses between them.
+        let piece = DOWNLOADS.get().map(|rate| (rate as usize).clamp(MIN_PIECE, MAX_PIECE));
+        let options = BlobClientDownloadOptions {
+            range: from.map(|f| (f.offset..).into()),
+            if_match: from.map(|f| f.etag.clone().into()),
+            partition_size: piece.and_then(NonZero::new),
+            parallel: piece.filter(|p| *p < MAX_PIECE).and(NonZero::new(1)),
             ..Default::default()
-        });
-        let out = blob.download(options).await?;
+        };
+        let out = blob.download(Some(options)).await?;
         // The SDK asks for a range even when the whole blob is wanted.
         let range = out.headers.get_optional_str(&"content-range".into()).and_then(content_range);
         Ok(Download {
@@ -223,6 +231,10 @@ impl Storage for AccountClient {
         })
     }
 }
+
+/// Sizes of the pieces a download is fetched in under a speed limit.
+const MIN_PIECE: usize = 256 * 1024;
+const MAX_PIECE: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

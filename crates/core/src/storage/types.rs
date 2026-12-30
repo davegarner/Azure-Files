@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -244,6 +245,28 @@ impl CancelToken {
 
 pub(crate) fn check(cancel: &CancelToken) -> Result<(), TransferError> {
     if cancel.is_cancelled() { Err(TransferError::Cancelled) } else { Ok(()) }
+}
+
+/// How soon a wait notices that it was cancelled.
+pub(crate) const CANCEL_CHECK: Duration = Duration::from_millis(250);
+
+/// Run `f`, but give up on it soon after `cancel` is set.
+pub(crate) async fn unless_cancelled<T, E>(
+    cancel: &CancelToken,
+    f: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, TransferError>
+where
+    TransferError: From<E>,
+{
+    let cancelled = async {
+        while !cancel.is_cancelled() {
+            tokio::time::sleep(CANCEL_CHECK).await;
+        }
+    };
+    tokio::select! {
+        r = f => Ok(r?),
+        () = cancelled => Err(TransferError::Cancelled),
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,9 @@
 //! a time, and pushes progress to the UI as `transfer-update` events. Jobs that
 //! are not finished are saved (see [`saved`]) and come back paused.
 
+mod notify;
+#[cfg(target_os = "macos")]
+mod notify_mac;
 mod saved;
 
 use std::{
@@ -28,9 +31,13 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use notify::Batch;
 use saved::SavedJob;
 
-use crate::files::{viewer::Show, watch::OpenedFiles, BlobRef};
+use crate::{
+    files::{settings::SettingsState, viewer::Show, watch::OpenedFiles, BlobRef},
+    MAIN_WINDOW,
+};
 
 const MAX_CONCURRENT: usize = 4;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -154,6 +161,7 @@ pub struct TransferManager {
     file: Option<PathBuf>,
     changed: AtomicBool,
     saving: Mutex<()>,
+    batch: Mutex<Batch>,
 }
 
 impl Default for TransferManager {
@@ -165,6 +173,7 @@ impl Default for TransferManager {
             file: None,
             changed: AtomicBool::new(false),
             saving: Mutex::new(()),
+            batch: Mutex::default(),
         }
     }
 }
@@ -399,6 +408,7 @@ impl TransferManager {
                 i.resumable = false;
             });
             tauri::async_runtime::spawn(left.discard(app.clone()));
+            self.notify_if_over(app);
         }
     }
 
@@ -416,6 +426,7 @@ impl TransferManager {
         };
         if queued {
             self.update(app, id, |i| i.status = Status::Paused);
+            self.notify_if_over(app);
         }
     }
 
@@ -481,6 +492,19 @@ impl TransferManager {
         let mut v: Vec<_> = self.jobs.lock().expect("jobs lock").values().map(|j| j.info.clone()).collect();
         v.sort_by_key(|i| i.id);
         v
+    }
+
+    /// When nothing is left to do, say so if the user is looking elsewhere.
+    fn notify_if_over(&self, app: &AppHandle) {
+        let busy = self.jobs.lock().expect("jobs lock").values().any(|j| matches!(j.info.status, Status::Queued | Status::Running));
+        if busy {
+            return;
+        }
+        let Some(text) = self.batch.lock().expect("batch lock").close() else { return };
+        let watching = app.get_webview_window(MAIN_WINDOW).is_some_and(|w| w.is_focused().unwrap_or(false));
+        if !watching && app.state::<SettingsState>().notifies_when_done() {
+            notify::show(app, "Azure Blob Client", &text);
+        }
     }
 
     fn update(&self, app: &AppHandle, id: u64, f: impl FnOnce(&mut TransferInfo)) {
@@ -654,6 +678,7 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
         job.info.status = Status::Running;
         job.point.clone()
     };
+    mgr.batch.lock().expect("batch lock").started();
     mgr.update(&app, id, |i| {
         i.error = None;
         if !i.resumable {
@@ -755,9 +780,11 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
                 false
             }
         };
+        mgr.batch.lock().expect("batch lock").ended(job.info.status, &job.info.blob_name);
         abandoned.then(|| job.take_leftovers())
     };
     mgr.update(&app, id, |_| {}); // tell the UI
+    mgr.notify_if_over(&app);
     if let Some(left) = left {
         left.discard(app.clone()).await;
     }

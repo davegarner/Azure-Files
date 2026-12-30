@@ -44,17 +44,22 @@ impl AccountClient {
         credential: Option<Arc<dyn TokenCredential>>,
         signer: LinkSigner,
     ) -> azure_core::Result<Self> {
-        let sdk_options = auth_policy.as_ref().map(|p| BlobServiceClientOptions {
-            client_options: ClientOptions { per_try_policies: vec![p.clone()], ..Default::default() },
+        let transport = super::http::transport()?;
+        let sdk_options = BlobServiceClientOptions {
+            client_options: ClientOptions {
+                per_try_policies: auth_policy.iter().cloned().collect(),
+                transport: Some(transport.clone()),
+                ..Default::default()
+            },
             ..Default::default()
-        });
-        let service = BlobServiceClient::new(endpoint.clone(), credential.clone(), sdk_options)?;
+        };
+        let service = BlobServiceClient::new(endpoint.clone(), credential.clone(), Some(sdk_options))?;
 
         let mut per_try: Vec<Arc<dyn Policy>> = Vec::new();
         if let Some(cred) = credential {
             per_try.push(Arc::new(BearerTokenAuthorizationPolicy::new(cred, [STORAGE_SCOPE_DEFAULT])));
         }
-        let options = ClientOptions { per_try_policies: auth_policy.into_iter().collect(), ..Default::default() };
+        let options = ClientOptions { per_try_policies: auth_policy.into_iter().collect(), transport: Some(transport), ..Default::default() };
         let pipeline = Pipeline::new(
             option_env!("CARGO_PKG_NAME"),
             option_env!("CARGO_PKG_VERSION"),

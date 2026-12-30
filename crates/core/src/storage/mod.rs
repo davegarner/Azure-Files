@@ -21,7 +21,7 @@ mod types;
 
 pub use error::{ErrorKind, StorageError, TransferError};
 pub(crate) use error::is_busy;
-pub(crate) use types::{check, content_range};
+pub(crate) use types::{check, content_range, unless_cancelled, CANCEL_CHECK};
 pub use types::{
     BlobEntry, BlobProperties, CancelToken, ContinueFrom, DeletePolicy, Download, Features, FileVersion, LinkRequest, LinkRules,
     ListPage, ProgressFn, PurgeOutcome, SessionSlot, ShareLink, UploadSession,

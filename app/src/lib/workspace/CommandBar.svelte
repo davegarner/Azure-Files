@@ -62,6 +62,8 @@
       icon: ["M3 5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z", "M14 12h7", "M18 8.5l3.5 3.5-3.5 3.5"] },
     { id: "moveToPane", label: "Move to Pane", tip: "Move selected items to the next pane's folder", keys: { mac: "F6", win: "F6" },
       icon: ["M3 4v16", "M7 12h14", "M16 7l5 5-5 5"] },
+    { id: "compare", label: "Compare", tip: "Compare this folder with the next pane's",
+      icon: ["M4 4h6v16H4z", "M14 4h6v16h-6z", "M6 9h2", "M6 13h2", "M16 9h2"] },
   ];
 
   // Restore/Delete Forever replace Delete while a pane shows deleted items.

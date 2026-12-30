@@ -1,7 +1,7 @@
 import { api, type PasteMode, type RenameItem } from "$lib/api";
 import { clipboard } from "$lib/shared/clipboard.svelte";
 import { plural } from "$lib/shared/format";
-import { contentChanged, dropVerdict, nextPane, type DragSource } from "$lib/shared/panes.svelte";
+import { contentChanged, dropVerdict, nextPane, type DragSource, type PaneLocation } from "$lib/shared/panes.svelte";
 import type { Conflicts } from "./conflicts.svelte";
 import type { Listing, Place } from "./listing.svelte";
 import type { Selection } from "./selection.svelte";
@@ -14,6 +14,9 @@ export class Copy {
   readonly #listing: Listing;
   readonly #selection: Selection;
   readonly #conflicts: Conflicts;
+
+  /** The folders being compared, while that dialog is open. */
+  comparing = $state.raw<{ here: PaneLocation; there: PaneLocation } | null>(null);
 
   /** Cut rows in this view are shown dimmed until pasted. */
   readonly cutKeys = $derived.by(() => {
@@ -145,6 +148,15 @@ export class Copy {
   duplicate = () => {
     if (!this.#selection.canCopy || this.#status.busy || this.#listing.results) return;
     void this.into(this.#listing.prefix, this.source(), "copy"); // reports its own errors
+  };
+
+  /** Compare this folder with the next pane's. */
+  compareWithNextPane = () => {
+    const { accountId, container, paneKey } = this.#place;
+    const there = nextPane(paneKey)?.location();
+    this.#status.clear();
+    if (there) this.comparing = { here: { accountId, container, prefix: this.#listing.prefix }, there };
+    else this.#status.error = "Open a folder in another pane first.";
   };
 
   /** F5 / F6: copy or move the selection to the next pane's folder. */

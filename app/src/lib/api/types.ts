@@ -233,6 +233,31 @@ export interface Settings {
   cacheBytes: number;
   /** Look for a newer version of the app by itself. */
   checkUpdates: boolean;
+  /** Bytes per second for all uploads together; null = no limit. */
+  uploadLimit: number | null;
+  downloadLimit: number | null;
+  /** Say when a longer batch of transfers is over. */
+  notifyWhenDone: boolean;
+}
+
+/** `missing`: not in the destination; `newer`: same size, but changed later than there; `extra`: only there. */
+export type DifferenceKind = "missing" | "size" | "newer" | "extra";
+
+export interface Difference {
+  kind: DifferenceKind;
+  /** Name below the folder it was found in. */
+  path: string;
+  /** Name below the destination folder a copy belongs under. */
+  to: string;
+  source: { size: number; lastModifiedMs: number | null } | null;
+  dest: { size: number; lastModifiedMs: number | null } | null;
+}
+
+export interface Comparison {
+  /** By kind, then by name. */
+  differences: Difference[];
+  /** Files that seem to be the same. */
+  same: number;
 }
 
 /** A newer version of the app. */

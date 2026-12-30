@@ -24,7 +24,8 @@ export type CommandId =
   | "restore"
   | "purge"
   | "copyToPane"
-  | "moveToPane";
+  | "moveToPane"
+  | "compare";
 
 export interface Command {
   enabled: boolean;

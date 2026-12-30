@@ -10,6 +10,7 @@ import type {
   BulkResult,
   ChangedFile,
   CommandError,
+  Comparison,
   DeletePolicy,
   DragOutResult,
   Features,
@@ -37,6 +38,12 @@ export function toError(e: unknown): CommandError {
     return e as CommandError;
   }
   return { code: "internal", message: String(e) };
+}
+
+interface FolderRef {
+  accountId: string;
+  container: string;
+  prefix: string;
 }
 
 export const api = {
@@ -127,6 +134,12 @@ export const api = {
       items,
       mode,
     }),
+  /** What `source` has that `dest` lacks and the other way round; null when stopped. */
+  compareFolders: (source: FolderRef, dest: FolderRef) => invoke<Comparison | null>("compare_folders", { source, dest }),
+  stopCompare: () => invoke<void>("stop_compare"),
+  /** Files found so far. */
+  onCompareProgress: (cb: (found: number) => void): Promise<UnlistenFn> =>
+    listen<number>("compare-progress", (e) => cb(e.payload)),
   createFolder: (accountId: string, container: string, parent: string, name: string) =>
     invoke<string>("create_folder", { accountId, container, parent, name }),
   createContainer: (accountId: string, name: string) => invoke<void>("create_container", { accountId, name }),
@@ -178,6 +191,10 @@ export const api = {
   setCacheDir: (dir: string | null) => invoke<Settings>("set_cache_dir", { dir }),
   clearCache: () => invoke<Settings>("clear_cache"),
   setCheckUpdates: (on: boolean) => invoke<Settings>("set_check_updates", { on }),
+  /** Bytes per second; null = no limit. */
+  setSpeedLimits: (upload: number | null, download: number | null) =>
+    invoke<Settings>("set_speed_limits", { upload, download }),
+  setNotifyWhenDone: (on: boolean) => invoke<Settings>("set_notify_when_done", { on }),
   /** The newer version, or null. `automatic`: respects the user's setting. */
   checkForUpdate: (automatic: boolean) => invoke<UpdateInfo | null>("check_for_update", { automatic }),
   /** Downloads and installs what `checkForUpdate` found; the app restarts. */

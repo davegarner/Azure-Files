@@ -29,8 +29,8 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::{client::AccountClient, listing::list_snapshots_and_versions};
 use crate::{
-    backends::upload::{guess_content_type, read_block_async},
-    storage::{check, BlobProperties, CancelToken, DeletePolicy, ProgressFn, PurgeOutcome, SessionSlot, TransferError, UploadSession},
+    backends::upload::{guess_content_type, parallel, read_block_async},
+    storage::{check, unless_cancelled, BlobProperties, CancelToken, DeletePolicy, ProgressFn, PurgeOutcome, SessionSlot, TransferError, UploadSession},
 };
 
 pub const BLOCK_SIZE: usize = 8 * 1024 * 1024;
@@ -256,7 +256,7 @@ pub async fn upload(
         let data = read_block_async(path.to_path_buf(), 0, size as usize).await?;
         check(cancel)?;
         let options = BlockBlobClientUploadOptions { blob_content_type: Some(content_type), ..Default::default() };
-        block_client.upload(RequestContent::from(data), Some(options)).await?;
+        unless_cancelled(cancel, async { block_client.upload(RequestContent::from(data), Some(options)).await }).await?;
         progress(size);
         return Ok(size);
     }
@@ -287,13 +287,13 @@ pub async fn upload(
             let len = len_of(i);
             let data = read_block_async(path, i as u64 * BLOCK_SIZE as u64, len as usize).await?;
             check(cancel)?;
-            block_client.stage_block(&block_id(tag, i), len, RequestContent::from(data), None).await?;
+            unless_cancelled(cancel, async { block_client.stage_block(&block_id(tag, i), len, RequestContent::from(data), None).await }).await?;
             progress(len);
             Ok::<_, TransferError>(())
         }
     };
     let missing = (0..blocks).filter(|i| !present.contains(i));
-    futures::stream::iter(missing).map(stage).buffer_unordered(PARALLEL_BLOCKS).try_collect::<Vec<()>>().await?;
+    futures::stream::iter(missing).map(stage).buffer_unordered(parallel(PARALLEL_BLOCKS)).try_collect::<Vec<()>>().await?;
 
     check(cancel)?;
     let ids = (0..blocks).map(|i| block_id(&tag, i)).collect();

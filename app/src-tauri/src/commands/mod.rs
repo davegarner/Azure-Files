@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod between;
 pub mod browse;
+pub mod compare;
 pub mod files;
 pub mod items;
 pub mod settings;

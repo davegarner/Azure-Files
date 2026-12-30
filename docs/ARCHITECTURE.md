@@ -28,9 +28,13 @@ storage/        the interface every backend implements; depends on nothing here
   error.rs        StorageError, TransferError
 backends/       implementations of Storage
   azure/  s3.rs  graph.rs
-  upload.rs       block reads and content types shared by their uploads
+  azure/http.rs   sends large bodies without the SDK's 60 s limit for a whole request
+  upload.rs       shared by their uploads: block reads, content types, pacing, and giving
+                  up on a connection that stands still
 listing.rs      recursive listing, existence checks, folder totals
 search.rs       find files by name, a page at a time
+compare.rs      what one folder has that another lacks, by name, size and date
+speed.rs        the upload and download limits, shared by the whole process
 ops.rs          delete, restore, purge, rename, paste, new folder
 transfers/
   mod.rs          one-go downloads; start of a file for previews
@@ -64,6 +68,7 @@ error.rs        CommandError { code, message }; every core error converts to it
 commands/       the UI's API, one file per area; no logic of their own
 transfers.rs    the queue: concurrency, progress events, pause, cancel, retry
   saved.rs        unfinished transfers on disk (transfers.json)
+  notify.rs       says when a longer batch is over; notify_mac.rs shows it on macOS
 updates.rs      find, download and install a newer version of the app
 files/          blobs as files on this computer
   cache.rs        fetch a copy, or reuse a current one
@@ -71,8 +76,11 @@ files/          blobs as files on this computer
   save_back.rs    upload a saved copy, unless the blob changed meanwhile
   viewer.rs       default app, chosen app, Quick Look
   drag_out.rs     native drag to Finder / Explorer
-  settings.rs     cache location, whether to look for updates
+  settings.rs     cache location, speed limits, notifications, whether to look for updates
 ```
+
+`speed::UPLOADS` and `DOWNLOADS` are the one piece of global state in the core: a limit is for
+everything the process sends or receives, whatever account it belongs to. `settings.rs` sets them.
 
 `commands` call the core, `files` and `transfers`. `cache` and `save_back`
 queue work in `transfers`, which uses only `viewer` and `watch`.
@@ -115,7 +123,7 @@ connects them; each part is given only the parts it uses.
 | `selection` | selected rows, ranges, what the selection allows |
 | `conflicts` | the Overwrite / Skip question |
 | `edit` | rename, new folder, delete, restore, purge, Properties |
-| `copy` | clipboard, paste, duplicate, copy / move to pane or from another account |
+| `copy` | clipboard, paste, duplicate, copy / move to pane or from another account, which folders to compare |
 | `transfer` | upload, download |
 | `open` | open, open with, Quick Look |
 | `rowDrag` | drags inside the app |

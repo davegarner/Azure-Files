@@ -6,7 +6,9 @@ use std::{
     sync::Mutex,
 };
 
+use azure_blob_core::speed::{DOWNLOADS, UPLOADS};
 use serde::{Deserialize, Serialize};
+
 use crate::error::CommandError;
 
 /// Subfolder created inside a user-chosen cache folder. Clearing the cache
@@ -20,11 +22,23 @@ struct Settings {
     cache_dir: Option<PathBuf>,
     /// Look for a newer version of the app by itself.
     check_updates: bool,
+    /// Bytes per second for all uploads together; None = no limit.
+    upload_limit: Option<u64>,
+    download_limit: Option<u64>,
+    /// Tell the user when a longer batch of transfers is over.
+    notify_when_done: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { cache_dir: None, check_updates: true }
+        Self { cache_dir: None, check_updates: true, upload_limit: None, download_limit: None, notify_when_done: true }
+    }
+}
+
+impl Settings {
+    fn apply_limits(&self) {
+        UPLOADS.set(self.upload_limit);
+        DOWNLOADS.set(self.download_limit);
     }
 }
 
@@ -41,6 +55,7 @@ impl SettingsState {
             .ok()
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .unwrap_or_default();
+        settings.apply_limits();
         Self { file, default_cache, settings: Mutex::new(settings) }
     }
 
@@ -83,6 +98,24 @@ impl SettingsState {
         self.change(|s| s.check_updates = on)
     }
 
+    /// Applies at once, also to transfers already running.
+    pub fn set_speed_limits(&self, upload: Option<u64>, download: Option<u64>) -> Result<(), CommandError> {
+        self.change(|s| {
+            s.upload_limit = upload.filter(|n| *n > 0);
+            s.download_limit = download.filter(|n| *n > 0);
+        })?;
+        self.settings.lock().expect("settings lock").apply_limits();
+        Ok(())
+    }
+
+    pub fn notifies_when_done(&self) -> bool {
+        self.settings.lock().expect("settings lock").notify_when_done
+    }
+
+    pub fn set_notify_when_done(&self, on: bool) -> Result<(), CommandError> {
+        self.change(|s| s.notify_when_done = on)
+    }
+
     /// Save the changed settings, then use them.
     fn change(&self, f: impl FnOnce(&mut Settings)) -> Result<(), CommandError> {
         let mut settings = self.settings.lock().expect("settings lock");
@@ -107,15 +140,18 @@ impl SettingsState {
     /// Settings as shown in the dialog; measures the cache.
     pub async fn view(&self) -> SettingsView {
         let root = self.cache_root();
-        let custom = self.settings.lock().expect("settings lock").cache_dir.clone();
+        let now = self.settings.lock().expect("settings lock").clone();
         // Walks the whole cache folder, which may be large or on a network drive.
         let walk_root = root.clone();
         let cache_bytes = blocking(move || dir_size(&walk_root)).await;
         SettingsView {
             cache_bytes,
-            check_updates: self.checks_for_updates(),
+            check_updates: now.check_updates,
+            upload_limit: now.upload_limit,
+            download_limit: now.download_limit,
+            notify_when_done: now.notify_when_done,
             cache_root: root.to_string_lossy().into_owned(),
-            custom_cache_dir: custom.map(|p| p.to_string_lossy().into_owned()),
+            custom_cache_dir: now.cache_dir.map(|p| p.to_string_lossy().into_owned()),
             default_cache_dir: self.default_cache.to_string_lossy().into_owned(),
         }
     }
@@ -140,6 +176,10 @@ pub struct SettingsView {
     /// Bytes currently used by the cache.
     cache_bytes: u64,
     check_updates: bool,
+    /// Bytes per second.
+    upload_limit: Option<u64>,
+    download_limit: Option<u64>,
+    notify_when_done: bool,
 }
 
 fn dir_size(p: &Path) -> u64 {
@@ -179,6 +219,14 @@ mod tests {
         assert!(!load().checks_for_updates());
         load().set_check_updates(true).unwrap();
         assert_eq!(load().cache_root(), dir.join(CUSTOM_SUBDIR));
+
+        load().set_speed_limits(Some(5_000_000), Some(0)).unwrap();
+        assert_eq!((UPLOADS.get(), DOWNLOADS.get()), (Some(5_000_000), None));
+        UPLOADS.set(None);
+        assert!(load().notifies_when_done(), "on unless turned off");
+        assert_eq!(UPLOADS.get(), Some(5_000_000), "used again after a restart");
+        load().set_speed_limits(None, None).unwrap();
+        assert_eq!(UPLOADS.get(), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

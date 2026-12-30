@@ -36,6 +36,7 @@ storage the way you would in Finder or Explorer. It works with:
 - Copy and move between accounts, even of different kinds, such as Azure to S3
 - Filter and sort a folder, or search everything below it by name
 - Preview images, PDFs and text beside the file list
+- Compare two folders, even in different accounts, and copy over what is missing
 - Keep favourite folders, and go back to recent ones
 - Work in up to four panes at once, each showing its own account and folder
 - Open a file in its usual app, then upload your changes when you save
@@ -45,6 +46,7 @@ storage the way you would in Finder or Explorer. It works with:
 - Move Azure files between the Hot, Cool, Cold and Archive tiers
 - Restore deleted files where Azure soft delete is turned on
 - See folder sizes, file counts and file properties
+- Limit the upload and download speed, and be told when transfers finish
 - Get new versions from inside the app
 
 ## Install
@@ -67,8 +69,9 @@ storage the way you would in Finder or Explorer. It works with:
 ### Windows (64-bit)
 
 The newest Windows version is 0.1.7. Search, sorting, previews, favourites, copying
-between accounts, share links, access tiers, earlier versions, resuming transfers
-and updates from inside the app came later, so for now they are only in the macOS version.
+between accounts, share links, access tiers, earlier versions, resuming transfers,
+updates from inside the app, comparing folders, speed limits and notifications came
+later, so for now they are only in the macOS version.
 
 1. Download the file ending in `x64-setup.exe` from
    [v0.1.7](https://github.com/davegarner/Azure-Files/releases/tag/v0.1.7)
@@ -228,6 +231,21 @@ copied. Progress is shown under **Transfers**. When you move files, each origina
 deleted only after its copy has been checked. If anything looks wrong, both are kept
 and the transfer says why.
 
+**Compare folders.** Open the two folders in two panes and choose **Compare**. The app
+lists the files that are missing in the other folder, have a different size there, or
+were changed after the copy there was made, subfolders included. Missing files are ticked
+for you. Tick any others you want, then choose **Copy**. Copying a file that is already
+there replaces it. Files that are only in the other folder are listed and left alone;
+**Swap** compares the other way round. The comparison goes by names, sizes and dates and
+does not look inside the files, so a change that keeps the size can be missed if the copy
+there is newer.
+
+**Speed limits and notifications.** Under **Settings** (the gear button) you can limit
+how fast the app uploads and downloads, from 0.1 MB/s. A limit counts for all transfers
+together and also applies to those already running. The app tells you when transfers
+finish if they took more than 10 seconds and you are working in another app. macOS asks
+once whether to allow this; you can change it in System Settings under **Notifications**.
+
 **Edit a file.** Double-click it to open it in its usual app. When you save, Azure
 Blob Client asks whether to upload the change, and checks whether the stored file
 has changed in the meantime.
@@ -317,7 +335,8 @@ though GitHub sees your IP address as any website does. You can turn it off in
 - Drives and document libraries can't be created or deleted from the app.
 - OneDrive and SharePoint support has only been tested against a simulated service.
 - Amazon S3 support has only been tested against a local S3-compatible server.
-- There is no folder sync.
+- There is no automatic folder sync. **Compare** shows what differs and copies it when
+  you say so.
 
 If you try one of the less-tested services, please
 [report how it went](https://github.com/davegarner/Azure-Files/issues).
@@ -371,7 +390,6 @@ npm run tauri build -- --target aarch64-apple-darwin \
 ```
 
 [RELEASING.md](docs/RELEASING.md) explains how releases and their updates are made.
-
 
 For a Mac build that also runs on Intel, add the `x86_64-apple-darwin` target as
 well and build with `--target universal-apple-darwin`. The `--config` option gives

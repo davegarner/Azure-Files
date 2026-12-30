@@ -90,5 +90,6 @@ function liveCommands({ status, listing, selection, edit, copy, transfer, open, 
     },
     copyToPane: toPane("copy"),
     moveToPane: toPane("move"),
+    compare: { enabled: !busy && inFolder, run: copy.compareWithNextPane, reason: searching },
   };
 }

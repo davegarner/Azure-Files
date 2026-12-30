@@ -14,6 +14,7 @@
   import Breadcrumbs from "./Breadcrumbs.svelte";
   import { Browser, type BrowserProps } from "./browser.svelte";
   import { browserCommands } from "./commands";
+  import CompareDialog from "./CompareDialog.svelte";
   import ConflictDialog from "./ConflictDialog.svelte";
   import DeleteDialog from "./DeleteDialog.svelte";
   import FileTable from "./FileTable.svelte";
@@ -226,6 +227,10 @@
 {:else if extras.choosingTier && extras.features}
   <TierDialog tiers={extras.features.tiers} files={selection.liveBlobs.length} folders={selection.folders.size}
     current={extras.currentTier} onconfirm={extras.setTier} onclose={extras.close} />
+{/if}
+
+{#if browser.copy.comparing}
+  <CompareDialog {...browser.copy.comparing} onclose={() => (browser.copy.comparing = null)} />
 {/if}
 
 {#if conflicts.current}

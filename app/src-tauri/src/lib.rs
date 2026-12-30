@@ -44,6 +44,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            #[cfg(not(target_os = "macos"))]
+            app.handle().plugin(tauri_plugin_notification::init())?;
             azure_blob_core::secrets::init_platform_store()?;
             let accounts_file = app.path().app_config_dir()?.join("accounts.json");
             let open_browser = Arc::new(|url: &url::Url| {
@@ -59,6 +61,7 @@ pub fn run() {
             ));
             app.manage(watch::OpenedFiles::default());
             app.manage(updates::FoundUpdate::default());
+            app.manage(commands::compare::CurrentCompare::default());
             watch::start_watcher(app.handle().clone());
 
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
@@ -127,6 +130,8 @@ pub fn run() {
             commands::items::run_paste,
             commands::between::plan_between_accounts,
             commands::between::start_between_accounts,
+            commands::compare::compare_folders,
+            commands::compare::stop_compare,
             commands::items::share_link,
             commands::items::set_tier,
             commands::items::restore_version,
@@ -151,6 +156,8 @@ pub fn run() {
             commands::settings::set_cache_dir,
             commands::settings::clear_cache,
             commands::settings::set_check_updates,
+            commands::settings::set_speed_limits,
+            commands::settings::set_notify_when_done,
             commands::updates::check_for_update,
             commands::updates::install_update,
         ])

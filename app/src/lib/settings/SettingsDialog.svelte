@@ -1,5 +1,5 @@
 <script lang="ts">
-  // App settings: where opened files are cached, and updates of the app.
+  // App settings: where opened files are cached, transfers, and updates of the app.
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { api, toError, type Settings, type UpdateInfo } from "$lib/api";
@@ -36,6 +36,28 @@
     });
     if (!dir || Array.isArray(dir)) return;
     await act(() => api.setCacheDir(dir), "Cache folder changed. Files cached in the old location were left there.");
+  }
+
+  // As the transfer list counts them.
+  const MB = 1024 * 1024;
+  const inMB = (limit: number | null) => (limit === null ? "" : String(Math.round((limit / MB) * 100) / 100));
+
+  /** `which` limit was typed; empty = none. */
+  async function setLimit(which: "upload" | "download", box: HTMLInputElement) {
+    if (!settings) return;
+    const mb = box.valueAsNumber;
+    // Something that is not a number also reads as empty.
+    if (box.validity.badInput || (box.value !== "" && !(mb >= 0.1))) {
+      notice = "";
+      error = "Enter a speed of at least 0.1 MB/s, or leave it empty for no limit.";
+      return;
+    }
+    const limits = { upload: settings.uploadLimit, download: settings.downloadLimit };
+    limits[which] = box.value === "" ? null : Math.round(mb * MB);
+    await act(
+      () => api.setSpeedLimits(limits.upload, limits.download),
+      limits[which] === null ? `No limit on ${which}s.` : `All ${which}s together keep to ${mb} MB/s.`,
+    );
   }
 
   async function checkNow() {
@@ -97,6 +119,28 @@
     </section>
 
     <section>
+      <h3>Transfers</h3>
+      {#if settings}
+        <div class="row">
+          <label>Upload limit <input type="number" min="0.1" step="any" placeholder="none" value={inMB(settings.uploadLimit)}
+              disabled={busy} onchange={(e) => setLimit("upload", e.currentTarget)} /> MB/s</label>
+          <label>Download limit <input type="number" min="0.1" step="any" placeholder="none" value={inMB(settings.downloadLimit)}
+              disabled={busy} onchange={(e) => setLimit("download", e.currentTarget)} /> MB/s</label>
+        </div>
+        <p class="hint">For all transfers together, also those already running. Copies inside one account don't pass through this computer, so they are not limited.</p>
+        <label class="check">
+          <input type="checkbox" checked={settings.notifyWhenDone} disabled={busy}
+            onchange={(e) => {
+              const on = e.currentTarget.checked;
+              act(() => api.setNotifyWhenDone(on), on ? "You will be told when transfers finish." : "No notifications.");
+            }} />
+          Notify me when transfers finish
+        </label>
+        <p class="hint">Only when they took more than 10 seconds and the app is not in front.</p>
+      {/if}
+    </section>
+
+    <section>
       <h3>Updates</h3>
       {#if settings}
         <label class="check">
@@ -133,6 +177,8 @@
   }
   .dialog {
     width: min(560px, calc(100vw - 32px));
+    max-height: calc(100vh - 64px);
+    overflow-y: auto;
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -176,6 +222,9 @@
     display: flex;
     gap: 8px;
     align-items: center;
+  }
+  input[type="number"] {
+    width: 5.5em;
   }
   .check {
     display: flex;

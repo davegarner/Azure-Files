@@ -18,25 +18,33 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{ready, Context, Poll},
 };
 
 use async_trait::async_trait;
 use aws_sdk_s3::{
-    config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation},
-    error::{DisplayErrorContext, ProvideErrorMetadata, SdkError},
+    config::{
+        interceptors::BeforeTransmitInterceptorContextMut, BehaviorVersion, ConfigBag, Credentials, Intercept, Region,
+        RequestChecksumCalculation, ResponseChecksumValidation, RuntimeComponents,
+    },
+    error::{BoxError, DisplayErrorContext, ProvideErrorMetadata, SdkError},
     operation::get_object::GetObjectOutput,
     presigning::PresigningConfig,
-    primitives::ByteStream as S3Body,
+    primitives::{ByteStream as S3Body, SdkBody},
     types::{BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration, Object, StorageClass},
     Client,
 };
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use http_body::{Frame, SizeHint};
 
 use crate::{
-    backends::upload::{guess_content_type, read_block_async},
+    backends::upload::{guess_content_type, parallel, read_block_async, Gate, PIECE},
+    speed::UPLOADS,
     storage::{
-        check, content_range, is_busy, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, Download, ErrorKind,
+        check, content_range, is_busy, unless_cancelled, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, Download, ErrorKind,
         Features, FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, Result, SessionSlot, ShareLink, Storage, StorageError,
         TransferError, UploadSession,
     },
@@ -103,7 +111,8 @@ impl S3Client {
         let mut b = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(region.clone()))
-            .credentials_provider(credentials);
+            .credentials_provider(credentials)
+            .interceptor(PaceUploads);
         if let Some(url) = &endpoint {
             // S3-compatible services: bucket in the path, and no checksum
             // trailers, which several of them reject.
@@ -429,6 +438,76 @@ async fn abort(client: &Client, bucket: &str, key: &str, upload_id: &str) {
     let _ = client.abort_multipart_upload().bucket(bucket).key(key).upload_id(upload_id).send().await;
 }
 
+/// Makes request bodies keep to the user's speed limit. Works on what goes
+/// over the wire, after signing and checksums.
+#[derive(Debug)]
+struct PaceUploads;
+
+impl Intercept for PaceUploads {
+    fn name(&self) -> &'static str {
+        "PaceUploads"
+    }
+
+    fn modify_before_transmit(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let body = context.request_mut().body_mut();
+        if UPLOADS.is_set() && body.content_length().is_none_or(|n| n > PIECE as u64) {
+            let whole = std::mem::replace(body, SdkBody::taken());
+            *body = whole.map_preserve_contents(|inner| {
+                SdkBody::from_body_1_x(PacedS3Body { inner, held: Bytes::new(), gate: Gate::default() })
+            });
+        }
+        Ok(())
+    }
+}
+
+struct PacedS3Body {
+    inner: SdkBody,
+    /// Read from `inner`, not passed on yet.
+    held: Bytes,
+    gate: Gate,
+}
+
+impl http_body::Body for PacedS3Body {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<std::result::Result<Frame<Bytes>, BoxError>>> {
+        let this = &mut *self;
+        while this.held.is_empty() {
+            match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => this.held = data,
+                    Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
+                },
+                other => return Poll::Ready(other),
+            }
+        }
+        let n = this.held.len().min(PIECE);
+        ready!(this.gate.poll_pass(cx, n));
+        Poll::Ready(Some(Ok(Frame::data(this.held.split_to(n)))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.held.is_empty() && http_body::Body::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let inner = http_body::Body::size_hint(&self.inner);
+        let held = self.held.len() as u64;
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower() + held);
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper + held);
+        }
+        hint
+    }
+}
+
 /// Part size for a file: `PART_SIZE`, or larger for files that would
 /// otherwise need more than `MAX_PARTS` parts.
 fn part_size_for(size: u64) -> u64 {
@@ -712,15 +791,8 @@ impl Storage for S3Client {
         if size <= PART_SIZE {
             let data = read_block_async(path.to_path_buf(), 0, size as usize).await?;
             check(cancel)?;
-            client
-                .put_object()
-                .bucket(container)
-                .key(name)
-                .content_type(content_type)
-                .body(S3Body::from(data))
-                .send()
-                .await
-                .map_err(s3_error)?;
+            let put = client.put_object().bucket(container).key(name).content_type(content_type).body(S3Body::from(data));
+            unless_cancelled(cancel, async { put.send().await.map_err(s3_error) }).await?;
             progress(size);
             return Ok(size);
         }
@@ -763,16 +835,14 @@ impl Storage for S3Client {
                 let data = read_block_async(path, i as u64 * part_size, len as usize).await?;
                 check(cancel)?;
                 let number = (i + 1) as i32;
-                let out = client
+                let put = client
                     .upload_part()
                     .bucket(container)
                     .key(name)
                     .upload_id(upload_id)
                     .part_number(number)
-                    .body(S3Body::from(data))
-                    .send()
-                    .await
-                    .map_err(s3_error)?;
+                    .body(S3Body::from(data));
+                let out = unless_cancelled(cancel, async { put.send().await.map_err(s3_error) }).await?;
                 progress(len);
                 let part = CompletedPart::builder().part_number(number).set_e_tag(out.e_tag().map(str::to_owned)).build();
                 Ok::<_, TransferError>(part)
@@ -780,7 +850,7 @@ impl Storage for S3Client {
         };
         let missing = (0..count).filter(|i| !present.contains(i));
         let sent: Vec<CompletedPart> =
-            futures::stream::iter(missing).map(send_part).buffer_unordered(PARALLEL_PARTS).try_collect().await?;
+            futures::stream::iter(missing).map(send_part).buffer_unordered(parallel(PARALLEL_PARTS)).try_collect().await?;
         parts.extend(sent);
         check(cancel)?;
         complete(&client, container, name, &upload_id, parts).await?;
@@ -821,6 +891,43 @@ pub fn client_from_config(cfg: &S3Config) -> Result<Arc<dyn Storage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the SDK sends to AWS: data, then a checksum as a trailer.
+    struct WithTrailer(Vec<Frame<Bytes>>);
+
+    impl http_body::Body for WithTrailer {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<std::result::Result<Frame<Bytes>, BoxError>>> {
+            Poll::Ready(self.0.pop().map(Ok))
+        }
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(self.0.iter().filter_map(|f| f.data_ref()).map(|d| d.len() as u64).sum())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paced_body_keeps_its_length_and_trailer() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-amz-checksum-crc32", "abcd".parse().unwrap());
+        let frames = vec![Frame::trailers(headers.clone()), Frame::data(Bytes::from(vec![2; 10])), Frame::data(Bytes::from(vec![1; PIECE + 1]))];
+        let inner = SdkBody::from_body_1_x(WithTrailer(frames));
+        let mut paced = Box::pin(PacedS3Body { inner, held: Bytes::new(), gate: Gate::default() });
+        let (mut sizes, mut trailer) = (Vec::new(), None);
+        loop {
+            let left = http_body::Body::size_hint(&*paced).exact();
+            match std::future::poll_fn(|cx| http_body::Body::poll_frame(paced.as_mut(), cx)).await {
+                Some(frame) => match frame.unwrap().into_data() {
+                    Ok(d) => sizes.push((left, d.len())),
+                    Err(f) => trailer = f.into_trailers().ok(),
+                },
+                None => break,
+            }
+        }
+        let all = PIECE as u64 + 11;
+        assert_eq!(sizes, [(Some(all), PIECE), (Some(11), 1), (Some(10), 10)]);
+        assert_eq!(trailer, Some(headers));
+    }
 
     fn client(endpoint: Option<&str>) -> S3Client {
         S3Client::new(&S3Config {

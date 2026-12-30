@@ -28,9 +28,10 @@ use tokio::{
     time::Instant,
 };
 
+use crate::speed;
 use crate::storage::{
-    check, ByteStream, CancelToken, ContinueFrom, Download, ErrorKind, ProgressFn, SessionSlot, Storage, StorageError,
-    TransferError, UploadSession,
+    check, unless_cancelled, ByteStream, CancelToken, ContinueFrom, Download, ErrorKind, ProgressFn, SessionSlot, Storage, StorageError,
+    TransferError, UploadSession, CANCEL_CHECK,
 };
 
 /// Pauses before trying again, in seconds. A transfer fails when it got no
@@ -38,8 +39,6 @@ use crate::storage::{
 const WAITS: [u64; 8] = [1, 2, 5, 10, 20, 30, 30, 30];
 /// A download that receives nothing for this long has lost its connection.
 const STALLED: Duration = Duration::from_secs(60);
-/// How soon a waiting transfer notices that it was cancelled.
-const CANCEL_CHECK: Duration = Duration::from_millis(250);
 /// Downloaded bytes are forced to disk, and counted as safe, this often.
 const SYNC_EVERY: u64 = 64 * 1024 * 1024;
 
@@ -325,6 +324,14 @@ async fn receive(
             file.write_all(&chunk).await.map_err(TransferError::io(part))?;
             at += chunk.len() as u64;
             progress(chunk.len() as u64);
+            // Not reading for a while slows the sender down.
+            if let Some(at) = speed::DOWNLOADS.spend(chunk.len()) {
+                unless_cancelled(cancel, async {
+                    tokio::time::sleep_until(at).await;
+                    Ok::<_, TransferError>(())
+                })
+                .await?;
+            }
             if at - synced >= SYNC_EVERY {
                 sync(&mut file).await.map_err(TransferError::io(part))?;
                 mark(at);

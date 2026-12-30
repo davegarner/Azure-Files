@@ -1,0 +1,301 @@
+<p align="center">
+  <img src="app/src-tauri/icons/128x128.png" width="96" alt="Azure Blob Client icon">
+</p>
+
+# Azure Blob Client
+
+A small desktop app for macOS and Windows that lets you browse and manage cloud
+storage the way you would in Finder or Explorer. It works with:
+
+- **Azure Blob Storage**, including Data Lake Storage Gen2 (hierarchical namespace)
+- **Amazon S3** and S3-compatible services such as MinIO or Cloudflare R2
+- **OneDrive** and **SharePoint Online**
+
+[**Download the latest release**](https://github.com/davegarner/Azure-Files/releases/latest)
+
+> The repository is called Azure-Files, but the app does not support Azure Files
+> (SMB/NFS) shares.
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Install](#install)
+- [Add an account](#add-an-account)
+- [Use the app](#use-the-app)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Where your data is kept](#where-your-data-is-kept)
+- [Known limits](#known-limits)
+- [Troubleshooting](#troubleshooting)
+- [Build from source](#build-from-source)
+- [License](#license)
+
+## What it does
+
+- Upload and download files and whole folders, with progress, cancel and retry
+- Create folders, rename, copy, move, duplicate and delete
+- Work in up to four panes at once, each showing its own account and folder
+- Open a file in its usual app, then upload your changes when you save
+- Drag files in from Finder or Explorer, and out again
+- Restore deleted files where Azure soft delete is turned on
+- See folder sizes, file counts and file properties
+
+## Install
+
+### macOS
+
+| Your Mac | Download |
+|---|---|
+| Apple silicon (M1 or later) | The `.dmg` from the [latest release](https://github.com/davegarner/Azure-Files/releases/latest) |
+| Intel | The universal `.dmg` from [v0.1.6](https://github.com/davegarner/Azure-Files/releases/tag/v0.1.6) |
+
+1. Open the `.dmg` and drag **Azure Blob Client** to **Applications**.
+2. The app is not notarized by Apple, so macOS may block it the first time. If
+   so, run this in Terminal, then open the app again:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Azure Blob Client.app"
+   ```
+
+### Windows (64-bit)
+
+1. Download the file ending in `x64-setup.exe` from the
+   [latest release](https://github.com/davegarner/Azure-Files/releases/latest)
+   and run it. An `.msi` is there too if you prefer one.
+2. The installer is not code-signed, so SmartScreen may warn you. Choose
+   **More info**, then **Run anyway**.
+
+### Check your download
+
+The release notes list SHA-256 checksums. To get the checksum of your file:
+
+```sh
+shasum -a 256 <file>        # macOS
+```
+
+```powershell
+Get-FileHash <file>         # Windows PowerShell
+```
+
+## Add an account
+
+Click **Add account**, choose a **Storage type**, and give the account a display
+name. The app connects before saving, so an account that doesn't work is not
+added.
+
+| Storage | What you need |
+|---|---|
+| Azure Blob Storage, with a key | A connection string |
+| Azure Blob Storage, with sign-in | Storage account name, plus an [Entra app registration](#entra-app-registration) |
+| Amazon S3 or compatible | Access key ID and secret access key |
+| OneDrive | An [Entra app registration](#entra-app-registration) |
+| SharePoint Online | The site address, plus an [Entra app registration](#entra-app-registration) |
+
+### Azure with a connection string
+
+This is the quickest way to start. In the Azure portal, open your storage
+account, go to **Security + networking > Access keys**, and copy a connection
+string. In the app, choose **Account key / connection string** and paste it.
+
+An account key gives full access to the storage account. For narrower access,
+use a connection string that contains a shared access signature (SAS), or sign
+in with Entra ID.
+
+### Azure with Microsoft Entra ID
+
+Choose **Microsoft Entra ID**, then enter the storage account name, tenant ID and
+client ID. Your browser opens for you to sign in.
+
+You also need a data role on the storage account. Being its Owner or Contributor
+is not enough.
+
+- **Storage Blob Data Contributor** to read and change files
+- **Storage Blob Data Reader** to browse and download only
+
+### Amazon S3 and compatible services
+
+- **Region:** your bucket's region. If empty, `us-east-1` is used.
+- **Endpoint:** leave empty for Amazon S3. For another service, enter its S3 address.
+- **Bucket:** leave empty to list all your buckets. Enter a name if your key isn't
+  allowed to list them.
+
+For full use, the key needs `s3:ListAllMyBuckets` (unless you name a bucket),
+`s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject`. Creating
+and deleting buckets needs `s3:CreateBucket` and `s3:DeleteBucket`.
+
+### OneDrive and SharePoint Online
+
+Enter the tenant ID and client ID of your app registration. For SharePoint, also
+enter the site address, such as `https://contoso.sharepoint.com/sites/Team`. Each
+SharePoint account in the app is one site, and its document libraries appear at
+the top level.
+
+### Entra app registration
+
+Signing in to Azure, OneDrive or SharePoint needs an app registration in your own
+Microsoft Entra tenant. You, or your administrator, set it up once:
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com), go to
+   **App registrations** and choose **New registration**. Give it any name.
+2. Add the platform **Mobile and desktop applications** with the redirect URI
+   `http://localhost`. Do not create a client secret; the app doesn't use one.
+3. Under **API permissions**, add the *delegated* permissions for the storage you
+   use:
+
+   | Storage | API | Permissions |
+   |---|---|---|
+   | Azure Blob Storage | Azure Storage | `user_impersonation` |
+   | OneDrive | Microsoft Graph | `Files.ReadWrite.All` |
+   | SharePoint Online | Microsoft Graph | `Files.ReadWrite.All`, `Sites.Read.All` |
+
+4. From the **Overview** page, copy the **Application (client) ID** and
+   **Directory (tenant) ID** into the app.
+
+Your organization may require an administrator to approve these permissions.
+
+## Use the app
+
+**Browse.** Pick an account at the top of a pane, then a container, bucket, drive
+or library. Double-click a folder to open it. Right-click for a menu, or use the
+button bar.
+
+**Upload and download.** Use the buttons, or drag files in from Finder or
+Explorer. If a name is already taken, the app asks whether to overwrite or skip,
+and can apply your answer to all. Up to four transfers run at once.
+
+**Work in several panes.** Choose a layout of one to four panes at the top of the
+window. Drag items onto a pane, folder or breadcrumb:
+
+| Drag | Result |
+|---|---|
+| Within the same container | Moves |
+| To another container | Copies |
+| Holding <kbd>Shift</kbd> (or <kbd>⌘</kbd> on a Mac) | Always moves |
+| Holding <kbd>Option</kbd> / <kbd>Alt</kbd> after you start dragging | Always copies |
+| Holding <kbd>Option</kbd> / <kbd>Alt</kbd> before you start dragging | Drags the files out to Finder or Explorer |
+
+**Edit a file.** Double-click it to open it in its usual app. When you save, Azure
+Blob Client asks whether to upload the change, and checks whether the stored file
+has changed in the meantime.
+
+**Delete and restore.** What happens depends on the storage:
+
+| Storage | Deleted items |
+|---|---|
+| Azure, soft delete on | Tick **Show deleted** to restore them until the retention period ends |
+| Azure, soft delete off | Gone permanently |
+| Amazon S3 | Treated as permanent; the app can't restore earlier versions |
+| OneDrive, SharePoint | Go to the recycle bin; restore them on the web |
+
+The app tells you which applies before it deletes anything.
+
+**Close and quit.** Closing the window leaves the app running in the menu bar or
+system tray. To stop it, choose **Quit** from that icon's menu.
+
+## Keyboard shortcuts
+
+| Action | macOS | Windows |
+|---|---|---|
+| Open | <kbd>⌘O</kbd> or <kbd>⌘↓</kbd> | <kbd>Enter</kbd> |
+| Quick Look | <kbd>Space</kbd> | – |
+| Up one folder | <kbd>⌘↑</kbd> | <kbd>Alt</kbd>+<kbd>↑</kbd> or <kbd>Backspace</kbd> |
+| Rename | <kbd>Return</kbd> | <kbd>F2</kbd> |
+| Properties | <kbd>⌘I</kbd> | <kbd>Alt</kbd>+<kbd>Enter</kbd> |
+| Cut, copy, paste | <kbd>⌘X</kbd>, <kbd>⌘C</kbd>, <kbd>⌘V</kbd> | <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> |
+| Paste as a move | <kbd>⌥⌘V</kbd> | – |
+| Duplicate | <kbd>⌘D</kbd> | – |
+| Copy to next pane | <kbd>F5</kbd> | <kbd>F5</kbd> |
+| Move to next pane | <kbd>F6</kbd> | <kbd>F6</kbd> |
+| Select all | <kbd>⌘A</kbd> | <kbd>Ctrl</kbd>+<kbd>A</kbd> |
+| Clear selection | <kbd>Esc</kbd> | <kbd>Esc</kbd> |
+| Delete | <kbd>⌘⌫</kbd> | <kbd>Delete</kbd> |
+
+## Where your data is kept
+
+- **Keys and sign-in tokens** are stored in the macOS Keychain or Windows
+  Credential Manager, never in a file.
+- **Account details without secrets**, such as names and addresses, are in
+  `accounts.json` in the app's settings folder. On a Mac that is
+  `~/Library/Application Support/com.azureblobclient.desktop/`.
+- **Files you open** are copied to a cache folder on your computer and stay there
+  until you clear it. You can change the folder or clear it under **Settings**
+  (the gear button).
+
+## Known limits
+
+- You can't copy or move items between two different accounts. Download them, then
+  upload them to the other account.
+- Drives and document libraries can't be created or deleted from the app.
+- OneDrive and SharePoint support has only been tested against a simulated service.
+- Amazon S3 support has only been tested against a local S3-compatible server.
+- There is no folder sync and no automatic update.
+
+If you try one of the less-tested services, please
+[report how it went](https://github.com/davegarner/Azure-Files/issues).
+
+## Troubleshooting
+
+| Problem | What to try |
+|---|---|
+| macOS says the app is damaged or can't be opened | Run the `xattr` command under [Install](#macos) |
+| macOS asks for keychain access after an update | Allow it. The app's signature changes with each version |
+| Azure sign-in works, but access is refused | Check that you have a **Storage Blob Data** role. New role assignments can take several minutes to apply |
+| Sign-in reports a redirect URI mismatch | Add `http://localhost` under **Mobile and desktop applications**, not **Web** |
+| Sign-in says admin approval is required | Ask your Entra administrator to approve the permissions |
+| S3 can't list buckets | Enter the bucket name when you add the account |
+| **Show deleted** shows no deleted files | Check that blob soft delete is turned on for the storage account |
+| The app seems to be closed but is still running | Look for its icon in the menu bar or system tray |
+
+## Build from source
+
+The app is built with [Tauri 2](https://tauri.app), Rust and Svelte.
+
+**You need:**
+
+- The [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your system
+- The current stable [Rust](https://rustup.rs)
+- [Node.js](https://nodejs.org) 22 or later
+
+**Run it in development:**
+
+```sh
+git clone https://github.com/davegarner/Azure-Files.git
+cd Azure-Files/app
+npm ci
+npm run tauri dev
+```
+
+**Build an installer**, from the `app` folder:
+
+```sh
+# Windows: .msi and setup.exe, in target/release/bundle/
+npm run tauri build
+```
+
+```sh
+# macOS, Apple silicon: .dmg, in target/aarch64-apple-darwin/release/bundle/dmg/
+rustup target add aarch64-apple-darwin
+npm run tauri build -- --target aarch64-apple-darwin \
+  --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
+```
+
+For a Mac build that also runs on Intel, add the `x86_64-apple-darwin` target as
+well and build with `--target universal-apple-darwin`. The `--config` option gives
+the app a complete ad-hoc signature.
+
+**Run the checks:**
+
+```sh
+cargo test -p azure-blob-core     # from the repository root
+cd app && npm run check           # type-check the interface
+```
+
+Tests that need a local Azurite or S3 server are skipped by default. The comments
+at the top of [azurite.rs](crates/core/tests/azurite.rs) and
+[s3.rs](crates/core/tests/s3.rs) explain how to run them.
+
+To find your way around the code, start with
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## License
+
+MIT

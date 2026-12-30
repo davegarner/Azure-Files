@@ -11,6 +11,10 @@ pub enum ErrorKind {
     NotFound,
     /// Something already exists where the item was to be created.
     AlreadyExists,
+    /// The connection dropped or the service is busy: trying again may work.
+    Interrupted,
+    /// The file is no longer the one that was asked for.
+    Changed,
     Other,
 }
 
@@ -20,6 +24,11 @@ pub struct StorageError {
     kind: ErrorKind,
     message: String,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+/// HTTP answers that ask for another try later.
+pub(crate) fn is_busy(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
 impl StorageError {
@@ -81,6 +90,11 @@ pub enum TransferError {
 impl TransferError {
     pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
         move |source| TransferError::Io { path: path.to_path_buf(), source }
+    }
+
+    /// Worth trying again (see [`ErrorKind::Interrupted`]).
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self, TransferError::Storage(e) if e.kind() == ErrorKind::Interrupted)
     }
 
     /// Storage auth failure (expired Entra session etc.).

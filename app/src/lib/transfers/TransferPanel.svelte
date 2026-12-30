@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Bottom panel: live transfer queue with progress, speed, cancel and retry.
+  // Bottom panel: live transfer queue with progress, speed, pause, cancel and retry.
   import { onDestroy, onMount } from "svelte";
   import { api, type TransferInfo } from "$lib/api";
   import { formatSize as fmt } from "$lib/shared/format";
@@ -22,10 +22,18 @@
   let destroyed = false;
 
   const active = $derived(list.filter(isLive).length);
-  const finished = $derived(list.length - active);
+  const paused = $derived(list.filter((t) => t.status === "paused").length);
+  const finished = $derived(list.length - active - paused);
 
   function isLive(t: TransferInfo) {
     return t.status === "queued" || t.status === "running";
+  }
+  function isFinished(t: TransferInfo) {
+    return !isLive(t) && t.status !== "paused";
+  }
+  // Copies between accounts and earlier versions can only start over.
+  function canPause(t: TransferInfo) {
+    return isLive(t) && t.kind !== "copy" && !t.version;
   }
 
   function apply(t: TransferInfo) {
@@ -86,9 +94,9 @@
   async function clearFinished() {
     await api.clearFinished();
     flush();
-    list = list.filter(isLive);
+    list = list.filter((t) => !isFinished(t));
     for (const id of latest.keys()) {
-      if (isLive(latest.get(id)!)) continue;
+      if (!isFinished(latest.get(id)!)) continue;
       // Speed samples of cleared transfers are never needed again.
       latest.delete(id);
       samples.delete(id);
@@ -115,8 +123,12 @@
       <button class="toggle" onclick={() => (expanded = !expanded)} aria-expanded={expanded}>
         {expanded ? "▾" : "▸"} Transfers
         {#if active > 0}<span class="badge">{active} active</span>{/if}
+        {#if paused > 0}<span class="badge">{paused} paused</span>{/if}
       </button>
-      {#if finished > 0}<button class="secondary small" onclick={clearFinished}>Clear finished</button>{/if}
+      <span class="actions">
+        {#if paused > 0}<button class="secondary small" onclick={() => api.resumeAllTransfers()}>Resume all</button>{/if}
+        {#if finished > 0}<button class="secondary small" onclick={clearFinished}>Clear finished</button>{/if}
+      </span>
     </header>
     {#if expanded}
       <ul>
@@ -127,10 +139,14 @@
               <div class="line">
                 <span class="name" title={route(t)}>{leaf(t.blobName)}</span>
                 <span class="meta">
-                  {#if t.status === "running"}
+                  {#if t.status === "running" && t.waiting}
+                    Connection lost, trying again · {fmt(t.done)} / {fmt(t.total)}
+                  {:else if t.status === "running"}
                     {fmt(t.done)} / {fmt(t.total)} · {fmt(samples.get(t.id)?.bps ?? 0)}/s
                   {:else if t.status === "queued"}
                     Queued · {fmt(t.total)}
+                  {:else if t.status === "paused"}
+                    Paused · {fmt(t.done)} / {fmt(t.total)}
                   {:else if t.status === "completed"}
                     Done · {fmt(t.total)}
                   {:else if t.status === "cancelled"}
@@ -143,11 +159,19 @@
               <div class="bar"><div style="width: {pct(t)}%"></div></div>
               {#if t.error}<div class="error" title={t.error}>{t.error}</div>{/if}
             </div>
-            {#if t.status === "queued" || t.status === "running"}
-              <button class="secondary small" onclick={() => api.cancelTransfer(t.id)}>Cancel</button>
-            {:else if t.status === "failed" || t.status === "cancelled"}
-              <button class="secondary small" onclick={() => api.retryTransfer(t.id)}>Retry</button>
-            {/if}
+            <span class="actions">
+              {#if canPause(t)}
+                <button class="secondary small" onclick={() => api.pauseTransfer(t.id)}>Pause</button>
+              {/if}
+              {#if t.status !== "completed" && !isLive(t)}
+                <button class="secondary small" onclick={() => api.retryTransfer(t.id)}>
+                  {t.status === "paused" || t.resumable ? "Resume" : "Retry"}
+                </button>
+              {/if}
+              {#if isLive(t) || t.status === "paused"}
+                <button class="secondary small" onclick={() => api.cancelTransfer(t.id)}>Cancel</button>
+              {/if}
+            </span>
           </li>
         {/each}
       </ul>
@@ -181,6 +205,10 @@
     font-weight: 400;
     font-size: 0.8rem;
     color: var(--accent);
+  }
+  .actions {
+    display: flex;
+    gap: 6px;
   }
   .small {
     padding: 2px 10px;
@@ -244,7 +272,8 @@
   .failed .bar div {
     background: var(--danger);
   }
-  .cancelled .bar div {
+  .cancelled .bar div,
+  .paused .bar div {
     background: var(--muted);
   }
   .error {

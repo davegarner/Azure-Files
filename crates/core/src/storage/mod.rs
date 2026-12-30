@@ -20,10 +20,11 @@ mod error;
 mod types;
 
 pub use error::{ErrorKind, StorageError, TransferError};
-pub(crate) use types::check;
+pub(crate) use error::is_busy;
+pub(crate) use types::{check, content_range};
 pub use types::{
-    BlobEntry, BlobProperties, CancelToken, DeletePolicy, Features, FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn,
-    PurgeOutcome, ShareLink,
+    BlobEntry, BlobProperties, CancelToken, ContinueFrom, DeletePolicy, Download, Features, FileVersion, LinkRequest, LinkRules,
+    ListPage, ProgressFn, PurgeOutcome, SessionSlot, ShareLink, UploadSession,
 };
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -188,7 +189,28 @@ pub trait Storage: Send + Sync {
     // ---- content ----
 
     /// Upload a local file to `container/name` (overwrites), reporting
-    /// progress and stopping when cancelled. Returns bytes sent.
+    /// progress and stopping when cancelled. Returns the file's size.
+    ///
+    /// Continues the upload in `session` if there is one the service still
+    /// knows, reporting what is already there as progress. A backend that
+    /// sends a file in pieces leaves its session in `session`, also when it
+    /// fails: the caller continues it or calls [`Storage::discard_upload`].
+    /// The caller makes sure the local file is still the same.
+    async fn upload(
+        &self,
+        container: &str,
+        name: &str,
+        path: &Path,
+        session: &SessionSlot,
+        progress: ProgressFn,
+        cancel: &CancelToken,
+    ) -> std::result::Result<u64, TransferError>;
+
+    /// Drop what an unfinished upload left at the service, where that is
+    /// possible. Best effort.
+    async fn discard_upload(&self, _container: &str, _name: &str, _session: &UploadSession) {}
+
+    /// Upload in one go: a failure leaves nothing to continue.
     async fn upload_file(
         &self,
         container: &str,
@@ -196,8 +218,22 @@ pub trait Storage: Send + Sync {
         path: &Path,
         progress: ProgressFn,
         cancel: &CancelToken,
-    ) -> std::result::Result<u64, TransferError>;
+    ) -> std::result::Result<u64, TransferError> {
+        let slot = SessionSlot::default();
+        let result = self.upload(container, name, path, &slot, progress, cancel).await;
+        if let (Err(_), Some(session)) = (&result, slot.get()) {
+            self.discard_upload(container, name, &session).await;
+        }
+        result
+    }
+
+    /// Start downloading `container/name`, or continue. When the content is
+    /// not the one `from` names this may fail with [`ErrorKind::Changed`], or
+    /// return a different `etag`: callers check.
+    async fn download_from(&self, container: &str, name: &str, from: Option<&ContinueFrom>) -> Result<Download>;
 
     /// Start downloading `container/name`.
-    async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream>;
+    async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
+        Ok(self.download_from(container, name, None).await?.body)
+    }
 }

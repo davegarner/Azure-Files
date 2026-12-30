@@ -1,34 +1,45 @@
 //! The transfer queue: runs uploads, downloads and copies between accounts at most `MAX_CONCURRENT` at
-//! a time, and pushes progress to the UI as `transfer-update` events.
+//! a time, and pushes progress to the UI as `transfer-update` events. Jobs that
+//! are not finished are saved (see [`saved`]) and come back paused.
+
+mod saved;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
 use azure_blob_core::{
-    accounts::AccountService,
+    accounts::{new_account_id, AccountService},
     ops::PasteMode,
-    storage::{CancelToken, ProgressFn, TransferError},
+    storage::{CancelToken, TransferError},
     transfers::{
         between::{copy_between, Side},
-        download_blob, download_version,
         plan::TransferItem,
+        resume_download, resume_upload, Checkpoint, Progress, ReportFn, ResumePoint,
     },
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use saved::SavedJob;
+
 use crate::files::{viewer::Show, watch::OpenedFiles, BlobRef};
 
 const MAX_CONCURRENT: usize = 4;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// Unfinished jobs are saved this often while something changes, less often
+/// when there are very many.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// Closing the app waits at most this long for downloads to stop.
+const CLOSE_WITHIN: Duration = Duration::from_secs(2);
+const JOBS_PER_EXTRA_SECOND: usize = 1000;
 pub const EVENT: &str = "transfer-update";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,18 +52,20 @@ pub enum Kind {
     Copy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Queued,
     Running,
+    /// Stopped by the user or by closing the app, to go on later.
+    Paused,
     Completed,
     Failed,
     Cancelled,
 }
 
 /// Where a copy between accounts comes from.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CopySource {
     pub account_id: String,
@@ -62,7 +75,7 @@ pub struct CopySource {
     pub remove: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferInfo {
     id: u64,
@@ -80,6 +93,18 @@ pub struct TransferInfo {
     done: u64,
     status: Status,
     error: Option<String>,
+    /// Running, but the connection was lost: trying again shortly.
+    waiting: bool,
+    /// Another run goes on where this one stopped instead of starting over.
+    resumable: bool,
+}
+
+impl TransferInfo {
+    /// Going on is possible at all: copies pass through a temporary file that
+    /// is not kept, and old versions can't be asked for in part.
+    fn can_pause(&self) -> bool {
+        self.kind != Kind::Copy && self.version.is_none()
+    }
 }
 
 /// What to do with a downloaded file when its job completes.
@@ -97,6 +122,26 @@ struct Job {
     /// sees a newer run and exits, so a job never runs twice at once.
     run: u64,
     follow_up: Option<FollowUp>,
+    /// Names the job across restarts.
+    key: String,
+    /// Where to go on after an interruption.
+    point: Checkpoint,
+    /// What the credential store holds of `point`.
+    secret: Secret,
+    /// Stopping is a pause, not a cancellation.
+    pausing: bool,
+    /// Come back after a restart. Not for copies made to open a file: the
+    /// user would open it again.
+    keep: bool,
+}
+
+/// A resume point in the credential store.
+#[derive(Clone, PartialEq)]
+enum Secret {
+    None,
+    /// From an earlier run of the app; read when the job runs again.
+    Unread,
+    Stored(ResumePoint),
 }
 
 type Jobs = HashMap<u64, Job>;
@@ -105,15 +150,125 @@ pub struct TransferManager {
     jobs: Mutex<Jobs>,
     next_id: AtomicU64,
     slots: Arc<Semaphore>,
+    /// Where unfinished jobs are saved.
+    file: Option<PathBuf>,
+    changed: AtomicBool,
+    saving: Mutex<()>,
 }
 
 impl Default for TransferManager {
     fn default() -> Self {
-        Self { jobs: Mutex::new(HashMap::new()), next_id: AtomicU64::new(1), slots: Arc::new(Semaphore::new(MAX_CONCURRENT)) }
+        Self {
+            jobs: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            file: None,
+            changed: AtomicBool::new(false),
+            saving: Mutex::new(()),
+        }
     }
 }
 
 impl TransferManager {
+    // ---------- across restarts ----------
+
+    /// A queue with the unfinished jobs saved in `file`. They wait for the
+    /// user: the files may have changed since they were queued.
+    pub fn load(file: PathBuf) -> Self {
+        let mgr = Self { file: Some(file.clone()), ..Self::default() };
+        {
+            let mut jobs = mgr.jobs.lock().expect("jobs lock");
+            for job in saved::load(&file) {
+                let id = mgr.next_id.fetch_add(1, Ordering::SeqCst);
+                let mut info = job.info;
+                info.id = id;
+                info.waiting = false;
+                if info.status != Status::Failed {
+                    info.status = Status::Paused;
+                }
+                let safe = match &job.point {
+                    Some(ResumePoint::Download { saved, .. }) => *saved,
+                    Some(ResumePoint::Upload { .. }) => info.done,
+                    None if job.point_is_secret => info.done,
+                    None => 0,
+                };
+                info.resumable = safe > 0;
+                info.done = safe;
+                let secret = if job.point_is_secret { Secret::Unread } else { Secret::None };
+                jobs.insert(id, Job { key: job.key, point: Checkpoint::new(job.point), secret, ..Job::new(info, None) });
+            }
+        }
+        mgr
+    }
+
+    /// Save the unfinished jobs, if anything changed since the last time.
+    pub fn save(&self) {
+        let Some(file) = &self.file else { return };
+        let _one_at_a_time = self.saving.lock().expect("saving lock");
+        if !self.changed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut list: Vec<(SavedJob, Secret)> = {
+            let jobs = self.jobs.lock().expect("jobs lock");
+            let kept = jobs.values().filter(|j| j.keep && !matches!(j.info.status, Status::Completed | Status::Cancelled));
+            kept.map(|j| (SavedJob { key: j.key.clone(), info: j.info.clone(), point: j.point.get(), point_is_secret: false }, j.secret.clone()))
+                .collect()
+        };
+        list.sort_by_key(|(j, _)| j.info.id);
+        let transfers = list
+            .into_iter()
+            .map(|(mut job, secret)| {
+                match job.point.take_if(|p| p.is_secret()) {
+                    Some(p) => job.point_is_secret = secret == Secret::Stored(p.clone()) || self.store_secret(&job, p),
+                    None => job.point_is_secret = secret == Secret::Unread,
+                }
+                job
+            })
+            .collect();
+        if saved::store(file, transfers).is_err() {
+            self.changed.store(true, Ordering::SeqCst); // try again later
+        }
+    }
+
+    /// Before the app closes: let running downloads put what they have on
+    /// disk (this takes a moment; uploads are safe at the service), and save.
+    pub fn close(&self, app: &AppHandle) {
+        let running = |mgr: &Self| -> Vec<u64> {
+            let jobs = mgr.jobs.lock().expect("jobs lock");
+            let of = jobs.values().filter(|j| j.info.kind == Kind::Download && j.info.status == Status::Running && j.info.can_pause());
+            of.map(|j| j.info.id).collect()
+        };
+        for id in running(self) {
+            self.pause(app, id);
+        }
+        let until = Instant::now() + CLOSE_WITHIN;
+        while !running(self).is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.changed.store(true, Ordering::SeqCst);
+        self.save();
+    }
+
+    /// Put a resume point in the credential store (slow: not under the lock).
+    fn store_secret(&self, job: &SavedJob, point: ResumePoint) -> bool {
+        if !saved::store_secret(&job.key, &point) {
+            return false;
+        }
+        let mut jobs = self.jobs.lock().expect("jobs lock");
+        match jobs.get_mut(&job.info.id) {
+            Some(j) if !matches!(j.info.status, Status::Completed | Status::Cancelled) => {
+                j.secret = Secret::Stored(point);
+                true
+            }
+            // Ended meanwhile: nobody else will delete it.
+            _ => {
+                drop(jobs);
+                saved::delete_secret(&job.key);
+                false
+            }
+        }
+    }
+
     // ---------- queueing ----------
 
     /// Queue one planned transfer; returns its id.
@@ -180,7 +335,9 @@ impl TransferManager {
             if join_download(&mut jobs, local, follow_up.as_ref()) {
                 return;
             }
-            self.insert_job(&mut jobs, Kind::Download, &blob.account_id, &blob.container, &item, follow_up)
+            let info = self.insert_job(&mut jobs, Kind::Download, &blob.account_id, &blob.container, &item, follow_up);
+            jobs.get_mut(&info.id).expect("just inserted").keep = false;
+            info
         };
         announce_and_spawn(app, info);
     }
@@ -209,45 +366,114 @@ impl TransferManager {
             done: 0,
             status: Status::Queued,
             error: None,
+            waiting: false,
+            resumable: false,
         };
-        jobs.insert(id, Job { info: info.clone(), cancel: CancelToken::new(), run: 0, follow_up });
+        jobs.insert(id, Job::new(info.clone(), follow_up));
+        self.changed.store(true, Ordering::SeqCst);
         info
     }
 
     // ---------- control ----------
 
+    /// Stop a job for good and drop what it has done so far.
     pub fn cancel(&self, app: &AppHandle, id: u64) {
+        let ended = {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            let Some(job) = jobs.get_mut(&id) else { return };
+            if matches!(job.info.status, Status::Completed | Status::Cancelled) {
+                return;
+            }
+            job.pausing = false;
+            job.cancel.cancel();
+            // A running job ends itself.
+            (job.info.status != Status::Running).then(|| {
+                job.info.status = Status::Cancelled;
+                job.take_leftovers()
+            })
+        };
+        if let Some(left) = ended {
+            self.update(app, id, |i| {
+                i.done = 0;
+                i.error = None;
+                i.resumable = false;
+            });
+            tauri::async_runtime::spawn(left.discard(app.clone()));
+        }
+    }
+
+    /// Stop a job, keeping what it has done so far.
+    pub fn pause(&self, app: &AppHandle, id: u64) {
         let queued = {
-            let jobs = self.jobs.lock().expect("jobs lock");
-            let Some(job) = jobs.get(&id) else { return };
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            let Some(job) = jobs.get_mut(&id) else { return };
+            if !matches!(job.info.status, Status::Queued | Status::Running) || !job.info.can_pause() || job.cancel.is_cancelled() {
+                return;
+            }
+            job.pausing = true;
             job.cancel.cancel();
             job.info.status == Status::Queued
         };
         if queued {
-            self.update(app, id, |i| i.status = Status::Cancelled);
+            self.update(app, id, |i| i.status = Status::Paused);
         }
     }
 
+    /// Run a stopped job again, from where it was if that is possible.
     pub fn retry(&self, app: AppHandle, id: u64) {
         {
             let mut jobs = self.jobs.lock().expect("jobs lock");
             let Some(job) = jobs.get_mut(&id) else { return };
-            if !matches!(job.info.status, Status::Failed | Status::Cancelled) {
+            if !matches!(job.info.status, Status::Failed | Status::Cancelled | Status::Paused) {
                 return;
             }
             job.cancel = CancelToken::new();
+            job.pausing = false;
             job.run += 1;
+            // Set here, so that two quick clicks don't run it twice.
+            job.info.status = Status::Queued;
         }
         self.update(&app, id, |i| {
-            i.status = Status::Queued;
-            i.done = 0;
             i.error = None;
+            if !i.resumable {
+                i.done = 0;
+            }
         });
         spawn_job(app, id);
     }
 
-    pub fn clear_finished(&self) {
-        self.jobs.lock().expect("jobs lock").retain(|_, j| matches!(j.info.status, Status::Queued | Status::Running));
+    /// Run every paused job again.
+    pub fn resume_all(&self, app: &AppHandle) {
+        let mut paused: Vec<u64> = {
+            let jobs = self.jobs.lock().expect("jobs lock");
+            jobs.values().filter(|j| j.info.status == Status::Paused).map(|j| j.info.id).collect()
+        };
+        paused.sort_unstable();
+        for id in paused {
+            self.retry(app.clone(), id);
+        }
+    }
+
+    /// Forget completed, failed and cancelled jobs.
+    pub fn clear_finished(&self, app: &AppHandle) {
+        for left in self.take_finished() {
+            tauri::async_runtime::spawn(left.discard(app.clone()));
+        }
+    }
+
+    /// Remove finished jobs; returns what failed ones left behind.
+    fn take_finished(&self) -> Vec<Leftovers> {
+        let mut left = Vec::new();
+        self.jobs.lock().expect("jobs lock").retain(|_, j| {
+            let finished = matches!(j.info.status, Status::Completed | Status::Failed | Status::Cancelled);
+            if finished && j.info.status == Status::Failed {
+                left.push(j.take_leftovers());
+            }
+            !finished
+        });
+        self.changed.store(true, Ordering::SeqCst);
+        left.retain(|l| l.secret != Secret::None || l.point.get().is_some());
+        left
     }
 
     /// Every transfer, oldest first.
@@ -264,8 +490,82 @@ impl TransferManager {
             f(&mut job.info);
             job.info.clone()
         };
+        self.changed.store(true, Ordering::SeqCst);
         let _ = app.emit(EVENT, snapshot);
     }
+}
+
+impl Job {
+    fn new(info: TransferInfo, follow_up: Option<FollowUp>) -> Self {
+        Self {
+            info,
+            cancel: CancelToken::new(),
+            run: 0,
+            follow_up,
+            key: format!("transfer-{}", new_account_id()),
+            point: Checkpoint::default(),
+            secret: Secret::None,
+            pausing: false,
+            keep: true,
+        }
+    }
+
+    /// Take away what the job could go on from, so a new run starts over.
+    fn take_leftovers(&mut self) -> Leftovers {
+        Leftovers {
+            key: std::mem::replace(&mut self.key, format!("transfer-{}", new_account_id())),
+            info: self.info.clone(),
+            point: std::mem::take(&mut self.point),
+            secret: std::mem::replace(&mut self.secret, Secret::None),
+        }
+    }
+}
+
+/// What an abandoned job left on this computer and at the service.
+struct Leftovers {
+    key: String,
+    info: TransferInfo,
+    point: Checkpoint,
+    secret: Secret,
+}
+
+impl Leftovers {
+    async fn discard(self, app: AppHandle) {
+        let Self { key, info, mut point, secret } = self;
+        if secret != Secret::None {
+            let k = key.clone();
+            let read = secret == Secret::Unread;
+            let stored = tauri::async_runtime::spawn_blocking(move || {
+                let p = if read { saved::load_secret(&k) } else { None };
+                saved::delete_secret(&k);
+                p
+            });
+            if let (true, Ok(p)) = (read, stored.await) {
+                point = Checkpoint::new(p);
+            }
+        }
+        match point.get() {
+            Some(ResumePoint::Download { .. }) => point.discard_download(Path::new(&info.local_path)).await,
+            Some(ResumePoint::Upload { .. }) => {
+                if let Ok(client) = app.state::<AccountService>().client(&info.account_id).await {
+                    point.discard_upload(&*client, &info.container, &info.blob_name).await;
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// Save changes to the queue in the background.
+pub fn start_saving(app: AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            let mgr = app.state::<TransferManager>();
+            let many = mgr.jobs.lock().expect("jobs lock").len() / JOBS_PER_EXTRA_SECOND;
+            std::thread::sleep(SAVE_EVERY + Duration::from_secs(many as u64));
+            mgr.save();
+        }
+    });
 }
 
 fn join_download(jobs: &mut Jobs, local: &str, follow_up: Option<&FollowUp>) -> bool {
@@ -327,36 +627,62 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
     let mgr = app.state::<TransferManager>();
     let accounts = app.state::<AccountService>();
 
-    let (info, cancel) = {
+    let (info, cancel, key, unread) = {
         let jobs = mgr.jobs.lock().expect("jobs lock");
         let Some(job) = jobs.get(&id) else { return };
-        if job.run != run {
-            return; // retried while this task waited: the newer task runs it
+        // Retried while this task waited (the newer task runs it), or stopped.
+        if job.run != run || job.info.status != Status::Queued {
+            return;
         }
-        (job.info.clone(), job.cancel.clone())
+        (job.info.clone(), job.cancel.clone(), job.key.clone(), job.secret == Secret::Unread)
     };
-    if cancel.is_cancelled() {
-        mgr.update(&app, id, |i| i.status = Status::Cancelled);
-        return;
-    }
+    let stored = if unread {
+        tauri::async_runtime::spawn_blocking(move || saved::load_secret(&key)).await.ok().flatten()
+    } else {
+        None
+    };
+    let point = {
+        let mut jobs = mgr.jobs.lock().expect("jobs lock");
+        let Some(job) = jobs.get_mut(&id) else { return };
+        if job.run != run || job.info.status != Status::Queued {
+            return;
+        }
+        if let Some(p) = stored {
+            job.point = Checkpoint::new(Some(p.clone()));
+            job.secret = Secret::Stored(p);
+        }
+        job.info.status = Status::Running;
+        job.point.clone()
+    };
     mgr.update(&app, id, |i| {
-        i.status = Status::Running;
-        i.done = 0;
         i.error = None;
+        if !i.resumable {
+            i.done = 0;
+        }
     });
 
     // Throttled progress events.
-    let done = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(if info.resumable { info.done } else { 0 }));
+    let waiting = Arc::new(AtomicBool::new(false));
     let last_emit = Arc::new(Mutex::new(Instant::now()));
-    let progress: ProgressFn = {
-        let (app, done, last_emit) = (app.clone(), done.clone(), last_emit.clone());
-        Arc::new(move |n| {
-            let now_done = done.fetch_add(n, Ordering::Relaxed) + n;
-            let mut last = last_emit.lock().expect("emit lock");
-            if last.elapsed() >= PROGRESS_EVERY {
-                *last = Instant::now();
-                drop(last);
-                app.state::<TransferManager>().update(&app, id, |i| i.done = now_done);
+    let report: ReportFn = {
+        let (app, done) = (app.clone(), done.clone());
+        Arc::new(move |p| match p {
+            Progress::Waiting => {
+                waiting.store(true, Ordering::Relaxed);
+                app.state::<TransferManager>().update(&app, id, |i| i.waiting = true);
+            }
+            Progress::Done(n) => {
+                done.store(n, Ordering::Relaxed);
+                let mut last = last_emit.lock().expect("emit lock");
+                if waiting.swap(false, Ordering::Relaxed) || last.elapsed() >= PROGRESS_EVERY {
+                    *last = Instant::now();
+                    drop(last);
+                    app.state::<TransferManager>().update(&app, id, |i| {
+                        i.done = n;
+                        i.waiting = false;
+                    });
+                }
             }
         })
     };
@@ -366,12 +692,15 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
         let client = accounts.client(&info.account_id).await.map_err(|e| Stopped::Failed(e.to_string()))?;
         let local = PathBuf::from(&info.local_path);
         let r = match info.kind {
-            Kind::Upload => client.upload_file(&info.container, &info.blob_name, &local, progress, &cancel).await.map(|n| (n, None)),
-            Kind::Download => match &info.version {
-                Some(v) => download_version(&*client, &info.container, &info.blob_name, v, &local, progress, &cancel).await,
-                None => download_blob(&*client, &info.container, &info.blob_name, &local, progress, &cancel).await,
+            Kind::Upload => {
+                resume_upload(&*client, &info.container, &info.blob_name, &local, &point, report, &cancel).await.map(|n| (n, None))
             }
-            .map(|n| (n, None)),
+            Kind::Download => {
+                let version = info.version.as_deref();
+                resume_download(&*client, &info.container, &info.blob_name, version, &local, &point, report, &cancel)
+                    .await
+                    .map(|n| (n, None))
+            }
             Kind::Copy => {
                 let source = info.source.as_ref().ok_or_else(|| Stopped::Failed("copy without a source".into()))?;
                 let from = accounts.client(&source.account_id).await.map_err(|e| Stopped::Failed(e.to_string()))?;
@@ -379,7 +708,7 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
                 let dest = Side { storage: &*client, container: &info.container };
                 let mode = if source.remove { PasteMode::Move } else { PasteMode::Copy };
                 let temp = copies_dir(&app).map_err(Stopped::Failed)?;
-                copy_between(src, &source.blob_name, dest, &info.blob_name, mode, &temp, progress, &cancel)
+                copy_between(src, &source.blob_name, dest, &info.blob_name, mode, &temp, report, &cancel)
                     .await
                     .map(|c| (c.bytes, c.kept_original))
             }
@@ -394,23 +723,44 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
 
     let final_done = done.load(Ordering::Relaxed);
     let open_error = if result.is_ok() { finish_file(&app, id, &info).await } else { None };
-    mgr.update(&app, id, |i| match result {
-        Ok((bytes, note)) => {
-            i.status = Status::Completed;
-            i.done = bytes;
-            i.total = i.total.max(bytes);
-            i.error = open_error.or(note);
-        }
-        Err(Stopped::Cancelled) => {
-            i.status = Status::Cancelled;
-            i.done = final_done;
-        }
-        Err(Stopped::Failed(e)) => {
-            i.status = Status::Failed;
-            i.done = final_done;
-            i.error = Some(e);
-        }
-    });
+    let can_go_on = point.get().is_some();
+    let left = {
+        let mut jobs = mgr.jobs.lock().expect("jobs lock");
+        let Some(job) = jobs.get_mut(&id) else { return };
+        let i = &mut job.info;
+        i.waiting = false;
+        i.resumable = false;
+        i.done = final_done;
+        let abandoned = match result {
+            Ok((bytes, note)) => {
+                i.status = Status::Completed;
+                i.done = bytes;
+                i.total = i.total.max(bytes);
+                i.error = open_error.or(note);
+                true
+            }
+            Err(Stopped::Cancelled) if job.pausing => {
+                i.status = Status::Paused;
+                i.resumable = can_go_on;
+                false
+            }
+            Err(Stopped::Cancelled) => {
+                i.status = Status::Cancelled;
+                true
+            }
+            Err(Stopped::Failed(e)) => {
+                i.status = Status::Failed;
+                i.resumable = can_go_on;
+                i.error = Some(e);
+                false
+            }
+        };
+        abandoned.then(|| job.take_leftovers())
+    };
+    mgr.update(&app, id, |_| {}); // tell the UI
+    if let Some(left) = left {
+        left.discard(app.clone()).await;
+    }
 }
 
 /// After a successful transfer: show a downloaded file that was asked for, or
@@ -471,7 +821,93 @@ mod tests {
 
         mgr.jobs.lock().unwrap().get_mut(&id).unwrap().info.status = Status::Completed;
         assert!(!mgr.join_download("/c/a", Some(&open)), "a finished download is not joined");
-        mgr.clear_finished();
+        mgr.take_finished();
         assert!(mgr.list().is_empty());
+    }
+
+    #[test]
+    fn unfinished_jobs_come_back_paused() {
+        let dir = std::env::temp_dir().join(new_account_id());
+        let file = dir.join("transfers.json");
+        let mgr = TransferManager::load(file.clone());
+        assert!(mgr.list().is_empty());
+        let add = |name: &str, status, point: Option<ResumePoint>| {
+            let item = TransferItem { blob_name: name.into(), local_path: format!("/c/{name}"), size: 9, exists: false };
+            let mut jobs = mgr.jobs.lock().unwrap();
+            let id = mgr.insert_job(&mut jobs, Kind::Download, "acct", "c", &item, None).id;
+            let job = jobs.get_mut(&id).unwrap();
+            job.info.status = status;
+            job.info.done = 5;
+            job.point = Checkpoint::new(point);
+            id
+        };
+        let point = ResumePoint::Download { etag: "e".into(), size: 9, saved: 5, tag: "abc123".into() };
+        add("done", Status::Completed, None);
+        add("running", Status::Running, Some(point.clone()));
+        add("queued", Status::Queued, None);
+        add("failed", Status::Failed, Some(point.clone()));
+        add("cancelled", Status::Cancelled, None);
+        let opened = add("opened", Status::Running, None);
+        mgr.jobs.lock().unwrap().get_mut(&opened).unwrap().keep = false;
+        mgr.save();
+
+        let back = TransferManager::load(file.clone());
+        let seen: Vec<_> = back.list().into_iter().map(|i| (i.blob_name, i.status, i.done, i.resumable)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("running".to_string(), Status::Paused, 5, true),
+                ("queued".to_string(), Status::Paused, 0, false),
+                ("failed".to_string(), Status::Failed, 5, true),
+            ]
+        );
+        assert_eq!(back.jobs.lock().unwrap()[&1].point.get(), Some(point));
+
+        // Paused jobs are not finished; a failed one leaves something to clean up.
+        assert_eq!(back.take_finished().len(), 1);
+        assert_eq!(back.list().len(), 2);
+        back.jobs.lock().unwrap().clear();
+        back.save();
+        assert!(!file.exists(), "nothing left to remember");
+
+        std::fs::write(&file, "not json").unwrap();
+        assert!(TransferManager::load(file).list().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_upload_address_is_kept_in_the_credential_store_only() {
+        use azure_blob_core::storage::UploadSession;
+        keyring_core::set_default_store(keyring_core::mock::Store::new().unwrap());
+        let dir = std::env::temp_dir().join(new_account_id());
+        let file = dir.join("transfers.json");
+        let mgr = TransferManager::load(file.clone());
+        let point: ResumePoint = serde_json::from_value(serde_json::json!({ "upload": {
+            "file": { "size": 9, "modified_ns": 1 },
+            "session": UploadSession { id: "https://upload/top-secret".into(), secret: true },
+        }}))
+        .unwrap();
+        let item = TransferItem { blob_name: "a".into(), local_path: "/a".into(), size: 9, exists: false };
+        let key = {
+            let mut jobs = mgr.jobs.lock().unwrap();
+            let id = mgr.insert_job(&mut jobs, Kind::Upload, "acct", "c", &item, None).id;
+            let job = jobs.get_mut(&id).unwrap();
+            job.info.status = Status::Paused;
+            job.info.done = 5;
+            job.point = Checkpoint::new(Some(point.clone()));
+            job.key.clone()
+        };
+        mgr.save();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("top-secret"));
+        assert_eq!(saved::load_secret(&key), Some(point.clone()));
+
+        // Saving again before it ran keeps the reference to it.
+        let back = TransferManager::load(file.clone());
+        back.changed.store(true, Ordering::SeqCst);
+        back.save();
+        let back = TransferManager::load(file);
+        assert!(back.list()[0].resumable && back.jobs.lock().unwrap()[&1].secret == Secret::Unread);
+        assert_eq!(back.jobs.lock().unwrap()[&1].key, key);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

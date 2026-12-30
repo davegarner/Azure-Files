@@ -5,14 +5,14 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::TransferError;
+use super::{ByteStream, TransferError};
 
 /// One file-like blob.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -162,6 +162,68 @@ pub struct FileVersion {
     pub modified_by: Option<String>,
 }
 
+/// Where to pick up a download: `offset` bytes of the content identified by
+/// `etag` are already here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinueFrom {
+    pub offset: u64,
+    pub etag: String,
+}
+
+/// A file's content on its way, from `start` on.
+pub struct Download {
+    pub body: ByteStream,
+    /// Where `body` begins; 0 when a service ignored the request to continue.
+    pub start: u64,
+    /// Size of the whole file.
+    pub size: Option<u64>,
+    /// Changes whenever the content does.
+    pub etag: Option<String>,
+}
+
+/// An unfinished upload, as the backend knows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSession {
+    pub id: String,
+    /// Anyone holding `id` can write the file: keep it as a secret.
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for UploadSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadSession").field("secret", &self.secret).finish_non_exhaustive()
+    }
+}
+
+/// Where a backend finds the session to continue, and leaves the one it
+/// started.
+#[derive(Default)]
+pub struct SessionSlot {
+    session: Mutex<Option<UploadSession>>,
+    on_change: Option<Box<dyn Fn(Option<UploadSession>) + Send + Sync>>,
+}
+
+impl SessionSlot {
+    pub fn new(session: Option<UploadSession>, on_change: impl Fn(Option<UploadSession>) + Send + Sync + 'static) -> Self {
+        Self { session: Mutex::new(session), on_change: Some(Box::new(on_change)) }
+    }
+    pub fn get(&self) -> Option<UploadSession> {
+        self.session.lock().expect("session lock").clone()
+    }
+    pub fn set(&self, session: Option<UploadSession>) {
+        *self.session.lock().expect("session lock") = session.clone();
+        if let Some(f) = &self.on_change {
+            f(session);
+        }
+    }
+}
+
+/// First byte and size of the whole file, from a `Content-Range: bytes 5-9/10` header.
+pub(crate) fn content_range(value: &str) -> Option<(u64, u64)> {
+    let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    Some((range.split_once('-')?.0.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
 /// Called with the number of bytes just transferred (a delta).
 pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
 
@@ -187,6 +249,19 @@ pub(crate) fn check(cancel: &CancelToken) -> Result<(), TransferError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_ranges() {
+        assert_eq!(content_range("bytes 5-9/10"), Some((5, 10)));
+        assert_eq!(content_range("bytes */10"), None);
+        assert_eq!(content_range("bytes 0-4/*"), None);
+    }
+
+    #[test]
+    fn sessions_are_not_printed() {
+        let s = UploadSession { id: "https://secret".into(), secret: true };
+        assert!(!format!("{s:?}").contains("https"));
+    }
 
     #[test]
     fn cancel_token() {

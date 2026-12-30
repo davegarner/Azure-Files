@@ -10,7 +10,7 @@ use azure_blob_core::{
     backends::graph::{DriveSet, GraphClient, TokenSource, CHUNK_SIZE},
     listing::list_flat,
     ops::{self, OpError, PasteMode},
-    storage::{self, CancelToken, LinkRequest},
+    storage::{self, CancelToken, ContinueFrom, LinkRequest, SessionSlot, UploadSession},
     transfers::{download_blob, download_version},
     ErrorKind, Storage,
 };
@@ -403,7 +403,7 @@ async fn errors_keep_their_meaning() {
     let e = c.properties("Documents", "locked.txt").await.unwrap_err();
     assert!(e.is_auth(), "an expired token asks for sign-in: {e}");
     let e = c.properties("Documents", "odd.txt").await.unwrap_err();
-    assert_eq!((e.kind(), e.to_string().as_str()), (ErrorKind::Other, "the request failed (HTTP 500)"));
+    assert_eq!((e.kind(), e.to_string().as_str()), (ErrorKind::Interrupted, "the request failed (HTTP 500)"));
     assert!(c.create_root("x").await.is_err() && c.delete_root("Documents").await.is_err());
 }
 
@@ -489,4 +489,70 @@ async fn versions_are_listed_saved_and_restored() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"older");
     c.restore_version("Documents", "f.txt", "2.0").await.unwrap();
     assert!(matches!(ops::set_tier(&c, "Documents", &["f.txt".into()], &[], "Cool").await, Err(OpError::Invalid(_))));
+}
+
+// ---- resuming ----
+
+#[tokio::test]
+async fn an_upload_session_goes_on_at_the_byte_graph_waits_for() {
+    let (server, c) = setup().await;
+    let url = format!("{}/upload/s3", server.uri());
+    let size = 2 * CHUNK_SIZE + 5;
+    Mock::given(method("GET"))
+        .and(path("/upload/s3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "nextExpectedRanges": [format!("{CHUNK_SIZE}-")] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT")).and(path("/upload/s3")).respond_with(ResponseTemplate::new(202)).mount(&server).await;
+    let slot = SessionSlot::new(Some(UploadSession { id: url, secret: true }), |_| {});
+    let local = temp_file(&vec![7u8; size as usize]);
+    c.upload("Documents", "big.bin", &local, &slot, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    let ranges: Vec<String> = requests(&server, "PUT").await.iter().map(|r| r.headers["content-range"].to_str().unwrap().into()).collect();
+    assert_eq!(ranges[0], format!("bytes {CHUNK_SIZE}-{}/{size}", 2 * CHUNK_SIZE - 1));
+    assert_eq!(ranges.len(), 2);
+    assert!(requests(&server, "GET").await.iter().all(|r| !r.url.path().starts_with("/upload") || !r.headers.contains_key("authorization")));
+}
+
+#[tokio::test]
+async fn an_expired_upload_session_is_replaced() {
+    let (server, c) = setup().await;
+    Mock::given(method("GET")).and(path("/drives/d1/root")).respond_with(ResponseTemplate::new(200).set_body_json(folder("root"))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/upload/old")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/drives/d1/root:/big.bin:/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "uploadUrl": format!("{}/upload/new", server.uri()) })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT")).and(path("/upload/new")).respond_with(ResponseTemplate::new(202)).expect(2).mount(&server).await;
+    let slot = SessionSlot::new(Some(UploadSession { id: format!("{}/upload/old", server.uri()), secret: true }), |_| {});
+    let local = temp_file(&vec![7u8; CHUNK_SIZE as usize + 1]);
+    c.upload("Documents", "big.bin", &local, &slot, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    let now = slot.get().unwrap();
+    assert!(now.secret && now.id.ends_with("/upload/new"));
+}
+
+#[tokio::test]
+async fn downloads_ask_for_the_rest_and_say_where_it_starts() {
+    let (server, c) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/drives/d1/root:/f.bin:/content"))
+        .and(wiremock::matchers::header("range", "bytes=3-"))
+        .and(wiremock::matchers::header("accept-encoding", "identity"))
+        .respond_with(ResponseTemplate::new(206).insert_header("content-range", "bytes 3-6/7").insert_header("etag", "\"e1\"").set_body_bytes(b"defg"))
+        .mount(&server)
+        .await;
+    let from = ContinueFrom { offset: 3, etag: "\"e1\"".into() };
+    let d = c.download_from("Documents", "f.bin", Some(&from)).await.unwrap();
+    assert_eq!((d.start, d.size, d.etag.as_deref()), (3, Some(7), Some("\"e1\"")));
+}
+
+#[tokio::test]
+async fn upload_addresses_never_show_in_errors() {
+    let (_server, c) = setup().await;
+    // Nothing listens here.
+    let url = "http://127.0.0.1:9/upload/top-secret".to_string();
+    let slot = SessionSlot::new(Some(UploadSession { id: url, secret: true }), |_| {});
+    let e = c.upload("Documents", "big.bin", &temp_file(b"x"), &slot, Arc::new(|_| {}), &CancelToken::new()).await.unwrap_err();
+    assert!(e.is_interrupted());
+    assert!(!format!("{e} {e:?}").contains("top-secret"), "{e:?}");
 }

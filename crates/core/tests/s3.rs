@@ -7,17 +7,25 @@
 //! `S3_TEST_ENDPOINT` points the tests at another server (e.g. MinIO, with
 //! `S3_TEST_KEY` / `S3_TEST_SECRET`).
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+mod common;
+
+use std::{
+    collections::HashSet,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use azure_blob_core::{
     accounts::new_account_id,
     listing::{existing_names_with, folder_stats},
     ops::{self, BulkAction, PasteMode},
     backends::s3::{S3Client, S3Config},
-    storage::{CancelToken, FileVersion, LinkRequest},
-    transfers::{download_blob, download_version},
+    storage::{CancelToken, ContinueFrom, FileVersion, LinkRequest, SessionSlot, TransferError, UploadSession},
+    transfers::{download_blob, download_version, resume_download, resume_upload, Checkpoint, Progress, ReportFn},
     ErrorKind, Storage,
 };
+
+use common::FlakyProxy;
 
 fn config() -> S3Config {
     let var = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
@@ -32,6 +40,10 @@ fn config() -> S3Config {
 
 fn client() -> S3Client {
     S3Client::new(&config()).unwrap()
+}
+
+fn through(proxy: &FlakyProxy) -> S3Client {
+    S3Client::new(&S3Config { endpoint: Some(format!("http://127.0.0.1:{}", proxy.port)), ..config() }).unwrap()
 }
 
 async fn fresh_bucket(c: &S3Client) -> String {
@@ -327,4 +339,84 @@ async fn versions_are_listed_saved_and_restored() {
     let old = c.list_versions(&bucket, "ia").await.unwrap()[1].clone();
     c.restore_version(&bucket, "ia", &old.id).await.unwrap();
     assert_eq!(c.properties(&bucket, "ia").await.unwrap().access_tier.as_deref(), Some("STANDARD_IA"));
+}
+
+/// Real connections cut again and again: both directions go on where they
+/// were, and nothing is sent twice that need not be.
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn transfers_survive_cut_connections() {
+    const MIB: u64 = 1024 * 1024;
+    let direct = client();
+    let container = fresh_bucket(&direct).await;
+    let dir = std::env::temp_dir().join(format!("abc-cut-{}", new_account_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, dest) = (dir.join("big.bin"), dir.join("back.bin"));
+    let mut data = vec![0u8; 100 * MIB as usize + 7];
+    getrandom::fill(&mut data).unwrap();
+    std::fs::write(&path, &data).unwrap();
+    let cancel = CancelToken::new();
+
+    let proxy = FlakyProxy::start("127.0.0.1:5566", 45 * MIB as i64, 2).await;
+    let c = through(&proxy);
+    resume_upload(&c, &container, "big.bin", &path, &Checkpoint::default(), Arc::new(|_| {}), &cancel).await.unwrap();
+    assert_eq!(proxy.cuts_made.load(Ordering::SeqCst), 2);
+    let sent = proxy.passed.load(Ordering::SeqCst);
+    assert!(sent < 175 * MIB, "sent {} MiB", sent / MIB); // up to 4 pieces of 8 MiB are lost per cut
+
+    let proxy = FlakyProxy::start("127.0.0.1:5566", 45 * MIB as i64, 2).await;
+    let c = through(&proxy);
+    resume_download(&c, &container, "big.bin", None, &dest, &Checkpoint::default(), Arc::new(|_| {}), &cancel).await.unwrap();
+    assert_eq!(proxy.cuts_made.load(Ordering::SeqCst), 2);
+    assert!(std::fs::read(&dest).unwrap() == data, "same content");
+
+    // Stopped, saved, and continued by a new client; then given up.
+    let point = Checkpoint::default();
+    let stop = CancelToken::new();
+    let s = stop.clone();
+    let at_40: ReportFn = Arc::new(move |p| {
+        if matches!(p, Progress::Done(n) if n >= 40 * MIB) {
+            s.cancel();
+        }
+    });
+    let r = resume_upload(&direct, &container, "two.bin", &path, &point, at_40, &stop).await;
+    assert!(matches!(r, Err(TransferError::Cancelled)), "{r:?}");
+    let saved = serde_json::to_string(&point.get().unwrap()).unwrap();
+    let point = Checkpoint::new(serde_json::from_str(&saved).unwrap());
+    let first = Arc::new(std::sync::Mutex::new(None));
+    let f = first.clone();
+    let note: ReportFn = Arc::new(move |p| {
+        f.lock().unwrap().get_or_insert(p);
+    });
+    resume_upload(&client(), &container, "two.bin", &path, &point, note, &cancel).await.unwrap();
+    assert!(matches!(*first.lock().unwrap(), Some(Progress::Done(n)) if n >= 40 * MIB), "{first:?}");
+    download_blob(&direct, &container, "two.bin", &dest, Arc::new(|_| {}), &cancel).await.unwrap();
+    assert!(std::fs::read(&dest).unwrap() == data);
+
+    let _ = std::fs::remove_dir_all(dir);
+    remove_bucket(&direct, &container).await;
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 test server"]
+async fn a_forgotten_upload_starts_over_and_a_changed_object_is_noticed() {
+    let c = client();
+    let bucket = fresh_bucket(&c).await;
+    let dir = std::env::temp_dir().join(format!("abc-s3-{}", new_account_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.bin");
+    std::fs::write(&path, vec![7u8; 9 * 1024 * 1024]).unwrap();
+    let slot = SessionSlot::new(Some(UploadSession { id: "gone".into(), secret: false }), |_| {});
+    c.upload(&bucket, "big.bin", &path, &slot, Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+    assert_ne!(slot.get().unwrap().id, "gone");
+
+    let d = c.download_from(&bucket, "big.bin", None).await.unwrap();
+    let from = ContinueFrom { offset: 5, etag: d.etag.unwrap() };
+    let rest = c.download_from(&bucket, "big.bin", Some(&from)).await.unwrap();
+    assert_eq!((rest.start, rest.size), (5, Some(9 * 1024 * 1024)));
+    put(&c, &bucket, "big.bin", b"something else").await;
+    let e = c.download_from(&bucket, "big.bin", Some(&from)).await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::Changed, "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+    remove_bucket(&c, &bucket).await;
 }

@@ -86,13 +86,23 @@ pub fn cancel_transfer(app: AppHandle, mgr: State<'_, TransferManager>, id: u64)
 }
 
 #[tauri::command]
+pub fn pause_transfer(app: AppHandle, mgr: State<'_, TransferManager>, id: u64) {
+    mgr.pause(&app, id);
+}
+
+#[tauri::command(async)]
+pub fn resume_all_transfers(app: AppHandle, mgr: State<'_, TransferManager>) {
+    mgr.resume_all(&app);
+}
+
+#[tauri::command]
 pub fn retry_transfer(app: AppHandle, mgr: State<'_, TransferManager>, id: u64) {
     mgr.retry(app.clone(), id);
 }
 
 #[tauri::command]
-pub fn clear_finished(mgr: State<'_, TransferManager>) {
-    mgr.clear_finished();
+pub fn clear_finished(app: AppHandle, mgr: State<'_, TransferManager>) {
+    mgr.clear_finished(&app);
 }
 
 #[tauri::command(async)]

@@ -199,6 +199,9 @@ export const api = {
   startTransfers: (kind: TransferKind, accountId: string, container: string, items: TransferItem[]) =>
     invoke<number[]>("start_transfers", { kind, accountId, container, items }),
   cancelTransfer: (id: number) => invoke<void>("cancel_transfer", { id }),
+  /** Stops it, keeping what is done so far; `retryTransfer` goes on. */
+  pauseTransfer: (id: number) => invoke<void>("pause_transfer", { id }),
+  resumeAllTransfers: () => invoke<void>("resume_all_transfers"),
   retryTransfer: (id: number) => invoke<void>("retry_transfer", { id }),
   clearFinished: () => invoke<void>("clear_finished"),
   listTransfers: () => invoke<TransferInfo[]>("list_transfers"),

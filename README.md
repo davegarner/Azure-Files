@@ -185,6 +185,16 @@ folders you visited last.
 Explorer. If a name is already taken, the app asks whether to overwrite or skip,
 and can apply your answer to all. Up to four transfers run at once.
 
+**Interrupted transfers.** If the connection drops, the app keeps trying for a couple
+of minutes and goes on where it stopped. You can also **Pause** an upload or download
+and **Resume** it later, even after closing the app: unfinished transfers come back as
+paused the next time you open it. A file that has changed in the meantime starts again
+from the beginning. Copies between accounts and downloads of earlier versions also start
+again when resumed. Parts of an unfinished upload stay with the storage service until you
+resume or cancel it. Azure drops them after a week; on S3 they are kept, and charged for,
+until then. While a download is unfinished you will see a file ending in `.part` next to
+where it will be saved.
+
 **Work in several panes.** Choose a layout of one to four panes at the top of the
 window. Drag items onto a pane, folder or breadcrumb:
 

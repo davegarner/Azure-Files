@@ -5,21 +5,18 @@
 use std::{
     collections::HashSet,
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use super::download_blob;
+use super::{resume_download, resume_upload, Checkpoint, Progress, ReportFn};
 use crate::{
     accounts::new_account_id,
     listing::{existing_names, list_flat},
     ops::{OpError, PasteMode},
-    storage::{check, BlobProperties, CancelToken, ErrorKind, ProgressFn, Storage, StorageError, TransferError},
+    storage::{check, BlobProperties, CancelToken, ErrorKind, Storage, StorageError, TransferError},
 };
 
 /// Existence checks in flight at a time.
@@ -121,7 +118,8 @@ pub struct Copied {
 }
 
 /// Copy `from` to `to` through a temporary file in `temp_dir`, overwriting
-/// `to`. Each byte is moved twice; `progress` counts it once.
+/// `to`. Each byte is moved twice; `report` counts it once. Dropped
+/// connections are waited out; a copy that failed starts from the beginning.
 ///
 /// A move deletes the original only when the copy has the right size and the
 /// original did not change meanwhile. Otherwise both stay and
@@ -134,7 +132,7 @@ pub async fn copy_between(
     to: &str,
     mode: PasteMode,
     temp_dir: &Path,
-    progress: ProgressFn,
+    report: ReportFn,
     cancel: &CancelToken,
 ) -> Result<Copied, TransferError> {
     check(cancel)?;
@@ -145,9 +143,14 @@ pub async fn copy_between(
     let dir = temp_dir.join(new_account_id());
     let temp = dir.join(temp_name(to));
     let copied = async {
-        let half = half_speed(progress);
-        let bytes = download_blob(src.storage, src.container, from, &temp, half.clone(), cancel).await?;
-        dest.storage.upload_file(dest.container, to, &temp, half, cancel).await?;
+        let down = halved(report.clone(), 0);
+        let bytes = resume_download(src.storage, src.container, from, None, &temp, &Checkpoint::default(), down, cancel).await?;
+        let sent = Checkpoint::default();
+        let result = resume_upload(dest.storage, dest.container, to, &temp, &sent, halved(report, bytes), cancel).await;
+        if result.is_err() {
+            sent.discard_upload(dest.storage, dest.container, to).await;
+        }
+        result?;
         Ok::<u64, TransferError>(bytes)
     }
     .await;
@@ -205,12 +208,14 @@ fn temp_name(to: &str) -> String {
     }
 }
 
-/// Reports one byte for every two moved.
-fn half_speed(progress: ProgressFn) -> ProgressFn {
-    let moved = Arc::new(AtomicU64::new(0));
-    Arc::new(move |n| {
-        let before = moved.fetch_add(n, Ordering::Relaxed);
-        progress((before + n) / 2 - before / 2);
+/// Reports half of what one direction moved, on top of the `before` bytes the
+/// other direction did.
+fn halved(report: ReportFn, before: u64) -> ReportFn {
+    Arc::new(move |p| {
+        report(match p {
+            Progress::Done(n) => Progress::Done((before + n) / 2),
+            Progress::Waiting => Progress::Waiting,
+        })
     })
 }
 
@@ -228,14 +233,12 @@ mod tests {
 
     #[test]
     fn progress_counts_each_byte_once() {
-        let total = Arc::new(AtomicU64::new(0));
-        let t = total.clone();
-        let p = half_speed(Arc::new(move |n| {
-            t.fetch_add(n, Ordering::Relaxed);
-        }));
-        for n in [3, 4, 1, 6] {
-            p(n);
-        }
-        assert_eq!(total.load(Ordering::Relaxed), 7);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let report: ReportFn = Arc::new(move |p| s.lock().unwrap().push(p));
+        halved(report.clone(), 0)(Progress::Done(7));
+        halved(report.clone(), 7)(Progress::Waiting);
+        halved(report, 7)(Progress::Done(7));
+        assert_eq!(*seen.lock().unwrap(), [Progress::Done(3), Progress::Waiting, Progress::Done(7)]);
     }
 }

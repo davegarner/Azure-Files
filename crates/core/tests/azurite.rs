@@ -5,19 +5,35 @@
 //! cargo test -p azure-blob-core --test azurite -- --ignored --test-threads=1
 //! ```
 
-use std::{sync::Arc, time::Duration};
+mod common;
+
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use azure_blob_core::{
     accounts::new_account_id,
     client_from_conn_string,
     ops::{self, BulkAction, OpError},
-    storage::{CancelToken, LinkRequest},
-    transfers::{download_blob, download_version, read_start},
+    storage::{CancelToken, LinkRequest, TransferError},
+    transfers::{download_blob, download_version, read_start, resume_download, resume_upload, Checkpoint, Progress, ReportFn},
     AccountClient, ConnectionString, Storage,
 };
 
+use common::FlakyProxy;
+
 fn client() -> AccountClient {
     client_from_conn_string(&ConnectionString::parse("UseDevelopmentStorage=true").unwrap()).unwrap()
+}
+
+fn through(proxy: &FlakyProxy) -> AccountClient {
+    // The emulator's well-known account.
+    let text = format!(
+        "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:{}/devstoreaccount1;",
+        proxy.port
+    );
+    client_from_conn_string(&ConnectionString::parse(&text).unwrap()).unwrap()
 }
 
 async fn fresh_container(c: &AccountClient) -> String {
@@ -227,4 +243,60 @@ async fn earlier_content_is_listed_saved_and_restored_without_loss() {
     assert!(c.restore_version(&container, "a.txt", &after[0].id).await.is_err(), "the current one can't be restored");
     c.delete(&container, "a.txt").await.unwrap();
     c.delete_root(&container).await.unwrap();
+}
+
+/// Real connections cut again and again: both directions go on where they
+/// were, and nothing is sent twice that need not be.
+#[tokio::test]
+#[ignore]
+async fn transfers_survive_cut_connections() {
+    const MIB: u64 = 1024 * 1024;
+    let direct = client();
+    let container = fresh_container(&direct).await;
+    let dir = std::env::temp_dir().join(format!("abc-cut-{}", new_account_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, dest) = (dir.join("big.bin"), dir.join("back.bin"));
+    let mut data = vec![0u8; 100 * MIB as usize + 7];
+    getrandom::fill(&mut data).unwrap();
+    std::fs::write(&path, &data).unwrap();
+    let cancel = CancelToken::new();
+
+    let proxy = FlakyProxy::start("127.0.0.1:10000", 45 * MIB as i64, 2).await;
+    let c = through(&proxy);
+    resume_upload(&c, &container, "big.bin", &path, &Checkpoint::default(), Arc::new(|_| {}), &cancel).await.unwrap();
+    assert_eq!(proxy.cuts_made.load(Ordering::SeqCst), 2);
+    let sent = proxy.passed.load(Ordering::SeqCst);
+    assert!(sent < 175 * MIB, "sent {} MiB", sent / MIB); // up to 4 pieces of 8 MiB are lost per cut
+
+    let proxy = FlakyProxy::start("127.0.0.1:10000", 45 * MIB as i64, 2).await;
+    let c = through(&proxy);
+    resume_download(&c, &container, "big.bin", None, &dest, &Checkpoint::default(), Arc::new(|_| {}), &cancel).await.unwrap();
+    assert_eq!(proxy.cuts_made.load(Ordering::SeqCst), 2);
+    assert!(std::fs::read(&dest).unwrap() == data, "same content");
+
+    // Stopped, saved, and continued by a new client; then given up.
+    let point = Checkpoint::default();
+    let stop = CancelToken::new();
+    let s = stop.clone();
+    let at_40: ReportFn = Arc::new(move |p| {
+        if matches!(p, Progress::Done(n) if n >= 40 * MIB) {
+            s.cancel();
+        }
+    });
+    let r = resume_upload(&direct, &container, "two.bin", &path, &point, at_40, &stop).await;
+    assert!(matches!(r, Err(TransferError::Cancelled)), "{r:?}");
+    let saved = serde_json::to_string(&point.get().unwrap()).unwrap();
+    let point = Checkpoint::new(serde_json::from_str(&saved).unwrap());
+    let first = Arc::new(std::sync::Mutex::new(None));
+    let f = first.clone();
+    let note: ReportFn = Arc::new(move |p| {
+        f.lock().unwrap().get_or_insert(p);
+    });
+    resume_upload(&client(), &container, "two.bin", &path, &point, note, &cancel).await.unwrap();
+    assert!(matches!(*first.lock().unwrap(), Some(Progress::Done(n)) if n >= 40 * MIB), "{first:?}");
+    download_blob(&direct, &container, "two.bin", &dest, Arc::new(|_| {}), &cancel).await.unwrap();
+    assert!(std::fs::read(&dest).unwrap() == data);
+
+    let _ = std::fs::remove_dir_all(dir);
+    direct.delete_root(&container).await.unwrap();
 }

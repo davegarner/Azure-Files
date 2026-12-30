@@ -10,25 +10,27 @@
 //!
 //! Upload: files <= `SINGLE_PUT_MAX` go in one request; larger files are read
 //! in `BLOCK_SIZE` blocks, staged `PARALLEL_BLOCKS` at a time, then committed.
+//! An interrupted upload continues with the blocks Azure doesn't have yet.
 //! Memory use is bounded to ~PARALLEL_BLOCKS * BLOCK_SIZE.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use azure_core::{
     error::ErrorKind,
-    http::{Method, Request, RequestContent},
+    http::{Method, Request, RequestContent, StatusCode},
 };
 use azure_storage_blob::models::{
     BlobClientDeleteOptions, BlobClientGetPropertiesResultHeaders, BlobClientStartCopyFromUrlResultHeaders,
-    BlockBlobClientCommitBlockListOptions, BlockBlobClientUploadOptions, BlockLookupList, CopyStatus,
+    BlockBlobClientCommitBlockListOptions, BlockBlobClientUploadOptions, BlockListType, BlockLookupList, CopyStatus,
     DeleteSnapshotsOptionType,
 };
+use azure_storage_blob::BlockBlobClient;
 use futures::{StreamExt, TryStreamExt};
 
 use super::{client::AccountClient, listing::list_snapshots_and_versions};
 use crate::{
     backends::upload::{guess_content_type, read_block_async},
-    storage::{check, BlobProperties, CancelToken, DeletePolicy, ProgressFn, PurgeOutcome, TransferError},
+    storage::{check, BlobProperties, CancelToken, DeletePolicy, ProgressFn, PurgeOutcome, SessionSlot, TransferError, UploadSession},
 };
 
 pub const BLOCK_SIZE: usize = 8 * 1024 * 1024;
@@ -201,17 +203,47 @@ pub async fn delete_container(client: &AccountClient, name: &str) -> azure_core:
     Ok(())
 }
 
-/// Fixed-width block id: all ids in a blob must have equal length.
-pub fn block_id(index: usize) -> Vec<u8> {
-    format!("blk-{index:08}").into_bytes()
+/// Azure allows at most this many blocks in a blob.
+const MAX_BLOCKS: usize = 50_000;
+
+/// Block ids of one upload. They start with a random tag, so an upload never
+/// takes another's blocks for its own. All ids in a blob must have the same
+/// length: 12, as in earlier versions of the app, whose blocks may linger.
+fn block_id(tag: &str, index: usize) -> Vec<u8> {
+    format!("{tag}{index:05}").into_bytes()
 }
 
-/// Upload a local file to `container/blob_name` (overwrites). Returns bytes sent.
-pub async fn upload_file(
+fn new_tag() -> String {
+    let mut b = [0u8; 4];
+    getrandom::fill(&mut b).expect("OS random number generator unavailable");
+    format!("{:08x}", u32::from_le_bytes(b))[1..].to_string()
+}
+
+/// Which blocks of the upload `tag` Azure already has. Committed ones count
+/// too: the answer to an earlier commit may have been lost.
+async fn blocks_present(client: &BlockBlobClient, tag: &str, len_of: impl Fn(usize) -> u64) -> Result<HashSet<usize>, TransferError> {
+    let list = match client.get_block_list(BlockListType::All, None).await {
+        Ok(rsp) => rsp.into_model()?,
+        Err(e) if e.http_status() == Some(StatusCode::NotFound) => return Ok(HashSet::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let blocks = list.uncommitted_blocks.into_iter().chain(list.committed_blocks).flatten();
+    Ok(blocks
+        .filter_map(|b| {
+            let index = std::str::from_utf8(&b.name?).ok()?.strip_prefix(tag)?.parse::<usize>().ok()?;
+            (index < MAX_BLOCKS && b.size? == len_of(index) as i64).then_some(index)
+        })
+        .collect())
+}
+
+/// Upload a local file to `container/blob_name` (overwrites), continuing the
+/// upload in `session` if there is one. Returns the file's size.
+pub async fn upload(
     client: &AccountClient,
     container: &str,
     blob_name: &str,
     path: &Path,
+    session: &SessionSlot,
     progress: ProgressFn,
     cancel: &CancelToken,
 ) -> Result<u64, TransferError> {
@@ -230,25 +262,42 @@ pub async fn upload_file(
     }
 
     let blocks = size.div_ceil(BLOCK_SIZE as u64) as usize;
+    let len_of = |i: usize| size.saturating_sub(i as u64 * BLOCK_SIZE as u64).min(BLOCK_SIZE as u64);
+    let (tag, present) = match session.get() {
+        Some(s) => {
+            let present = blocks_present(&block_client, &s.id, len_of).await?;
+            (s.id, present)
+        }
+        None => {
+            let tag = new_tag();
+            session.set(Some(UploadSession { id: tag.clone(), secret: false }));
+            (tag, HashSet::new())
+        }
+    };
+    if !present.is_empty() {
+        progress(present.iter().map(|&i| len_of(i)).sum());
+    }
+
     let stage = |i: usize| {
-        let block_client = &block_client;
+        let (block_client, tag) = (&block_client, &tag);
         let progress = progress.clone();
         let path = path.to_path_buf();
         async move {
             check(cancel)?;
-            let offset = i as u64 * BLOCK_SIZE as u64;
-            let len = (size - offset).min(BLOCK_SIZE as u64) as usize;
-            let data = read_block_async(path, offset, len).await?;
+            let len = len_of(i);
+            let data = read_block_async(path, i as u64 * BLOCK_SIZE as u64, len as usize).await?;
             check(cancel)?;
-            block_client.stage_block(&block_id(i), len as u64, RequestContent::from(data), None).await?;
-            progress(len as u64);
+            block_client.stage_block(&block_id(tag, i), len, RequestContent::from(data), None).await?;
+            progress(len);
             Ok::<_, TransferError>(())
         }
     };
-    futures::stream::iter(0..blocks).map(stage).buffer_unordered(PARALLEL_BLOCKS).try_collect::<Vec<()>>().await?;
+    let missing = (0..blocks).filter(|i| !present.contains(i));
+    futures::stream::iter(missing).map(stage).buffer_unordered(PARALLEL_BLOCKS).try_collect::<Vec<()>>().await?;
 
     check(cancel)?;
-    let list = BlockLookupList { committed: None, latest: Some((0..blocks).map(block_id).collect()), uncommitted: None };
+    let ids = (0..blocks).map(|i| block_id(&tag, i)).collect();
+    let list = BlockLookupList { committed: None, latest: Some(ids), uncommitted: None };
     let options = BlockBlobClientCommitBlockListOptions { blob_content_type: Some(content_type), ..Default::default() };
     block_client.commit_block_list(list.try_into()?, Some(options)).await?;
     Ok(size)
@@ -260,8 +309,9 @@ mod tests {
 
     #[test]
     fn block_ids_fixed_width() {
-        assert_eq!(block_id(0).len(), block_id(99_999).len());
-        assert_ne!(block_id(1), block_id(2));
+        let tag = new_tag();
+        assert_eq!((block_id(&tag, 0).len(), block_id(&tag, MAX_BLOCKS - 1).len()), (12, 12));
+        assert_ne!(block_id(&tag, 1), block_id(&tag, 2));
     }
 
     #[test]

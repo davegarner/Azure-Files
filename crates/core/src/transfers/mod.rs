@@ -1,26 +1,26 @@
 //! Moving file contents, with progress and cancellation. [`plan`] works out
-//! what to transfer; uploads are sent by each backend its own way
-//! ([`Storage::upload_file`]); downloads are written here, to `<dest>.part`,
-//! renamed over `<dest>` only on success.
+//! what to transfer; [`resume`] uploads and downloads so that an interruption
+//! costs little: dropped connections are waited out, and a transfer that
+//! stopped can go on later. Here are the simple forms, which start afresh and
+//! leave nothing behind when they fail.
 
 pub mod between;
 pub mod plan;
+mod resume;
+
+pub use resume::{resume_download, resume_upload, Checkpoint, Progress, ReportFn, ResumePoint};
 
 use std::{
-    future::Future,
-    path::{Path, PathBuf},
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use futures::TryStreamExt;
-use tokio::io::AsyncWriteExt;
 
-use crate::storage::{check, ByteStream, CancelToken, ProgressFn, Storage, StorageError, TransferError};
-
-fn part_path(dest: &Path) -> PathBuf {
-    let mut p = dest.as_os_str().to_owned();
-    p.push(".part");
-    PathBuf::from(p)
-}
+use crate::storage::{CancelToken, ProgressFn, Storage, StorageError, TransferError};
 
 /// The first `max` bytes of a file (all of it when shorter), for previews.
 pub async fn read_start(s: &dyn Storage, container: &str, name: &str, max: usize) -> Result<Vec<u8>, StorageError> {
@@ -33,7 +33,7 @@ pub async fn read_start(s: &dyn Storage, container: &str, name: &str, max: usize
     Ok(out)
 }
 
-/// Download `container/blob_name` to `dest` via `<dest>.part`. Returns bytes.
+/// Download `container/blob_name` to `dest`. Returns bytes.
 pub async fn download_blob(
     s: &dyn Storage,
     container: &str,
@@ -42,7 +42,7 @@ pub async fn download_blob(
     progress: ProgressFn,
     cancel: &CancelToken,
 ) -> Result<u64, TransferError> {
-    save(s.download_stream(container, blob_name), dest, progress, cancel).await
+    download_once(s, container, blob_name, None, dest, progress, cancel).await
 }
 
 /// The same for an earlier version of the file (see [`Storage::list_versions`]).
@@ -55,39 +55,28 @@ pub async fn download_version(
     progress: ProgressFn,
     cancel: &CancelToken,
 ) -> Result<u64, TransferError> {
-    save(s.download_version(container, blob_name, version), dest, progress, cancel).await
+    download_once(s, container, blob_name, Some(version), dest, progress, cancel).await
 }
 
-async fn save(
-    content: impl Future<Output = Result<ByteStream, StorageError>>,
+async fn download_once(
+    s: &dyn Storage,
+    container: &str,
+    blob_name: &str,
+    version: Option<&str>,
     dest: &Path,
     progress: ProgressFn,
     cancel: &CancelToken,
 ) -> Result<u64, TransferError> {
-    check(cancel)?;
-    if let Some(dir) = dest.parent() {
-        tokio::fs::create_dir_all(dir).await.map_err(TransferError::io(dir))?;
-    }
-    let part = part_path(dest);
-    let result = async {
-        let mut body = content.await?;
-        let mut file = tokio::fs::File::create(&part).await.map_err(TransferError::io(&part))?;
-        let mut total = 0u64;
-        while let Some(chunk) = body.try_next().await? {
-            check(cancel)?;
-            file.write_all(&chunk).await.map_err(TransferError::io(&part))?;
-            total += chunk.len() as u64;
-            progress(chunk.len() as u64);
+    let point = Checkpoint::default();
+    let last = AtomicU64::new(0);
+    let report: ReportFn = Arc::new(move |p| {
+        if let Progress::Done(n) = p {
+            progress(n.saturating_sub(last.swap(n, Ordering::Relaxed)));
         }
-        file.flush().await.map_err(TransferError::io(&part))?;
-        file.sync_all().await.map_err(TransferError::io(&part))?;
-        drop(file);
-        tokio::fs::rename(&part, dest).await.map_err(TransferError::io(dest))?;
-        Ok(total)
-    }
-    .await;
+    });
+    let result = resume_download(s, container, blob_name, version, dest, &point, report, cancel).await;
     if result.is_err() {
-        let _ = tokio::fs::remove_file(&part).await; // never leave partial files behind
+        point.discard_download(dest).await;
     }
     result
 }

@@ -621,11 +621,12 @@ dependencies = [
 
 [[package]]
 name = "azure-blob-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "azure-blob-core",
  "drag",
  "futures",
+ "keyring-core",
  "serde",
  "serde_json",
  "tauri",
@@ -639,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "azure-blob-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",

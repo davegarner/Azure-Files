@@ -12,7 +12,8 @@
 //! - There is no recursive listing, so "everything under a folder" walks the
 //!   tree one folder per page (see [`Walk`]).
 //! - Upload: files <= `SIMPLE_UPLOAD_MAX` in one request; larger files through
-//!   an upload session, `CHUNK_SIZE` at a time, in order.
+//!   an upload session, `CHUNK_SIZE` at a time, in order. An interrupted one
+//!   continues from the first byte Graph is still waiting for.
 //!
 //! Spec: <https://learn.microsoft.com/graph/api/resources/onedrive>
 
@@ -34,8 +35,9 @@ use crate::{
     auth::entra::EntraCredential,
     backends::upload::{guess_content_type, read_block_async},
     storage::{
-        check, BlobEntry, BlobProperties, ByteStream, CancelToken, DeletePolicy, ErrorKind, Features, FileVersion, LinkRequest,
-        LinkRules, ListPage, ProgressFn, Result, ShareLink, Storage, StorageError, TransferError,
+        check, content_range, is_busy, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, DeletePolicy, Download,
+        ErrorKind, Features, FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, Result, SessionSlot, ShareLink, Storage,
+        StorageError, TransferError, UploadSession,
     },
     time::{ms_to_rfc3339, now_ms, rfc3339_to_ms},
 };
@@ -63,8 +65,11 @@ pub trait TokenSource: Send + Sync {
 #[async_trait]
 impl TokenSource for EntraCredential {
     async fn token(&self) -> Result<String> {
-        // Any failure here means the session can't be continued.
-        self.access_token().await.map_err(|e| StorageError::new(ErrorKind::Auth, e.to_string()).with_source(e))
+        // Unless Entra ID can't be reached, a failure means the sign-in can't be continued.
+        self.access_token().await.map_err(|e| {
+            let kind = if e.is_network() { ErrorKind::Interrupted } else { ErrorKind::Auth };
+            StorageError::new(kind, e.to_string()).with_source(e)
+        })
     }
 }
 
@@ -151,8 +156,15 @@ struct ErrorDetail {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UploadSession {
+struct NewUpload {
     upload_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadStatus {
+    #[serde(default)]
+    next_expected_ranges: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -277,7 +289,9 @@ fn split_parent(path: &str) -> (&str, &str) {
 // ---- errors ----
 
 fn network_error(e: reqwest::Error) -> StorageError {
-    StorageError::other(format!("could not reach Microsoft Graph: {e}")).with_source(e)
+    // Upload and download addresses need no sign-in: never show them.
+    let e = e.without_url();
+    StorageError::new(ErrorKind::Interrupted, format!("could not reach Microsoft Graph: {e}")).with_source(e)
 }
 
 /// Turn a failed response into an error with Graph's own code and message.
@@ -291,6 +305,10 @@ async fn response_error(rsp: Response) -> StorageError {
         ErrorKind::NotFound
     } else if status == StatusCode::CONFLICT || code == "nameAlreadyExists" {
         ErrorKind::AlreadyExists
+    } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        ErrorKind::Changed
+    } else if is_busy(status.as_u16()) {
+        ErrorKind::Interrupted
     } else {
         ErrorKind::Other
     };
@@ -417,13 +435,35 @@ impl GraphClient {
         self.get_json(&format!("{}?$select={ITEM_FIELDS}", self.item_url(drive_id, path, ""))).await
     }
 
-    async fn content(&self, url: &str) -> Result<ByteStream> {
-        // Graph answers with a redirect to a pre-authorised download address.
-        let rsp = self.call(Method::GET, url, None).await?;
-        let chunks = rsp
-            .bytes_stream()
-            .map_err(|e| StorageError::other(format!("download interrupted: {e}")).with_source(e));
-        Ok(chunks.boxed())
+    /// Content of a file from `offset` on (`None` = all of it).
+    async fn content(&self, url: &str, offset: Option<u64>) -> Result<Download> {
+        let token = self.token.token().await?;
+        // Graph answers with a redirect to a pre-authorised download address,
+        // which gets these headers too (but not the token).
+        let rsp = send_with_retry(|| {
+            // Never compressed on the way: offsets count the file's own bytes.
+            let rq = self.http.get(url).bearer_auth(&token).header(header::ACCEPT_ENCODING, "identity");
+            match offset {
+                Some(n) => rq.header(header::RANGE, format!("bytes={n}-")),
+                None => rq,
+            }
+        })
+        .await?;
+        let text = |name| rsp.headers().get(name).and_then(|v| v.to_str().ok());
+        let range = if rsp.status() == StatusCode::PARTIAL_CONTENT { text(header::CONTENT_RANGE).and_then(content_range) } else { None };
+        let encoded = rsp.headers().contains_key(header::CONTENT_ENCODING);
+        Ok(Download {
+            start: range.map_or(0, |(start, _)| start),
+            size: range.map(|(_, total)| total).or(if encoded { None } else { rsp.content_length() }),
+            etag: text(header::ETAG).map(str::to_owned),
+            body: rsp
+                .bytes_stream()
+                .map_err(|e| {
+                    let e = e.without_url();
+                    StorageError::new(ErrorKind::Interrupted, format!("download interrupted: {e}")).with_source(e)
+                })
+                .boxed(),
+        })
     }
 
     fn forget_folders(&self) {
@@ -509,16 +549,33 @@ impl GraphClient {
         Ok(())
     }
 
-    /// Send a file through an upload session, in order, one chunk at a time.
+    /// The first byte an upload session is still waiting for; `None` when
+    /// the session is gone.
+    async fn next_byte(&self, upload_url: &str) -> Result<Option<u64>> {
+        let rsp = match send_with_retry(|| self.http.get(upload_url)).await {
+            Ok(r) => r,
+            // Finished, cancelled or expired: Graph answers 404, SharePoint
+            // also 401 or 410. Anything but a passing problem means a new one.
+            Err(e) if e.kind() == ErrorKind::Interrupted => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let Ok(status) = rsp.json::<UploadStatus>().await else { return Ok(None) };
+        Ok(status.next_expected_ranges.first().and_then(|r| r.split('-').next()?.trim().parse().ok()))
+    }
+
+    /// Send a file through an upload session from `offset` on, in order, one
+    /// chunk at a time.
+    #[allow(clippy::too_many_arguments)]
     async fn upload_in_chunks(
         &self,
         upload_url: &str,
         path: &Path,
+        mut offset: u64,
         size: u64,
+        session: &SessionSlot,
         progress: &ProgressFn,
         cancel: &CancelToken,
     ) -> std::result::Result<(), TransferError> {
-        let mut offset = 0u64;
         while offset < size {
             check(cancel)?;
             let len = (size - offset).min(CHUNK_SIZE);
@@ -526,14 +583,27 @@ impl GraphClient {
             check(cancel)?;
             let range = format!("bytes {offset}-{}/{size}", offset + len - 1);
             // The upload URL carries its own authorisation.
-            send_with_retry(|| {
+            let sent = send_with_retry(|| {
                 self.http
                     .put(upload_url)
                     .header(header::CONTENT_LENGTH, len)
                     .header(header::CONTENT_RANGE, &range)
                     .body(data.clone())
             })
-            .await?;
+            .await;
+            if let Err(e) = sent {
+                return Err(match e.kind() {
+                    // The session ended: another try starts a new one.
+                    ErrorKind::NotFound | ErrorKind::Auth => {
+                        session.set(None);
+                        e.with_kind(ErrorKind::Interrupted)
+                    }
+                    // Graph already has this chunk: another try asks where to go on.
+                    ErrorKind::Changed => e.with_kind(ErrorKind::Interrupted),
+                    _ => e,
+                }
+                .into());
+            }
             progress(len);
             offset += len;
         }
@@ -809,7 +879,7 @@ impl Storage for GraphClient {
     async fn download_version(&self, container: &str, name: &str, version: &str) -> Result<ByteStream> {
         let drive = self.drive_id(container).await?;
         let sub = format!("versions/{}/content", encode_segment(version));
-        self.content(&self.item_url(&drive, name, &sub)).await
+        Ok(self.content(&self.item_url(&drive, name, &sub), None).await?.body)
     }
 
     async fn has_real_folders(&self, _container: &str) -> Result<bool> {
@@ -844,16 +914,26 @@ impl Storage for GraphClient {
         self.upload_small(&drive, name, Vec::new(), guess_content_type(Path::new(name))).await
     }
 
-    async fn upload_file(
+    async fn upload(
         &self,
         container: &str,
         name: &str,
         path: &Path,
+        session: &SessionSlot,
         progress: ProgressFn,
         cancel: &CancelToken,
     ) -> std::result::Result<u64, TransferError> {
         check(cancel)?;
         let size = tokio::fs::metadata(path).await.map_err(TransferError::io(path))?.len();
+        let known = match session.get() {
+            Some(s) => self.next_byte(&s.id).await?.map(|at| (s.id, at)),
+            None => None,
+        };
+        if let Some((url, offset)) = known {
+            progress(offset);
+            return self.upload_in_chunks(&url, path, offset, size, session, &progress, cancel).await.map(|()| size);
+        }
+
         let drive = self.drive_id(container).await?;
         // Folders on the way must exist before a file can be put in them.
         self.ensure_folder(&drive, split_parent(name).0).await?;
@@ -867,23 +947,24 @@ impl Storage for GraphClient {
         }
 
         let body = json!({ "item": { "@microsoft.graph.conflictBehavior": "replace" } });
-        let session: UploadSession = self
+        let started: NewUpload = self
             .call(Method::POST, &self.item_url(&drive, name, "createUploadSession"), Some(body))
             .await?
             .json()
             .await
-            .map_err(|e| StorageError::other(format!("unexpected answer from Microsoft Graph: {e}")))?;
-        let result = self.upload_in_chunks(&session.upload_url, path, size, &progress, cancel).await;
-        if result.is_err() {
-            // Best effort: drop the unfinished upload.
-            let _ = self.http.delete(&session.upload_url).send().await;
-        }
-        result.map(|()| size)
+            .map_err(|e| StorageError::other(format!("unexpected answer from Microsoft Graph: {}", e.without_url())))?;
+        // Whoever has this address can write the file, without signing in.
+        session.set(Some(UploadSession { id: started.upload_url.clone(), secret: true }));
+        self.upload_in_chunks(&started.upload_url, path, 0, size, session, &progress, cancel).await.map(|()| size)
     }
 
-    async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
+    async fn discard_upload(&self, _container: &str, _name: &str, session: &UploadSession) {
+        let _ = self.http.delete(&session.id).send().await;
+    }
+
+    async fn download_from(&self, container: &str, name: &str, from: Option<&ContinueFrom>) -> Result<Download> {
         let drive = self.drive_id(container).await?;
-        self.content(&self.item_url(&drive, name, "content")).await
+        self.content(&self.item_url(&drive, name, "content"), from.map(|f| f.offset)).await
     }
 }
 

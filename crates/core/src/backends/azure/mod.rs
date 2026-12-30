@@ -14,12 +14,13 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use azure_core::http::StatusCode;
-use azure_storage_blob::models::AccessTier;
+use azure_storage_blob::models::{AccessTier, BlobClientDownloadOptions};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::storage::{
-    BlobProperties, ByteStream, CancelToken, DeletePolicy, ErrorKind, Features, FileVersion, LinkRequest, LinkRules, ListPage,
-    ProgressFn, PurgeOutcome, Result, ShareLink, Storage, StorageError, TransferError,
+    content_range, is_busy, BlobProperties, ByteStream, CancelToken, ContinueFrom, DeletePolicy, Download, ErrorKind, Features,
+    FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, PurgeOutcome, Result, SessionSlot, ShareLink, Storage, StorageError,
+    TransferError,
 };
 use client::AccountClient;
 use sas::LinkSigner;
@@ -35,6 +36,12 @@ impl From<azure_core::Error> for StorageError {
             ErrorKind::Auth
         } else if e.http_status() == Some(StatusCode::NotFound) {
             ErrorKind::NotFound
+        } else if e.http_status() == Some(StatusCode::PreconditionFailed) {
+            ErrorKind::Changed
+        } else if matches!(e.kind(), azure_core::error::ErrorKind::Io | azure_core::error::ErrorKind::Connection)
+            || e.http_status().is_some_and(|s| is_busy(s.into()))
+        {
+            ErrorKind::Interrupted
         } else {
             ErrorKind::Other
         };
@@ -184,21 +191,36 @@ impl Storage for AccountClient {
         Ok(blob::put_empty(self, container, name).await?)
     }
 
-    async fn upload_file(
+    async fn upload(
         &self,
         container: &str,
         name: &str,
         path: &Path,
+        session: &SessionSlot,
         progress: ProgressFn,
         cancel: &CancelToken,
     ) -> std::result::Result<u64, TransferError> {
-        blob::upload_file(self, container, name, path, progress, cancel).await
+        blob::upload(self, container, name, path, session, progress, cancel).await
     }
 
-    async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
+    // No `discard_upload`: Azure can't drop blocks, and does so itself after a week.
+
+    async fn download_from(&self, container: &str, name: &str, from: Option<&ContinueFrom>) -> Result<Download> {
         let blob = self.service.blob_container_client(container).blob_client(name);
-        let body = blob.download(None).await?.body;
-        Ok(body.map_err(StorageError::from).boxed())
+        let options = from.map(|f| BlobClientDownloadOptions {
+            range: Some((f.offset..).into()),
+            if_match: Some(f.etag.clone().into()),
+            ..Default::default()
+        });
+        let out = blob.download(options).await?;
+        // The SDK asks for a range even when the whole blob is wanted.
+        let range = out.headers.get_optional_str(&"content-range".into()).and_then(content_range);
+        Ok(Download {
+            start: range.map_or(0, |(start, _)| start),
+            size: range.map(|(_, total)| total).or(out.properties.content_length),
+            etag: out.properties.etag.map(|e| e.to_string()),
+            body: out.body.map_err(StorageError::from).boxed(),
+        })
     }
 }
 

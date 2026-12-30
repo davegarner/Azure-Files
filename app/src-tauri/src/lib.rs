@@ -46,7 +46,8 @@ pub fn run() {
             });
             app.manage(AccountService::load(accounts_file, open_browser)?);
             transfers::clear_unfinished_copies(app.handle());
-            app.manage(transfers::TransferManager::default());
+            app.manage(transfers::TransferManager::load(app.path().app_config_dir()?.join("transfers.json")));
+            transfers::start_saving(app.handle().clone());
             app.manage(SettingsState::load(
                 app.path().app_config_dir()?.join("settings.json"),
                 app.path().app_cache_dir()?.join("Open Files"),
@@ -131,6 +132,8 @@ pub fn run() {
             commands::transfers::start_transfers,
             commands::transfers::save_version,
             commands::transfers::cancel_transfer,
+            commands::transfers::pause_transfer,
+            commands::transfers::resume_all_transfers,
             commands::transfers::retry_transfer,
             commands::transfers::clear_finished,
             commands::transfers::list_transfers,
@@ -145,6 +148,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
+            // Unfinished transfers come back, paused, the next time.
+            if let tauri::RunEvent::Exit = _event {
+                _app.state::<transfers::TransferManager>().close(_app);
+            }
             // macOS: the Dock icon stays after the window hides to the menu bar;
             // clicking it should bring the window back.
             #[cfg(target_os = "macos")]

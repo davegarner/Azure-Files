@@ -106,7 +106,13 @@ async fn restore_session(account_id: &str, cfg: EntraConfig) -> Result<EntraCred
         .ok_or_else(|| AccountError::sign_in("not signed in"))?;
     let cred = EntraCredential::from_refresh_token(cfg, &refresh_token)
         .await
-        .map_err(|e| AccountError::sign_in(format!("session expired: {e}")))?;
+        .map_err(|e| {
+            if e.is_network() {
+                StorageError::new(crate::storage::ErrorKind::Interrupted, e.to_string()).into()
+            } else {
+                AccountError::sign_in(format!("session expired: {e}"))
+            }
+        })?;
     save_session(account_id, &cred).await?;
     Ok(cred)
 }

@@ -33,7 +33,9 @@ listing.rs      recursive listing, existence checks, folder totals
 search.rs       find files by name, a page at a time
 ops.rs          delete, restore, purge, rename, paste, new folder
 transfers/
-  mod.rs          download with progress and cancellation; start of a file for previews
+  mod.rs          one-go downloads; start of a file for previews
+  resume.rs       uploads and downloads that wait out dropped connections and can go on
+                  later from a Checkpoint
   between.rs      copy and move between accounts, through a temporary file
   plan.rs         what an upload or download will do, and its conflicts
 accounts/
@@ -48,13 +50,20 @@ secrets.rs      the OS credential store
 `listing`, `search`, `ops` and `transfers` take `&dyn Storage` and branch only on what a
 backend can do (`has_real_folders`, `ignores_case`, `delete_policy`), never on which one it is.
 
+A backend sends large files in pieces and leaves its own `UploadSession` (block tag, upload id
+or address) in a `SessionSlot`. `resume.rs` pairs it with the local file's size and time, so a
+changed file is never mixed with an old upload. Downloads go on only while the etag is the same.
+A session marked `secret` (Microsoft Graph's upload address needs no sign-in) must be saved in
+the OS credential store and must not appear in messages.
+
 ## Shell: `app/src-tauri/src`
 
 ```
 lib.rs          window, tray, and creating the shared state
 error.rs        CommandError { code, message }; every core error converts to it
 commands/       the UI's API, one file per area; no logic of their own
-transfers.rs    the queue: concurrency, progress events, cancel, retry
+transfers.rs    the queue: concurrency, progress events, pause, cancel, retry
+  saved.rs        unfinished transfers on disk (transfers.json)
 files/          blobs as files on this computer
   cache.rs        fetch a copy, or reuse a current one
   watch.rs        notice saves to opened copies

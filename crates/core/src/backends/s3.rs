@@ -12,10 +12,11 @@
 //!   once and then addressed in its own region; with a custom endpoint there
 //!   is only that endpoint.
 //! - Upload: files <= `PART_SIZE` in one request; larger files as a multipart
-//!   upload, `PARALLEL_PARTS` parts at a time, aborted if it fails.
+//!   upload, `PARALLEL_PARTS` parts at a time. An interrupted one continues
+//!   with the parts S3 doesn't have yet, or is aborted when given up.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -35,8 +36,9 @@ use futures::{StreamExt, TryStreamExt};
 use crate::{
     backends::upload::{guess_content_type, read_block_async},
     storage::{
-        check, BlobEntry, BlobProperties, ByteStream, CancelToken, ErrorKind, Features, FileVersion, LinkRequest, LinkRules,
-        ListPage, ProgressFn, Result, ShareLink, Storage, StorageError, TransferError,
+        check, content_range, is_busy, BlobEntry, BlobProperties, ByteStream, CancelToken, ContinueFrom, Download, ErrorKind,
+        Features, FileVersion, LinkRequest, LinkRules, ListPage, ProgressFn, Result, SessionSlot, ShareLink, Storage, StorageError,
+        TransferError, UploadSession,
     },
     time::now_ms,
 };
@@ -313,7 +315,7 @@ fn body_stream(out: GetObjectOutput) -> ByteStream {
         match body.try_next().await {
             Ok(Some(chunk)) => Ok(Some((chunk, body))),
             Ok(None) => Ok(None),
-            Err(e) => Err(StorageError::other(format!("download interrupted: {e}")).with_source(e)),
+            Err(e) => Err(StorageError::new(ErrorKind::Interrupted, format!("download interrupted: {e}")).with_source(e)),
         }
     });
     chunks.boxed()
@@ -340,7 +342,9 @@ where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let status = e.raw_response().map(|r| r.status().as_u16());
-    let not_found = status == Some(404) || matches!(e.code(), Some("NoSuchKey" | "NoSuchBucket" | "NotFound"));
+    let not_found = status == Some(404) || matches!(e.code(), Some("NoSuchKey" | "NoSuchBucket" | "NoSuchUpload" | "NotFound"));
+    let interrupted = matches!(e, SdkError::DispatchFailure(_) | SdkError::TimeoutError(_) | SdkError::ResponseError(_))
+        || status.is_some_and(is_busy);
     let message = match (e.code(), e.message(), status) {
         (Some(code), Some(msg), _) => format!("{msg} ({code})"),
         (Some(code), None, _) => code.to_string(),
@@ -349,7 +353,16 @@ where
         (None, _, Some(s)) if matches!(e, SdkError::ServiceError(_)) => format!("the request failed (HTTP {s})"),
         _ => DisplayErrorContext(&e).to_string(),
     };
-    StorageError::new(if not_found { ErrorKind::NotFound } else { ErrorKind::Other }, message).with_source(e)
+    let kind = if not_found {
+        ErrorKind::NotFound
+    } else if status == Some(412) {
+        ErrorKind::Changed
+    } else if interrupted {
+        ErrorKind::Interrupted
+    } else {
+        ErrorKind::Other
+    };
+    StorageError::new(kind, message).with_source(e)
 }
 
 fn entry(o: &Object) -> Option<BlobEntry> {
@@ -377,6 +390,38 @@ async fn complete(client: &Client, bucket: &str, key: &str, upload_id: &str, mut
         .await
         .map_err(s3_error)?;
     Ok(())
+}
+
+/// The parts of an upload S3 already has, with the size this app would give
+/// them; `None` when S3 no longer knows the upload.
+async fn parts_present(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    len_of: impl Fn(usize) -> u64,
+) -> Result<Option<Vec<CompletedPart>>> {
+    let mut parts = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let page = match client.list_parts().bucket(bucket).key(key).upload_id(upload_id).set_part_number_marker(marker).send().await {
+            Ok(p) => p,
+            Err(e) => {
+                let e = s3_error(e);
+                return if e.kind() == ErrorKind::NotFound { Ok(None) } else { Err(e) };
+            }
+        };
+        for p in page.parts() {
+            let Some(number) = p.part_number().filter(|n| *n >= 1) else { continue };
+            if p.size().and_then(|s| u64::try_from(s).ok()) == Some(len_of(number as usize - 1)) {
+                parts.push(CompletedPart::builder().part_number(number).set_e_tag(p.e_tag().map(str::to_owned)).build());
+            }
+        }
+        marker = page.next_part_number_marker().map(str::to_owned);
+        if page.is_truncated() != Some(true) || marker.is_none() {
+            return Ok(Some(parts));
+        }
+    }
 }
 
 /// Best effort: unfinished parts are otherwise stored (and billed) for ever.
@@ -650,11 +695,12 @@ impl Storage for S3Client {
         Ok(())
     }
 
-    async fn upload_file(
+    async fn upload(
         &self,
         container: &str,
         name: &str,
         path: &Path,
+        session: &SessionSlot,
         progress: ProgressFn,
         cancel: &CancelToken,
     ) -> std::result::Result<u64, TransferError> {
@@ -679,26 +725,42 @@ impl Storage for S3Client {
             return Ok(size);
         }
 
-        let started = client
-            .create_multipart_upload()
-            .bucket(container)
-            .key(name)
-            .content_type(content_type)
-            .send()
-            .await
-            .map_err(s3_error)?;
-        let upload_id = started.upload_id().ok_or_else(|| StorageError::other("S3 did not return an upload id"))?.to_string();
-
         let part_size = part_size_for(size);
         let count = size.div_ceil(part_size) as usize;
+        let len_of = |i: usize| size.saturating_sub(i as u64 * part_size).min(part_size);
+
+        let known = match session.get() {
+            Some(s) => parts_present(&client, container, name, &s.id, len_of).await?.map(|parts| (s.id, parts)),
+            None => None,
+        };
+        let (upload_id, mut parts) = match known {
+            Some(k) => k,
+            None => {
+                let started = client
+                    .create_multipart_upload()
+                    .bucket(container)
+                    .key(name)
+                    .content_type(content_type)
+                    .send()
+                    .await
+                    .map_err(s3_error)?;
+                let id = started.upload_id().ok_or_else(|| StorageError::other("S3 did not return an upload id"))?.to_string();
+                session.set(Some(UploadSession { id: id.clone(), secret: false }));
+                (id, Vec::new())
+            }
+        };
+        let present: HashSet<usize> = parts.iter().filter_map(|p| Some(p.part_number()? as usize - 1)).collect();
+        if !present.is_empty() {
+            progress(present.iter().map(|&i| len_of(i)).sum());
+        }
+
         let send_part = |i: usize| {
             let (client, upload_id, progress) = (&client, &upload_id, progress.clone());
             let path = path.to_path_buf();
             async move {
                 check(cancel)?;
-                let offset = i as u64 * part_size;
-                let len = (size - offset).min(part_size) as usize;
-                let data = read_block_async(path, offset, len).await?;
+                let len = len_of(i);
+                let data = read_block_async(path, i as u64 * part_size, len as usize).await?;
                 check(cancel)?;
                 let number = (i + 1) as i32;
                 let out = client
@@ -711,28 +773,43 @@ impl Storage for S3Client {
                     .send()
                     .await
                     .map_err(s3_error)?;
-                progress(len as u64);
+                progress(len);
                 let part = CompletedPart::builder().part_number(number).set_e_tag(out.e_tag().map(str::to_owned)).build();
                 Ok::<_, TransferError>(part)
             }
         };
-        let result = async {
-            let parts: Vec<CompletedPart> =
-                futures::stream::iter(0..count).map(send_part).buffer_unordered(PARALLEL_PARTS).try_collect().await?;
-            check(cancel)?;
-            complete(&client, container, name, &upload_id, parts).await?;
-            Ok::<_, TransferError>(size)
-        }
-        .await;
-        if result.is_err() {
-            abort(&client, container, name, &upload_id).await;
-        }
-        result
+        let missing = (0..count).filter(|i| !present.contains(i));
+        let sent: Vec<CompletedPart> =
+            futures::stream::iter(missing).map(send_part).buffer_unordered(PARALLEL_PARTS).try_collect().await?;
+        parts.extend(sent);
+        check(cancel)?;
+        complete(&client, container, name, &upload_id, parts).await?;
+        Ok(size)
     }
 
-    async fn download_stream(&self, container: &str, name: &str) -> Result<ByteStream> {
-        let out = self.client(container).await.get_object().bucket(container).key(name).send().await.map_err(s3_error)?;
-        Ok(body_stream(out))
+    async fn discard_upload(&self, container: &str, name: &str, session: &UploadSession) {
+        abort(&self.client(container).await, container, name, &session.id).await;
+    }
+
+    async fn download_from(&self, container: &str, name: &str, from: Option<&ContinueFrom>) -> Result<Download> {
+        let out = self
+            .client(container)
+            .await
+            .get_object()
+            .bucket(container)
+            .key(name)
+            .set_range(from.map(|f| format!("bytes={}-", f.offset)))
+            .set_if_match(from.map(|f| f.etag.clone()))
+            .send()
+            .await
+            .map_err(s3_error)?;
+        let range = out.content_range().and_then(content_range);
+        Ok(Download {
+            start: range.map_or(0, |(start, _)| start),
+            size: range.map(|(_, total)| total).or(out.content_length().and_then(|n| u64::try_from(n).ok())),
+            etag: out.e_tag().map(str::to_owned),
+            body: body_stream(out),
+        })
     }
 }
 

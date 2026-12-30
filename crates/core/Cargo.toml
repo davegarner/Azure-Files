@@ -33,4 +33,5 @@ windows-native-keyring-store = "1.1.0"
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6.5"

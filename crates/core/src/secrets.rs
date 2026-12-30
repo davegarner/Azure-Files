@@ -29,6 +29,9 @@ pub enum SecretKind {
     RefreshToken,
     /// S3 access key id and secret access key, as JSON.
     S3Credentials,
+    /// Address of an unfinished upload (stored under the transfer's own key,
+    /// not an account's).
+    UploadSession,
 }
 
 impl SecretKind {
@@ -37,6 +40,7 @@ impl SecretKind {
             SecretKind::ConnectionString => "connection-string",
             SecretKind::RefreshToken => "refresh-token",
             SecretKind::S3Credentials => "s3-credentials",
+            SecretKind::UploadSession => "upload-session",
         }
     }
 }

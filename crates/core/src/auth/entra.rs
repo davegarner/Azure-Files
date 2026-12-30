@@ -56,6 +56,13 @@ pub enum EntraError {
     Http(#[from] reqwest::Error),
 }
 
+impl EntraError {
+    /// Entra ID could not be reached: signing in again would not help.
+    pub fn is_network(&self) -> bool {
+        matches!(self, EntraError::Http(e) if e.is_connect() || e.is_timeout() || e.is_request())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntraConfig {
     pub tenant_id: String,
@@ -320,7 +327,10 @@ impl TokenCredential for EntraCredential {
         let (token, expires_on) = self
             .current_token()
             .await
-            .map_err(|e| azure_core::Error::with_message(ErrorKind::Credential, e.to_string()))?;
+            .map_err(|e| {
+                let kind = if e.is_network() { ErrorKind::Io } else { ErrorKind::Credential };
+                azure_core::Error::with_message(kind, e.to_string())
+            })?;
         Ok(AccessToken::new(token, expires_on))
     }
 }

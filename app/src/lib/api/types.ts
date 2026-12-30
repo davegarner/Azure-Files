@@ -127,7 +127,7 @@ export interface FolderStats {
 /** What can be queued with `startTransfers`. */
 export type TransferKind = "upload" | "download";
 export type ConflictChoice = "overwrite" | "skip" | "cancel";
-export type TransferStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type TransferStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
 
 /** One planned file transfer. `exists` = destination already present. */
 export interface TransferItem {
@@ -162,6 +162,10 @@ export interface TransferInfo {
   done: number;
   status: TransferStatus;
   error: string | null;
+  /** Running, but the connection was lost: trying again shortly. */
+  waiting: boolean;
+  /** `retryTransfer` goes on where it stopped instead of starting over. */
+  resumable: boolean;
 }
 
 /** System properties and metadata of one blob (Properties dialog). */

@@ -18,12 +18,12 @@ use azure_blob_core::{
     ops::PasteMode,
     search::search_page,
     storage::{
-        BlobEntry, BlobProperties, ByteStream, CancelToken, ErrorKind, ListPage, ProgressFn, Result, StorageError,
-        TransferError,
+        BlobEntry, BlobProperties, CancelToken, ContinueFrom, Download, ErrorKind, ListPage, ProgressFn, Result, SessionSlot,
+        StorageError,        TransferError,
     },
     transfers::{
         between::{copy_between, plan_between, Copied, Side},
-        read_start,
+        read_start, Progress, ReportFn,
     },
     ConnectionString, Storage,
 };
@@ -146,11 +146,12 @@ impl Storage for Mem {
     async fn create_empty_file(&self, _: &str, _: &str) -> Result<()> {
         unimplemented!()
     }
-    async fn upload_file(
+    async fn upload(
         &self,
         _: &str,
         name: &str,
         path: &Path,
+        _: &SessionSlot,
         progress: ProgressFn,
         _: &CancelToken,
     ) -> std::result::Result<u64, TransferError> {
@@ -159,13 +160,13 @@ impl Storage for Mem {
         self.write(name, &data[..data.len() - usize::from(self.truncates)]);
         Ok(data.len() as u64)
     }
-    async fn download_stream(&self, _: &str, name: &str) -> Result<ByteStream> {
+    async fn download_from(&self, _: &str, name: &str, _: Option<&ContinueFrom>) -> Result<Download> {
         let data = self.files.lock().unwrap().get(name).ok_or_else(|| StorageError::new(ErrorKind::NotFound, "not found"))?.0.clone();
         if self.changes_on_read.load(Ordering::SeqCst) {
             self.write(name, b"new");
         }
         let chunks: Vec<Result<Bytes>> = data.chunks(3).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
-        Ok(futures::stream::iter(chunks).boxed())
+        Ok(Download { body: futures::stream::iter(chunks).boxed(), start: 0, size: None, etag: None })
     }
 }
 
@@ -337,15 +338,17 @@ async fn azure_to_s3_and_back() {
     std::fs::write(&local, &data).unwrap();
     let quiet: ProgressFn = Arc::new(|_| {});
     let cancel = CancelToken::new();
-    azure.upload_file(&root, "in/ü/big photo.jpg", &local, quiet.clone(), &cancel).await.unwrap();
+    azure.upload_file(&root, "in/ü/big photo.jpg", &local, quiet, &cancel).await.unwrap();
     std::fs::remove_file(&local).unwrap();
 
     let plan = plan_between(a, vec![], &["in/".into()], s, "out/").await.unwrap();
     assert_eq!((plan.len(), plan[0].to.as_str(), plan[0].exists), (1, "out/in/ü/big photo.jpg", false));
     let counted = Arc::new(AtomicU64::new(0));
     let c = counted.clone();
-    let progress: ProgressFn = Arc::new(move |n| {
-        c.fetch_add(n, Ordering::Relaxed);
+    let progress: ReportFn = Arc::new(move |p| {
+        if let Progress::Done(n) = p {
+            c.fetch_max(n, Ordering::Relaxed);
+        }
     });
     let done = Copied { bytes: data.len() as u64, kept_original: None };
     assert_eq!(copy_between(a, &plan[0].from, s, &plan[0].to, PasteMode::Move, &t.0, progress, &cancel).await.unwrap(), done);
@@ -355,7 +358,7 @@ async fn azure_to_s3_and_back() {
 
     let found = search_page(&s3, &root, "", "*PHOTO*", None).await.unwrap();
     assert_eq!(found.matches.len(), 1);
-    assert_eq!(copy_between(s, &plan[0].to, a, "back.jpg", PasteMode::Copy, &t.0, quiet, &cancel).await.unwrap(), done);
+    assert_eq!(copy_between(s, &plan[0].to, a, "back.jpg", PasteMode::Copy, &t.0, Arc::new(|_| {}), &cancel).await.unwrap(), done);
     assert!(read_start(&azure, &root, "back.jpg", usize::MAX).await.unwrap() == data);
     assert!(plan_between(s, vec![(plan[0].to.clone(), 1)], &[], a, "").await.is_ok());
 

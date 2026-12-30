@@ -5,7 +5,7 @@
 //! ```text
 //! accounts            use cases for accounts; the only code naming backends
 //! ops  transfers      use cases for files and folders
-//! listing             recursive listings, shared by the use cases
+//! listing  search     recursive listings, shared by the use cases; finding files
 //! backends            Azure Blob, Amazon S3, Microsoft Graph
 //! storage             the interface and its types; depends on nothing here
 //! ```
@@ -21,6 +21,7 @@ pub mod auth;
 pub mod backends;
 pub mod listing;
 pub mod ops;
+pub mod search;
 pub mod secrets;
 pub mod storage;
 pub mod transfers;

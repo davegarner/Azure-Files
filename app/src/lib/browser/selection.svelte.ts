@@ -35,8 +35,12 @@ export class Selection {
   }
 
   get all(): boolean {
-    const { folders, blobs } = this.#listing;
-    return folders.length + blobs.length > 0 && this.folders.size === folders.length && this.files.size === blobs.length;
+    const { shownFolders, shownBlobs } = this.#listing;
+    return (
+      shownFolders.length + shownBlobs.length > 0 &&
+      this.folders.size === shownFolders.length &&
+      this.files.size === shownBlobs.length
+    );
   }
 
   /** The one selected item (folder prefix or blob name), if exactly one. */
@@ -63,8 +67,8 @@ export class Selection {
   }
 
   /** The live items, as copied, dragged or duplicated. */
-  get names(): { blobs: string[]; folders: string[] } {
-    return { blobs: this.liveBlobs.map((b) => b.name), folders: [...this.folders] };
+  get names(): { blobs: string[]; sizes: number[]; folders: string[] } {
+    return { blobs: this.liveBlobs.map((b) => b.name), sizes: this.liveBlobs.map((b) => b.size), folders: [...this.folders] };
   }
 
   /** Live blobs can't be selected in the "Show deleted" view. */

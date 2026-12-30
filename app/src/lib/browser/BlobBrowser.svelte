@@ -6,7 +6,9 @@
   import type { TransferInfo } from "$lib/api";
   import type { Commands } from "$lib/shared/commands";
   import { formatSize, plural } from "$lib/shared/format";
+  import { ContextMenu } from "$lib/shared/nativeMenu";
   import { leaf } from "$lib/shared/paths";
+  import { isFavourite, toggleFavourite } from "$lib/shared/places.svelte";
   import { isMac } from "$lib/shared/platform";
   import PromptDialog from "$lib/shared/PromptDialog.svelte";
   import Breadcrumbs from "./Breadcrumbs.svelte";
@@ -15,17 +17,19 @@
   import ConflictDialog from "./ConflictDialog.svelte";
   import DeleteDialog from "./DeleteDialog.svelte";
   import FileTable from "./FileTable.svelte";
+  import FindBar from "./FindBar.svelte";
   import { handleKey } from "./keyboard";
   import type { Item } from "./listing.svelte";
-  import { backgroundMenu, ContextMenu, selectionMenu } from "./menu";
+  import { backgroundMenu, selectionMenu } from "./menu";
   import PropertiesDialog from "./PropertiesDialog.svelte";
 
   const props: BrowserProps = $props();
   // The object is live: the browser reads each prop when it needs it.
   const browser = untrack(() => new Browser(props));
-  const { status, listing, selection, conflicts, edit, fileDrag, rowDrag } = browser;
+  const { status, listing, selection, search, conflicts, edit, fileDrag, rowDrag } = browser;
   const menu = new ContextMenu();
   let table = $state<ReturnType<typeof FileTable> | null>(null);
+  let findBar = $state<ReturnType<typeof FindBar> | null>(null);
 
   export function refresh() {
     listing.refresh();
@@ -34,6 +38,18 @@
   export function transferCompleted(t: TransferInfo) {
     browser.transferCompleted(t);
   }
+
+  /** Go to another folder of this container. */
+  export function openFolder(prefix: string) {
+    open(prefix);
+  }
+
+  /** The file to show in the preview pane. */
+  export function previewTarget() {
+    return browser.previewTarget;
+  }
+
+  const here = $derived({ accountId: props.accountId, container: props.container, prefix: listing.prefix });
 
   /** What the top button bar can do in this pane now (same rules as the menus). */
   export function commands(): Commands {
@@ -104,17 +120,18 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => handleKey(e, browser, (key) => table?.reveal(key))}
+<svelte:window onkeydown={(e) => handleKey(e, browser, (key) => table?.reveal(key), () => findBar?.focus())}
   onkeyup={(e) => rowDrag.active && rowDrag.track(e)} onpointermove={rowDrag.move} onpointerup={rowDrag.release} />
 
 <Breadcrumbs container={props.container} prefix={listing.prefix} crumbs={listing.crumbs} dropOver={rowDrag.over}
-  onback={props.onback} onopen={open} />
+  favourite={isFavourite(here)} onback={props.onback} onopen={open} onfavourite={() => toggleFavourite(here)} />
 
 <div class="actions">
+  <FindBar bind:this={findBar} container={props.container} {listing} {search} onclose={browser.closeSearch} />
   {#if listing.showDeleted && edit.purgeBlockedReason}<span class="muted small">{edit.purgeBlockedReason}</span>{/if}
   <span class="spacer"></span>
   <label class="toggle-deleted" title={edit.policy?.recycleBin ? "Deleted items are in the recycle bin on the web" : edit.policy?.known && !edit.policy.softDeleteEnabled ? "Soft delete is off for this account" : ""}>
-    <input type="checkbox" checked={listing.showDeleted} onchange={listing.toggleDeleted} disabled={status.working} /> Show deleted
+    <input type="checkbox" checked={listing.showDeleted} onchange={listing.toggleDeleted} disabled={status.working || listing.results} /> Show deleted
   </label>
 </div>
 {#if status.busy || status.notice}
@@ -126,12 +143,18 @@
 {/if}
 
 <div class="summary muted">
-  {#if listing.loading}
+  {#if listing.results}
+    {plural(listing.blobs.length, "file")} · {formatSize(listing.filesBytes)}
+  {:else if listing.loading}
     Loading…
   {:else}
-    {plural(listing.folders.length, "folder")} · {plural(listing.blobs.length, "file")}{listing.blobs.length > 0 ? ` · ${formatSize(listing.filesBytes)}` : ""}{listing.nextMarker
-      ? " · more available"
-      : ""}
+    {plural(listing.shownFolders.length, "folder")} · {plural(listing.shownBlobs.length, "file")}{listing.shownBlobs.length > 0 ? ` · ${formatSize(listing.filesBytes)}` : ""}{listing.filter.trim() ? ` match, of ${(listing.folders.length + listing.blobs.length).toLocaleString()}` : ""}{listing.loadingRest
+      ? " · loading the rest…"
+      : listing.nextMarker
+        ? listing.filter.trim() || listing.sort.by !== "name" || listing.sort.descending
+          ? " · covers only the items loaded so far"
+          : " · more available"
+        : ""}
   {/if}
 </div>
 
@@ -141,10 +164,11 @@
     <div class="drop-hint">Drop to upload to <strong>{props.container}/{fileDrag.target ?? listing.prefix}</strong></div>
   {/if}
   <FileTable bind:this={table} {listing} {selection} {onrow} onopen={open} cutKeys={browser.copy.cutKeys} dropOver={rowDrag.over}
-    showEmpty={!listing.loading && listing.items.length === 0 && !status.error} />
+    showEmpty={!listing.loading && !listing.loadingRest && !search.running && listing.items.length === 0 && !status.error}
+    emptyText={listing.results ? "No files with that name." : listing.filter.trim() ? "Nothing here matches the filter." : "This folder is empty. Drop files here to upload."} />
 </div>
 
-{#if listing.nextMarker && !listing.loading}
+{#if listing.nextMarker && !listing.loading && !listing.loadingRest}
   <div class="footer">
     <button class="secondary" onclick={() => listing.load(listing.prefix, true)}>Load more</button>
   </div>

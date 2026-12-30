@@ -45,6 +45,7 @@ pub fn run() {
                 tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(std::io::Error::other)
             });
             app.manage(AccountService::load(accounts_file, open_browser)?);
+            transfers::clear_unfinished_copies(app.handle());
             app.manage(transfers::TransferManager::default());
             app.manage(SettingsState::load(
                 app.path().app_config_dir()?.join("settings.json"),
@@ -106,6 +107,8 @@ pub fn run() {
             commands::browse::list_containers,
             commands::browse::list_folder,
             commands::browse::folder_stats,
+            commands::browse::search_page,
+            commands::browse::read_blob_start,
             commands::browse::get_blob_properties,
             commands::browse::get_delete_policy,
             commands::items::bulk_action,
@@ -113,6 +116,8 @@ pub fn run() {
             commands::items::run_renames,
             commands::items::plan_paste,
             commands::items::run_paste,
+            commands::between::plan_between_accounts,
+            commands::between::start_between_accounts,
             commands::items::create_folder,
             commands::items::create_container,
             commands::items::delete_container,

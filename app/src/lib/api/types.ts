@@ -69,6 +69,13 @@ export interface ListPage {
   nextMarker: string | null;
 }
 
+export interface SearchPage {
+  matches: BlobEntry[];
+  /** Names looked at in this step. */
+  scanned: number;
+  nextMarker: string | null;
+}
+
 /** Totals for everything under a folder (recursive). */
 export interface FolderStats {
   files: number;
@@ -78,6 +85,7 @@ export interface FolderStats {
   truncated: boolean;
 }
 
+/** What can be queued with `startTransfers`. */
 export type TransferKind = "upload" | "download";
 export type ConflictChoice = "overwrite" | "skip" | "cancel";
 export type TransferStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -90,13 +98,25 @@ export interface TransferItem {
   exists: boolean;
 }
 
+/** One file to copy to another account. */
+export interface BetweenItem {
+  from: string;
+  to: string;
+  size: number;
+  exists: boolean;
+}
+
 export interface TransferInfo {
   id: number;
-  kind: TransferKind;
+  /** "copy" = from another account (`source`). */
+  kind: TransferKind | "copy";
   accountId: string;
   container: string;
   blobName: string;
+  /** Empty for copies. */
   localPath: string;
+  /** Set for copies; `remove` = the original is deleted afterwards (a move). */
+  source: { accountId: string; container: string; blobName: string; remove: boolean } | null;
   total: number;
   done: number;
   status: TransferStatus;

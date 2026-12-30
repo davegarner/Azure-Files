@@ -33,6 +33,10 @@ storage the way you would in Finder or Explorer. It works with:
 
 - Upload and download files and whole folders, with progress, cancel and retry
 - Create folders, rename, copy, move, duplicate and delete
+- Copy and move between accounts, even of different kinds, such as Azure to S3
+- Filter and sort a folder, or search everything below it by name
+- Preview images, PDFs and text beside the file list
+- Keep favourite folders, and go back to recent ones
 - Work in up to four panes at once, each showing its own account and folder
 - Open a file in its usual app, then upload your changes when you save
 - Drag files in from Finder or Explorer, and out again
@@ -158,6 +162,21 @@ Your organization may require an administrator to approve these permissions.
 or library. Double-click a folder to open it. Right-click for a menu, or use the
 button bar.
 
+**Find files.** Type in **Filter this folder** to narrow the list, and click a
+column heading to sort it. Press <kbd>Enter</kbd> or choose **Search subfolders**
+to look for the name in every folder below. `*` and `?` stand for any characters,
+as in `*.pdf`. Right-click a result and choose **Show in Folder** to go to it.
+Searching reads the whole list of names, so it can take a while in a very large
+container; you can stop it at any time.
+
+**Preview.** Choose **Preview** at the top of the window to see the selected file
+beside the list. Images, PDFs and text files are supported. Files over 20 MB load
+only when you ask, except text, where the first 256 KB are shown.
+
+**Favourites and recent folders.** Click the star next to a folder's path to make
+it a favourite. **★ Places** at the top of a pane lists your favourites and the
+folders you visited last.
+
 **Upload and download.** Use the buttons, or drag files in from Finder or
 Explorer. If a name is already taken, the app asks whether to overwrite or skip,
 and can apply your answer to all. Up to four transfers run at once.
@@ -168,10 +187,17 @@ window. Drag items onto a pane, folder or breadcrumb:
 | Drag | Result |
 |---|---|
 | Within the same container | Moves |
-| To another container | Copies |
+| To another container or account | Copies |
 | Holding <kbd>Shift</kbd> (or <kbd>⌘</kbd> on a Mac) | Always moves |
 | Holding <kbd>Option</kbd> / <kbd>Alt</kbd> after you start dragging | Always copies |
 | Holding <kbd>Option</kbd> / <kbd>Alt</kbd> before you start dragging | Drags the files out to Finder or Explorer |
+
+**Copy between accounts.** Drag from one pane to another, or copy and paste.
+Storage services can't send files to each other, so each file passes through your
+computer: it uses your connection both ways, and needs free disk space while it is
+copied. Progress is shown under **Transfers**. When you move files, each original is
+deleted only after its copy has been checked. If anything looks wrong, both are kept
+and the transfer says why.
 
 **Edit a file.** Double-click it to open it in its usual app. When you save, Azure
 Blob Client asks whether to upload the change, and checks whether the stored file
@@ -206,6 +232,7 @@ system tray. To stop it, choose **Quit** from that icon's menu.
 | Copy to next pane | <kbd>F5</kbd> | <kbd>F5</kbd> |
 | Move to next pane | <kbd>F6</kbd> | <kbd>F6</kbd> |
 | Select all | <kbd>⌘A</kbd> | <kbd>Ctrl</kbd>+<kbd>A</kbd> |
+| Filter or search | <kbd>⌘F</kbd> | <kbd>Ctrl</kbd>+<kbd>F</kbd> |
 | Clear selection | <kbd>Esc</kbd> | <kbd>Esc</kbd> |
 | Delete | <kbd>⌘⌫</kbd> | <kbd>Delete</kbd> |
 
@@ -216,14 +243,19 @@ system tray. To stop it, choose **Quit** from that icon's menu.
 - **Account details without secrets**, such as names and addresses, are in
   `accounts.json` in the app's settings folder. On a Mac that is
   `~/Library/Application Support/com.azureblobclient.desktop/`.
+- **Favourites and recent folders** are kept on your computer with the app's
+  settings.
 - **Files you open** are copied to a cache folder on your computer and stay there
   until you clear it. You can change the folder or clear it under **Settings**
   (the gear button).
 
 ## Known limits
 
-- You can't copy or move items between two different accounts. Download them, then
-  upload them to the other account.
+- Copying between accounts keeps a file's name and contents, but not its metadata,
+  access tier or original date. Empty folders are not copied, and emptied folders
+  may stay behind after a move.
+- A filter or sort covers the first 10,000 items of a folder by itself. Choose
+  **Load more** for the rest. A search shows up to 2,000 files.
 - Drives and document libraries can't be created or deleted from the app.
 - OneDrive and SharePoint support has only been tested against a simulated service.
 - Amazon S3 support has only been tested against a local S3-compatible server.

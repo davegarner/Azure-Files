@@ -1,11 +1,13 @@
 <script lang="ts">
   // One pane of the workspace: pick an account, list its containers, and
   // browse one. Where it points is owned by the page (saved across restarts).
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { api, toError, type Account, type CommandError, type TransferInfo } from "$lib/api";
   import BlobBrowser from "$lib/browser/BlobBrowser.svelte";
   import PromptDialog from "$lib/shared/PromptDialog.svelte";
   import type { Commands } from "$lib/shared/commands";
+  import { ContextMenu, menuText, SEPARATOR, type MenuEntry } from "$lib/shared/nativeMenu";
+  import { places, type Place } from "$lib/shared/places.svelte";
 
   let {
     paneKey,
@@ -104,6 +106,36 @@
     browser?.transferCompleted(t);
   }
 
+  /** The file selected here, for the preview pane. */
+  export function previewTarget() {
+    const blob = container && browser ? browser.previewTarget() : null;
+    return blob && accountId && container ? { accountId, container, blob } : null;
+  }
+
+  const menu = new ContextMenu();
+  onDestroy(() => menu.dispose());
+
+  function goTo(p: Place) {
+    if (p.accountId === accountId && p.container === container && browser) browser.openFolder(p.prefix);
+    else onchange({ accountId: p.accountId, container: p.container, prefix: p.prefix });
+  }
+
+  function showPlaces() {
+    const entry = (p: Place): MenuEntry => {
+      const name = accounts.find((a) => a.id === p.accountId)?.displayName ?? "";
+      return { text: menuText(`${p.container}/${p.prefix}  —  ${name}`), action: () => goTo(p) };
+    };
+    const section = (title: string, list: Place[], empty: string): MenuEntry[] => {
+      const known = list.filter((p) => accounts.some((a) => a.id === p.accountId));
+      return [{ text: title, enabled: false }, ...(known.length ? known.map(entry) : [{ text: empty, enabled: false }])];
+    };
+    void menu.show([
+      ...section("Favourites", places.favourites, "None yet: click ☆ next to a folder's path"),
+      SEPARATOR,
+      ...section("Recent", places.recent, "None yet"),
+    ]);
+  }
+
   async function signIn() {
     if (!accountId) return;
     signingIn = true;
@@ -159,6 +191,7 @@
         <option value={a.id}>{a.displayName} ({a.accountName} · {a.authType === "entra" ? "Entra ID" : "Key"})</option>
       {/each}
     </select>
+    <button class="secondary small" onclick={showPlaces} title="Favourite and recent folders">★ Places</button>
     <span class="spacer"></span>
     <button class="secondary small" onclick={refresh} disabled={listing}>Refresh</button>
     {#if confirmRemove}

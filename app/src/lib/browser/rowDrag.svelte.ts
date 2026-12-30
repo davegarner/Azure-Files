@@ -85,7 +85,7 @@ export class RowDrag {
     drag.reason = pane
       ? v.reason
       : paneEl
-        ? "Open a container in this pane to drop here."
+        ? "Open a folder in this pane to drop here."
         : "Drop on a pane, folder or breadcrumb.";
     const next = pane && !drag.reason ? { paneKey: pane.key, prefix: destPrefix } : null;
     // Reassign only when the target changes: every row reads it on each move.

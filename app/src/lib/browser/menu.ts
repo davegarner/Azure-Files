@@ -1,12 +1,9 @@
-import { Menu, type MenuItemOptions, type PredefinedMenuItemOptions } from "@tauri-apps/api/menu";
 import type { Command } from "$lib/shared/commands";
+import { SEPARATOR as SEP, type MenuEntry } from "$lib/shared/nativeMenu";
 import { isMac } from "$lib/shared/platform";
 import type { Browser } from "./browser.svelte";
 import { browserCommands } from "./commands";
 
-type MenuEntry = MenuItemOptions | PredefinedMenuItemOptions;
-
-const SEP: PredefinedMenuItemOptions = { item: "Separator" };
 // Shortcut hints shown in the menu; the keys themselves are handled in keyboard.ts.
 const KEYS = isMac
   ? { open: "Cmd+O", rename: "Enter", props: "Cmd+I", del: "Cmd+Backspace" }
@@ -27,6 +24,7 @@ export function selectionMenu(b: Browser): MenuEntry[] {
     entry(c.open, "Open", KEYS.open),
     { text: "Open With…", enabled: b.selection.isOneFile, action: b.open.withApp },
     ...(c.view ? [entry(c.view, "Quick Look", "Space")] : []),
+    ...(b.listing.results ? [{ text: "Show in Folder", enabled: b.selection.single !== null, action: b.showInFolder }] : []),
     SEP,
     entry(c.download, `${c.download?.label}…`),
     entry(c.rename, "Rename…", KEYS.rename),
@@ -59,20 +57,4 @@ export function backgroundMenu(b: Browser): MenuEntry[] {
     refreshItem,
     { text: "Select All", enabled: b.listing.items.length > 0, accelerator: "CmdOrCtrl+A", action: b.selection.selectAll },
   ];
-}
-
-/** Shows native menus, freeing the previous one. */
-export class ContextMenu {
-  #last: Menu | null = null;
-
-  async show(entries: MenuEntry[]) {
-    const old = this.#last;
-    this.#last = await Menu.new({ items: entries });
-    old?.close().catch(() => {});
-    await this.#last.popup();
-  }
-
-  dispose() {
-    this.#last?.close().catch(() => {});
-  }
 }

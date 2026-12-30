@@ -111,6 +111,13 @@ pub trait Storage: Send + Sync {
     /// returns when the copy is complete. Overwrites `to`.
     async fn copy(&self, src_container: &str, from: &str, dest_container: &str, to: &str) -> Result<()>;
 
+    // ---- names ----
+
+    /// True when names differing only in upper and lower case are the same file.
+    fn ignores_case(&self) -> bool {
+        false
+    }
+
     // ---- folders ----
 
     /// True when folders in `container` are real directories that can be

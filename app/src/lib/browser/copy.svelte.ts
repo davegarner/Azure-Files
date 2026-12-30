@@ -39,9 +39,8 @@ export class Copy {
 
   /** Why the clipboard can't be pasted here; empty when it can. */
   get blockedReason(): string {
-    const clip = clipboard.clip;
-    if (!clip) return "Nothing to paste.";
-    return clip.accountId !== this.#place.accountId ? "Paste between storage accounts isn't supported yet." : "";
+    if (!clipboard.clip) return "Nothing to paste.";
+    return this.#listing.results ? "Close the search first." : "";
   }
 
   /** The selection, as something to drag or send to a pane. */
@@ -65,11 +64,12 @@ export class Copy {
   /** Plan, confirm conflicts, then copy or move items into `destPrefix`. False unless all of it worked. */
   async into(
     destPrefix: string,
-    src: { container: string; blobs: string[]; folders: string[] },
+    src: Omit<DragSource, "paneKey">,
     mode: PasteMode,
   ): Promise<boolean> {
     const status = this.#status;
     const { accountId, container } = this.#place;
+    if (src.accountId !== accountId) return this.#fromAccount(destPrefix, src, mode);
     status.clear();
     status.planning = true;
     let plan: RenameItem[];
@@ -103,6 +103,31 @@ export class Copy {
     }
   }
 
+  /**
+   * Copy or move from another account: queued as transfers, because the files
+   * pass through this computer. True when all of it is queued.
+   */
+  async #fromAccount(destPrefix: string, src: Omit<DragSource, "paneKey">, mode: PasteMode): Promise<boolean> {
+    const status = this.#status;
+    const { accountId, container } = this.#place;
+    status.clear();
+    status.planning = true;
+    try {
+      const plan = await api.planBetweenAccounts(src, accountId, container, destPrefix);
+      const items = await this.#conflicts.resolve(plan, "paste", (t) => t.to);
+      if (items === null) return false;
+      const skipped = plan.length - items.length;
+      if (items.length > 0) await api.startBetweenAccounts(src, accountId, container, items, mode);
+      status.notice = `${plural(items.length, "file")} queued to ${mode} from another account${skipped ? `, ${skipped} skipped` : ""}. See Transfers for progress.`;
+      return skipped === 0;
+    } catch (e) {
+      status.fail(e);
+      return false;
+    } finally {
+      status.planning = false;
+    }
+  }
+
   /** `asMove`: macOS Cmd+Option+V moves items that were copied. */
   async paste(asMove = false) {
     const clip = clipboard.clip;
@@ -118,7 +143,7 @@ export class Copy {
   }
 
   duplicate = () => {
-    if (!this.#selection.canCopy || this.#status.busy) return;
+    if (!this.#selection.canCopy || this.#status.busy || this.#listing.results) return;
     void this.into(this.#listing.prefix, this.source(), "copy"); // reports its own errors
   };
 
@@ -128,7 +153,7 @@ export class Copy {
     const target = nextPane(this.#place.paneKey);
     const loc = target?.location();
     if (!target || !loc) {
-      this.#status.error = "Open a container in another pane first.";
+      this.#status.error = "Open a folder in another pane first.";
       return;
     }
     const src = this.source();

@@ -56,6 +56,10 @@ pub fn start_transfers(
     container: String,
     items: Vec<TransferItem>,
 ) -> Vec<u64> {
+    // Copies have a source as well: see `start_between_accounts`.
+    if kind == Kind::Copy {
+        return Vec::new();
+    }
     items.iter().map(|item| mgr.enqueue(&app, kind, &account_id, &container, item)).collect()
 }
 

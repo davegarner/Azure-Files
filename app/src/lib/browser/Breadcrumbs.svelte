@@ -7,16 +7,21 @@
     prefix,
     crumbs,
     dropOver,
+    favourite,
     onback,
     onopen,
+    onfavourite,
   }: {
     container: string;
     prefix: string;
     crumbs: Crumb[];
     /** Folder an in-app drag would drop into, if it is in this pane. */
     dropOver: string | null;
+    /** The folder shown is a favourite. */
+    favourite: boolean;
     onback: () => void;
     onopen: (prefix: string) => void;
+    onfavourite: () => void;
   } = $props();
 </script>
 
@@ -30,6 +35,8 @@
     <button class="link" onclick={() => onopen(c.prefix)} disabled={c.prefix === prefix} data-drop-prefix={c.prefix}
       class:drop-over={dropOver === c.prefix}>{c.name}</button>
   {/each}
+  <button class="star" class:on={favourite} onclick={onfavourite} aria-pressed={favourite} aria-label="Favourite"
+    title={favourite ? "Remove this folder from favourites" : "Add this folder to favourites"}>{favourite ? "★" : "☆"}</button>
 </nav>
 
 <style>
@@ -50,6 +57,15 @@
     padding: 2px 4px;
     color: var(--accent);
     text-align: left;
+  }
+  .star {
+    background: none;
+    border: none;
+    padding: 2px 6px;
+    color: var(--muted);
+  }
+  .star.on {
+    color: #d99a00;
   }
   .link:disabled {
     color: var(--text);

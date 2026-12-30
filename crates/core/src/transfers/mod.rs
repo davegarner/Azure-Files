@@ -3,6 +3,7 @@
 //! ([`Storage::upload_file`]); downloads are written here, to `<dest>.part`,
 //! renamed over `<dest>` only on success.
 
+pub mod between;
 pub mod plan;
 
 use std::path::{Path, PathBuf};
@@ -10,12 +11,23 @@ use std::path::{Path, PathBuf};
 use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::storage::{check, CancelToken, ProgressFn, Storage, TransferError};
+use crate::storage::{check, CancelToken, ProgressFn, Storage, StorageError, TransferError};
 
 fn part_path(dest: &Path) -> PathBuf {
     let mut p = dest.as_os_str().to_owned();
     p.push(".part");
     PathBuf::from(p)
+}
+
+/// The first `max` bytes of a file (all of it when shorter), for previews.
+pub async fn read_start(s: &dyn Storage, container: &str, name: &str, max: usize) -> Result<Vec<u8>, StorageError> {
+    let mut body = s.download_stream(container, name).await?;
+    let mut out = Vec::new();
+    while out.len() < max {
+        let Some(chunk) = body.try_next().await? else { break };
+        out.extend_from_slice(&chunk[..chunk.len().min(max - out.len())]);
+    }
+    Ok(out)
 }
 
 /// Download `container/blob_name` to `dest` via `<dest>.part`. Returns bytes.

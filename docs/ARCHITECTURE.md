@@ -30,9 +30,11 @@ backends/       implementations of Storage
   azure/  s3.rs  graph.rs
   upload.rs       block reads and content types shared by their uploads
 listing.rs      recursive listing, existence checks, folder totals
+search.rs       find files by name, a page at a time
 ops.rs          delete, restore, purge, rename, paste, new folder
 transfers/
-  mod.rs          download with progress and cancellation
+  mod.rs          download with progress and cancellation; start of a file for previews
+  between.rs      copy and move between accounts, through a temporary file
   plan.rs         what an upload or download will do, and its conflicts
 accounts/
   model.rs        Account, Provider, AuthConfig (no secrets)
@@ -43,8 +45,8 @@ auth/           Shared Key, connection strings, Entra ID sign-in
 secrets.rs      the OS credential store
 ```
 
-`listing`, `ops` and `transfers` take `&dyn Storage` and branch only on what a
-backend can do (`has_real_folders`, `delete_policy`), never on which one it is.
+`listing`, `search`, `ops` and `transfers` take `&dyn Storage` and branch only on what a
+backend can do (`has_real_folders`, `ignores_case`, `delete_policy`), never on which one it is.
 
 ## Shell: `app/src-tauri/src`
 
@@ -75,9 +77,11 @@ error type that can carry an auth failure must convert to it (tested in
 routes/+page.svelte     panes, dialogs, accounts
 lib/api/                typed commands and events (index.ts), their data (types.ts)
 lib/shared/             used by several features: pane registry and in-app drag,
-                        clipboard, command types, paths, formatting, PromptDialog
+                        clipboard, favourites and recent folders, native
+                        menus, command types, paths, formatting, PromptDialog
 lib/workspace/          Pane, CommandBar, saved layout
 lib/browser/            browsing one container
+lib/preview/            the selected file beside the panes
 lib/accounts/  lib/transfers/  lib/settings/
 ```
 
@@ -92,11 +96,12 @@ connects them; each part is given only the parts it uses.
 | Part | Holds |
 |---|---|
 | `status` | error, notice, busy flags; sends sign-in errors to the pane |
-| `listing` | folder shown, paging, totals; drops out-of-date responses |
+| `listing` | folder shown, paging, filter, sort, totals; drops out-of-date responses |
+| `search` | search below a folder; its results replace the rows of `listing` |
 | `selection` | selected rows, ranges, what the selection allows |
 | `conflicts` | the Overwrite / Skip question |
 | `edit` | rename, new folder, delete, restore, purge, Properties |
-| `copy` | clipboard, paste, duplicate, copy / move to pane |
+| `copy` | clipboard, paste, duplicate, copy / move to pane or from another account |
 | `transfer` | upload, download |
 | `open` | open, open with, Quick Look |
 | `rowDrag` | drags inside the app |

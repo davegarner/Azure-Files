@@ -10,6 +10,8 @@ export interface DragSource {
   accountId: string;
   container: string;
   blobs: string[];
+  /** Sizes of `blobs`, in the same order. */
+  sizes: number[];
   folders: string[];
 }
 
@@ -23,7 +25,7 @@ export interface PaneHandle {
   key: string;
   /** Position in the layout, for "next pane". */
   order: () => number;
-  /** Folder shown, or null when the pane isn't inside a container. */
+  /** Folder shown, or null when the pane shows containers or search results. */
   location: () => PaneLocation | null;
   /** Copy or move `src` into `destPrefix` of this pane's container. */
   drop: (src: DragSource, destPrefix: string, mode: PasteMode) => void;
@@ -61,7 +63,7 @@ export interface Modifiers {
 
 /**
  * What a drop of `src` into `dest` would do. Finder rule: same container
- * moves, another container copies; Option/Alt forces copy, Cmd/Shift move.
+ * moves, another container or account copies; Option/Alt forces copy, Cmd/Shift move.
  * `reason` is set when the drop isn't allowed.
  */
 export function dropVerdict(
@@ -75,7 +77,6 @@ export function dropVerdict(
   if (mods.altKey) mode = "copy";
   else if (mods.metaKey || mods.shiftKey) mode = "move";
   if (!dest) return { mode, reason: "Open a container to drop here." };
-  if (dest.accountId !== src.accountId) return { mode, reason: "Copying between storage accounts comes in a later version." };
   if (sameContainer && src.folders.some((f) => destPrefix.startsWith(f))) {
     return { mode, reason: "Can't drop a folder into itself." };
   }

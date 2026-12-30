@@ -2,9 +2,10 @@
   // The rows of a listing. What a click or drag does is up to the browser.
   import type { FolderStats } from "$lib/api";
   import { formatDate, formatSize, plural } from "$lib/shared/format";
-  import { leaf } from "$lib/shared/paths";
+  import { leaf, parentOf } from "$lib/shared/paths";
   import type { Item, Listing } from "./listing.svelte";
   import type { Selection } from "./selection.svelte";
+  import type { SortKey } from "./view";
 
   let {
     listing,
@@ -12,6 +13,7 @@
     cutKeys,
     dropOver,
     showEmpty,
+    emptyText,
     onopen,
     onrow,
   }: {
@@ -21,8 +23,9 @@
     cutKeys: Set<string>;
     /** Folder an in-app drag would drop into, if it is in this pane. */
     dropOver: string | null;
-    /** Say that the folder is empty. */
     showEmpty: boolean;
+    /** What to say then. */
+    emptyText: string;
     onopen: (prefix: string) => void;
     onrow: {
       press: (e: PointerEvent, it: Item) => void;
@@ -40,6 +43,14 @@
   }
 </script>
 
+{#snippet column(key: SortKey, label: string, cls: string)}
+  {@const on = listing.sort.by === key}
+  <th class={cls} aria-sort={on ? (listing.sort.descending ? "descending" : "ascending") : undefined}>
+    <button class="sort" onclick={() => listing.sortBy(key)} title={`Sort by ${label.toLowerCase()}`}>{label}<span class="arrow"
+        aria-hidden="true">{on ? (listing.sort.descending ? "▼" : "▲") : ""}</span></button>
+  </th>
+{/snippet}
+
 <table bind:this={table}>
   <thead>
     <tr>
@@ -47,22 +58,22 @@
         <input type="checkbox" aria-label="Select all" checked={selection.all} onchange={selection.checkAll}
           disabled={listing.items.length === 0} />
       </th>
-      <th class="name">Name</th>
-      <th class="num">Size</th>
-      <th class="col-mod">Modified</th>
-      <th class="col-type">Type</th>
-      <th class="col-tier">Tier</th>
+      {@render column("name", "Name", "name")}
+      {@render column("size", "Size", "num")}
+      {@render column("modified", "Modified", "col-mod")}
+      {@render column("type", "Type", "col-type")}
+      {@render column("tier", "Tier", "col-tier")}
     </tr>
   </thead>
   <tbody>
-    {#if listing.prefix !== ""}
+    {#if listing.prefix !== "" && !listing.results}
       <tr class="row folder" data-drop-prefix={listing.parentPrefix} class:drop-over={dropOver === listing.parentPrefix}>
         <td class="check"></td>
         <td class="name"><button class="link" onclick={() => onopen(listing.parentPrefix)}>⬑ ..</button></td>
         <td></td><td class="col-mod"></td><td class="col-type"></td><td class="col-tier"></td>
       </tr>
     {/if}
-    {#each listing.folders as f (f)}
+    {#each listing.shownFolders as f (f)}
       {@const it: Item = { kind: "folder", key: f }}
       <tr class="row folder" class:selected={selection.folders.has(f)} class:cut={cutKeys.has(f)} data-key={f}
         data-drop-prefix={f} class:drop-over={dropOver === f} onpointerdown={(e) => onrow.press(e, it)}
@@ -90,7 +101,7 @@
         <td class="col-tier"></td>
       </tr>
     {/each}
-    {#each listing.blobs as b (b.name + (b.deleted ? "#deleted" : ""))}
+    {#each listing.shownBlobs as b (b.name + (b.deleted ? "#deleted" : ""))}
       {@const it: Item = { kind: "file", key: b.name, blob: b }}
       <tr class="row" class:selected={selection.files.has(b.name)} class:deleted={b.deleted} class:cut={!b.deleted && cutKeys.has(b.name)}
         data-key={b.name} onpointerdown={(e) => onrow.press(e, it)}
@@ -100,7 +111,7 @@
             disabled={listing.showDeleted && !b.deleted}
             onchange={() => selection.check(it)} />
         </td>
-        <td class="name" title={b.name}>{b.isDirectory ? "📁" : "📄"} <span class="fname">{leaf(b.name)}</span></td>
+        <td class="name" title={b.name}>{b.isDirectory ? "📁" : "📄"} <span class="fname">{leaf(b.name)}</span>{#if listing.results}<span class="where">{parentOf(b.name)}</span>{/if}</td>
         <td class="num">{b.isDirectory ? "" : formatSize(b.size)}</td>
         <td class="col-mod">
           {#if b.deleted}
@@ -114,7 +125,7 @@
       </tr>
     {/each}
     {#if showEmpty}
-      <tr><td colspan="6" class="muted empty">This folder is empty. Drop files here to upload.</td></tr>
+      <tr><td colspan="6" class="muted empty">{emptyText}</td></tr>
     {/if}
   </tbody>
 </table>
@@ -126,6 +137,27 @@
     padding: 2px 4px;
     color: var(--accent);
     text-align: left;
+  }
+  .sort {
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font-weight: inherit;
+  }
+  .sort:hover {
+    color: var(--text);
+  }
+  .arrow {
+    display: inline-block;
+    width: 1.2em;
+    text-align: center;
+    font-size: 0.7rem;
+  }
+  .where {
+    margin-left: 8px;
+    color: var(--muted);
+    font-size: 0.8rem;
   }
   .row.deleted .fname {
     text-decoration: line-through;

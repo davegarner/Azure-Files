@@ -1,4 +1,4 @@
-//! The transfer queue: runs uploads and downloads at most `MAX_CONCURRENT` at
+//! The transfer queue: runs uploads, downloads and copies between accounts at most `MAX_CONCURRENT` at
 //! a time, and pushes progress to the UI as `transfer-update` events.
 
 use std::{
@@ -13,8 +13,13 @@ use std::{
 
 use azure_blob_core::{
     accounts::AccountService,
+    ops::PasteMode,
     storage::{CancelToken, ProgressFn, TransferError},
-    transfers::{download_blob, plan::TransferItem},
+    transfers::{
+        between::{copy_between, Side},
+        download_blob,
+        plan::TransferItem,
+    },
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -31,6 +36,9 @@ pub const EVENT: &str = "transfer-update";
 pub enum Kind {
     Upload,
     Download,
+    /// From another account ([`TransferInfo::source`]); passes through a
+    /// temporary file.
+    Copy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -43,6 +51,17 @@ pub enum Status {
     Cancelled,
 }
 
+/// Where a copy between accounts comes from.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopySource {
+    pub account_id: String,
+    pub container: String,
+    pub blob_name: String,
+    /// A move: delete the original once its copy is good.
+    pub remove: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferInfo {
@@ -51,7 +70,10 @@ pub struct TransferInfo {
     account_id: String,
     container: String,
     blob_name: String,
+    /// Empty for copies.
     local_path: String,
+    /// Set for copies.
+    source: Option<CopySource>,
     total: u64,
     done: u64,
     status: Status,
@@ -101,6 +123,27 @@ impl TransferManager {
         announce_and_spawn(app, info)
     }
 
+    /// Queue a copy (or move) from another account; returns its id.
+    pub fn enqueue_copy(
+        &self,
+        app: &AppHandle,
+        source: CopySource,
+        account_id: &str,
+        container: &str,
+        blob_name: String,
+        size: u64,
+    ) -> u64 {
+        let item = TransferItem { blob_name, local_path: String::new(), size, exists: false };
+        let info = {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            let id = self.insert_job(&mut jobs, Kind::Copy, account_id, container, &item, None).id;
+            let info = &mut jobs.get_mut(&id).expect("just inserted").info;
+            info.source = Some(source);
+            info.clone()
+        };
+        announce_and_spawn(app, info)
+    }
+
     /// Queue an upload of a local file (used to save an opened file back).
     pub fn queue_upload(&self, app: &AppHandle, blob: &BlobRef, local_path: &str, size: u64) {
         let item = TransferItem { blob_name: blob.blob_name.clone(), local_path: local_path.to_string(), size, exists: true };
@@ -146,6 +189,7 @@ impl TransferManager {
             container: container.to_string(),
             blob_name: item.blob_name.clone(),
             local_path: item.local_path.clone(),
+            source: None,
             total: item.size,
             done: 0,
             status: Status::Queued,
@@ -243,6 +287,19 @@ fn spawn_job(app: AppHandle, id: u64) {
     });
 }
 
+/// Where files on their way between accounts are kept meanwhile.
+fn copies_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_cache_dir().map(|d| d.join("Copies")).map_err(|e| e.to_string())
+}
+
+/// Delete what a crash or quit during a copy left behind. Call before
+/// anything is queued.
+pub fn clear_unfinished_copies(app: &AppHandle) {
+    if let Ok(dir) = copies_dir(app) {
+        let _ = std::fs::remove_dir_all(dir); // usually there is none
+    }
+}
+
 /// Why a job ended without completing.
 enum Stopped {
     Cancelled,
@@ -289,12 +346,26 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
         })
     };
 
-    let result: Result<u64, Stopped> = async {
+    // Bytes moved, and anything the user should know although it worked.
+    let result: Result<(u64, Option<String>), Stopped> = async {
         let client = accounts.client(&info.account_id).await.map_err(|e| Stopped::Failed(e.to_string()))?;
         let local = PathBuf::from(&info.local_path);
         let r = match info.kind {
-            Kind::Upload => client.upload_file(&info.container, &info.blob_name, &local, progress, &cancel).await,
-            Kind::Download => download_blob(&*client, &info.container, &info.blob_name, &local, progress, &cancel).await,
+            Kind::Upload => client.upload_file(&info.container, &info.blob_name, &local, progress, &cancel).await.map(|n| (n, None)),
+            Kind::Download => {
+                download_blob(&*client, &info.container, &info.blob_name, &local, progress, &cancel).await.map(|n| (n, None))
+            }
+            Kind::Copy => {
+                let source = info.source.as_ref().ok_or_else(|| Stopped::Failed("copy without a source".into()))?;
+                let from = accounts.client(&source.account_id).await.map_err(|e| Stopped::Failed(e.to_string()))?;
+                let src = Side { storage: &*from, container: &source.container };
+                let dest = Side { storage: &*client, container: &info.container };
+                let mode = if source.remove { PasteMode::Move } else { PasteMode::Copy };
+                let temp = copies_dir(&app).map_err(Stopped::Failed)?;
+                copy_between(src, &source.blob_name, dest, &info.blob_name, mode, &temp, progress, &cancel)
+                    .await
+                    .map(|c| (c.bytes, c.kept_original))
+            }
         };
         r.map_err(|e| match e {
             TransferError::Cancelled => Stopped::Cancelled,
@@ -307,11 +378,11 @@ async fn run_job(app: AppHandle, id: u64, run: u64, _permit: OwnedSemaphorePermi
     let final_done = done.load(Ordering::Relaxed);
     let open_error = if result.is_ok() { finish_file(&app, id, &info).await } else { None };
     mgr.update(&app, id, |i| match result {
-        Ok(bytes) => {
+        Ok((bytes, note)) => {
             i.status = Status::Completed;
             i.done = bytes;
             i.total = i.total.max(bytes);
-            i.error = open_error;
+            i.error = open_error.or(note);
         }
         Err(Stopped::Cancelled) => {
             i.status = Status::Cancelled;
@@ -359,6 +430,7 @@ async fn finish_file(app: &AppHandle, id: u64, info: &TransferInfo) -> Option<St
             }
             None
         }
+        Kind::Copy => None,
     }
 }
 

@@ -98,6 +98,11 @@
   function leaf(name: string) {
     return name.slice(name.lastIndexOf("/") + 1) || name;
   }
+  function route(t: TransferInfo) {
+    const remote = `${t.container}/${t.blobName}`;
+    if (t.source) return `${t.source.container}/${t.source.blobName} → ${remote}`;
+    return t.kind === "upload" ? `${t.localPath} → ${remote}` : `${remote} → ${t.localPath}`;
+  }
   function pct(t: TransferInfo) {
     return t.total > 0 ? Math.min(100, (t.done / t.total) * 100) : t.status === "completed" ? 100 : 0;
   }
@@ -116,10 +121,10 @@
       <ul>
         {#each list as t (t.id)}
           <li class={t.status}>
-            <span class="dir" title={t.kind}>{t.kind === "upload" ? "↑" : "↓"}</span>
+            <span class="dir" title={t.source?.remove ? "move" : t.kind}>{t.kind === "upload" ? "↑" : t.kind === "download" ? "↓" : "⇄"}</span>
             <div class="main">
               <div class="line">
-                <span class="name" title={t.kind === "upload" ? `${t.localPath} → ${t.container}/${t.blobName}` : `${t.container}/${t.blobName} → ${t.localPath}`}>{leaf(t.blobName)}</span>
+                <span class="name" title={route(t)}>{leaf(t.blobName)}</span>
                 <span class="meta">
                   {#if t.status === "running"}
                     {fmt(t.done)} / {fmt(t.total)} · {fmt(samples.get(t.id)?.bps ?? 0)}/s

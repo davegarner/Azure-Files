@@ -13,8 +13,8 @@ function runIfEnabled(cmd: Command | undefined) {
   if (cmd?.enabled) cmd.run();
 }
 
-/** Shortcuts of the active pane. `reveal` scrolls a row into view. */
-export function handleKey(e: KeyboardEvent, b: Browser, reveal: (key: string) => void) {
+/** Shortcuts of the active pane. `reveal` scrolls a row into view; `find` goes to the filter box. */
+export function handleKey(e: KeyboardEvent, b: Browser, reveal: (key: string) => void, find: () => void) {
   // Escape cancels a drag; modifier changes update what it would do.
   if (b.rowDrag.active) {
     if (e.key === "Escape") endDrag();
@@ -26,6 +26,11 @@ export function handleKey(e: KeyboardEvent, b: Browser, reveal: (key: string) =>
   // Leave keys alone while a dialog is open or a text field has focus.
   if (document.querySelector(".backdrop")) return;
   const t = e.target as HTMLElement;
+  if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    find();
+    return;
+  }
   if (isTextField(t)) return;
 
   const { copy, open, selection } = b;

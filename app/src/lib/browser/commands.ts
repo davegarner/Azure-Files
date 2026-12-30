@@ -35,12 +35,15 @@ function deletedCommands({ status, selection, edit }: Browser): Commands {
   };
 }
 
-function liveCommands({ status, selection, edit, copy, transfer, open }: Browser): Commands {
+function liveCommands({ status, listing, selection, edit, copy, transfer, open }: Browser): Commands {
   const { busy, working } = status;
   const { count, canCopy, single, isOneFile } = selection;
   const clip = clipboard.clip;
   const clipCount = clip ? clip.blobs.length + clip.folders.length : 0;
   const nothing = count === 0 ? "Select files or folders first" : "";
+  // Search results come from many folders, so nothing can be put "here".
+  const inFolder = !listing.results;
+  const searching = inFolder ? "" : "Close the search first";
   const notSingle = single ? "" : "Select one file or folder";
   const toPane = (mode: PasteMode): Command => ({
     enabled: canCopy && !busy,
@@ -48,9 +51,9 @@ function liveCommands({ status, selection, edit, copy, transfer, open }: Browser
     reason: nothing,
   });
   return {
-    newFolder: { enabled: !busy, run: () => (edit.prompt = "newFolder") },
-    upload: { enabled: !busy, run: transfer.pickFiles },
-    uploadFolder: { enabled: !busy, run: transfer.pickFolder },
+    newFolder: { enabled: !busy && inFolder, run: () => (edit.prompt = "newFolder"), reason: searching },
+    upload: { enabled: !busy && inFolder, run: transfer.pickFiles, reason: searching },
+    uploadFolder: { enabled: !busy && inFolder, run: transfer.pickFolder, reason: searching },
     download: { enabled: !busy && count > 0, run: transfer.downloadSelected, label: counted("Download", count), reason: nothing },
     cut: { enabled: canCopy, run: () => copy.toClipboard("move"), reason: nothing },
     copy: { enabled: canCopy, run: () => copy.toClipboard("copy"), reason: nothing },
@@ -60,7 +63,7 @@ function liveCommands({ status, selection, edit, copy, transfer, open }: Browser
       label: counted(clip?.mode === "move" ? "Move Here" : "Paste", clipCount),
       reason: copy.blockedReason,
     },
-    duplicate: { enabled: canCopy && !busy, run: copy.duplicate, reason: nothing },
+    duplicate: { enabled: canCopy && !busy && inFolder, run: copy.duplicate, reason: searching || nothing },
     ...(isMac ? { view: { enabled: isOneFile, run: open.quickLook, reason: isOneFile ? "" : "Select one file" } } : {}),
     open: { enabled: selection.canOpen, run: open.selected, reason: nothing },
     rename: { enabled: !busy && single !== null, run: () => (edit.prompt = "rename"), reason: notSingle },

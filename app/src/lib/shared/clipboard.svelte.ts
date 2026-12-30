@@ -7,6 +7,8 @@ export interface Clip {
   container: string;
   /** Full blob names. */
   blobs: string[];
+  /** Sizes of `blobs`, in the same order. */
+  sizes: number[];
   /** Full folder prefixes ending in "/". */
   folders: string[];
 }

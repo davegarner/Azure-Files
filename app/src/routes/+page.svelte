@@ -11,7 +11,9 @@
   import TransferPanel from "$lib/transfers/TransferPanel.svelte";
   import SettingsDialog from "$lib/settings/SettingsDialog.svelte";
   import SaveBackDialog from "$lib/transfers/SaveBackDialog.svelte";
+  import PreviewPanel from "$lib/preview/PreviewPanel.svelte";
   import { drag, getPane } from "$lib/shared/panes.svelte";
+  import { forgetAccount } from "$lib/shared/places.svelte";
   import { emptyPane, LAYOUTS, loadWorkspace, saveWorkspace, type Layout, type PaneState } from "$lib/workspace/layout";
 
   const saved0 = loadWorkspace();
@@ -22,6 +24,13 @@
   $effect(() => {
     saveWorkspace({ layout, active, panes });
   });
+
+  const PREVIEW_KEY = "preview.v1";
+  let showPreview = $state(localStorage.getItem(PREVIEW_KEY) === "on");
+  function setPreview(on: boolean) {
+    showPreview = on;
+    localStorage.setItem(PREVIEW_KEY, on ? "on" : "off");
+  }
 
   let accounts = $state<Account[]>([]);
   let accountsLoaded = $state(false);
@@ -88,6 +97,7 @@
       return toError(e).message;
     }
     accounts = accounts.filter((a) => a.id !== id);
+    forgetAccount(id);
     panes = panes.map((p) => (p.accountId === id ? emptyPane() : p));
   }
 
@@ -128,6 +138,8 @@
             aria-pressed={layout === l.n} onclick={() => setLayout(l.n)}>{l.icon}</button>
         {/each}
       </div>
+      <button class="secondary" class:on={showPreview} aria-pressed={showPreview} title="Show the selected file beside the panes"
+        onclick={() => setPreview(!showPreview)}>Preview</button>
     {/if}
     <button class="secondary" onclick={() => (showAdd = true)}>Add account</button>
     <button class="gear" title="Settings" aria-label="Settings" onclick={() => (showSettings = true)}>⚙︎</button>
@@ -145,24 +157,29 @@
         <button onclick={() => (showAdd = true)}>Add account</button>
       </div>
     {:else if accountsLoaded}
-      <div class="panes n{layout}">
-        {#each panes.slice(0, layout) as p, i (i)}
-          <Pane
-            bind:this={paneRefs[i]}
-            paneKey={`p${i}`}
-            order={i}
-            {accounts}
-            active={i === active}
-            showClose={layout > 1}
-            accountId={p.accountId}
-            container={p.container}
-            prefix={p.prefix}
-            onchange={(c) => updatePane(i, c)}
-            onactivate={() => (active = i)}
-            onremoveaccount={removeAccount}
-            onclose={() => closePane(i)}
-          />
-        {/each}
+      <div class="work">
+        <div class="panes n{layout}">
+          {#each panes.slice(0, layout) as p, i (i)}
+            <Pane
+              bind:this={paneRefs[i]}
+              paneKey={`p${i}`}
+              order={i}
+              {accounts}
+              active={i === active}
+              showClose={layout > 1}
+              accountId={p.accountId}
+              container={p.container}
+              prefix={p.prefix}
+              onchange={(c) => updatePane(i, c)}
+              onactivate={() => (active = i)}
+              onremoveaccount={removeAccount}
+              onclose={() => closePane(i)}
+            />
+          {/each}
+        </div>
+        {#if showPreview}
+          <PreviewPanel target={paneRefs[active]?.previewTarget() ?? null} onclose={() => setPreview(false)} />
+        {/if}
       </div>
     {/if}
   </main>
@@ -328,8 +345,19 @@
     display: flex;
     flex-direction: column;
   }
+  button.on {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .work {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 8px;
+  }
   .panes {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     display: grid;
     gap: 8px;

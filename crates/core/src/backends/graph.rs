@@ -631,6 +631,10 @@ impl Storage for GraphClient {
         Ok(page)
     }
 
+    fn ignores_case(&self) -> bool {
+        true
+    }
+
     async fn exists(&self, container: &str, name: &str) -> Result<bool> {
         let drive = self.drive_id(container).await?;
         match self.call(Method::GET, &format!("{}?$select=id", self.item_url(&drive, name, "")), None).await {

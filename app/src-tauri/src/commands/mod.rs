@@ -3,6 +3,7 @@
 //! [`CommandError`](crate::error::CommandError). No logic of their own.
 
 pub mod accounts;
+pub mod between;
 pub mod browse;
 pub mod files;
 pub mod items;

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Account,
+  BetweenItem,
   BlobEntry,
   BlobProperties,
   BulkActionKind,
@@ -17,6 +18,7 @@ import type {
   PasteMode,
   RenameItem,
   SaveBackResult,
+  SearchPage,
   Settings,
   TransferInfo,
   TransferItem,
@@ -58,6 +60,12 @@ export const api = {
     invoke<ListPage>("list_folder", { accountId, container, prefix, marker, includeDeleted }),
   folderStats: (accountId: string, container: string, prefix: string) =>
     invoke<FolderStats>("folder_stats", { accountId, container, prefix }),
+  /** One step of a search under `prefix`; go on with `nextMarker` until it is null. */
+  searchPage: (accountId: string, container: string, prefix: string, query: string, marker: string | null) =>
+    invoke<SearchPage>("search_page", { accountId, container, prefix, query, marker }),
+  /** The first `maxBytes` of a file. */
+  readBlobStart: (accountId: string, container: string, name: string, maxBytes: number) =>
+    invoke<ArrayBuffer>("read_blob_start", { accountId, container, name, maxBytes }),
   getDeletePolicy: (accountId: string) => invoke<DeletePolicy>("get_delete_policy", { accountId }),
   bulkAction: (accountId: string, container: string, action: BulkActionKind, blobs: string[], folders: string[]) =>
     invoke<BulkResult>("bulk_action", { accountId, container, action, blobs, folders }),
@@ -82,6 +90,39 @@ export const api = {
     folders: string[],
     mode: PasteMode,
   ) => invoke<BulkResult>("run_paste", { accountId, srcContainer, destContainer, items, folders, mode }),
+  /** Plan copying items of one account into `destPrefix` of another. */
+  planBetweenAccounts: (
+    src: { accountId: string; container: string; blobs: string[]; sizes: number[]; folders: string[] },
+    destAccountId: string,
+    destContainer: string,
+    destPrefix: string,
+  ) =>
+    invoke<BetweenItem[]>("plan_between_accounts", {
+      srcAccountId: src.accountId,
+      srcContainer: src.container,
+      blobNames: src.blobs,
+      blobSizes: src.sizes,
+      folders: src.folders,
+      destAccountId,
+      destContainer,
+      destPrefix,
+    }),
+  /** Queue planned copies; they show in the transfer panel. */
+  startBetweenAccounts: (
+    src: { accountId: string; container: string },
+    destAccountId: string,
+    destContainer: string,
+    items: BetweenItem[],
+    mode: PasteMode,
+  ) =>
+    invoke<number[]>("start_between_accounts", {
+      srcAccountId: src.accountId,
+      srcContainer: src.container,
+      destAccountId,
+      destContainer,
+      items,
+      mode,
+    }),
   createFolder: (accountId: string, container: string, parent: string, name: string) =>
     invoke<string>("create_folder", { accountId, container, parent, name }),
   createContainer: (accountId: string, name: string) => invoke<void>("create_container", { accountId, name }),

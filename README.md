@@ -45,6 +45,7 @@ storage the way you would in Finder or Explorer. It works with:
 - Move Azure files between the Hot, Cool, Cold and Archive tiers
 - Restore deleted files where Azure soft delete is turned on
 - See folder sizes, file counts and file properties
+- Get new versions from inside the app
 
 ## Install
 
@@ -66,14 +67,24 @@ storage the way you would in Finder or Explorer. It works with:
 ### Windows (64-bit)
 
 The newest Windows version is 0.1.7. Search, sorting, previews, favourites, copying
-between accounts, share links, access tiers, earlier versions and resuming transfers
-came later, so for now they are only in the macOS version.
+between accounts, share links, access tiers, earlier versions, resuming transfers
+and updates from inside the app came later, so for now they are only in the macOS version.
 
 1. Download the file ending in `x64-setup.exe` from
    [v0.1.7](https://github.com/davegarner/Azure-Files/releases/tag/v0.1.7)
    and run it. An `.msi` is there too if you prefer one.
 2. The installer is not code-signed, so SmartScreen may warn you. Choose
    **More info**, then **Run anyway**.
+
+### Updates
+
+From version 0.5.0 the app tells you when there is a new version: an **Update** button
+appears at the top of the window. Click it to see what is new, then **Update and
+restart**. Nothing is installed until you do. Older versions can't update themselves,
+so install 0.5.0 or later by hand once.
+
+The app looks for updates on GitHub when it starts, and once a day while it runs. To
+stop that, or to check now, open **Settings** (the gear button).
 
 ### Check your download
 
@@ -290,6 +301,11 @@ system tray. To stop it, choose **Quit** from that icon's menu.
   until you clear it. You can change the folder or clear it under **Settings**
   (the gear button).
 
+The app contacts the storage services you add, their sign-in pages and, to look for
+updates, GitHub. The update check sends nothing about you, your accounts or your files,
+though GitHub sees your IP address as any website does. You can turn it off in
+**Settings**.
+
 ## Known limits
 
 - Copying between accounts keeps a file's name and contents, but not its metadata,
@@ -301,7 +317,7 @@ system tray. To stop it, choose **Quit** from that icon's menu.
 - Drives and document libraries can't be created or deleted from the app.
 - OneDrive and SharePoint support has only been tested against a simulated service.
 - Amazon S3 support has only been tested against a local S3-compatible server.
-- There is no folder sync and no automatic update.
+- There is no folder sync.
 
 If you try one of the less-tested services, please
 [report how it went](https://github.com/davegarner/Azure-Files/issues).
@@ -318,6 +334,7 @@ If you try one of the less-tested services, please
 | Azure won't make a share link with your sign-in | Ask for a **Storage Blob Data** role, or **Storage Blob Delegator**, on the whole storage account |
 | S3 can't list buckets | Enter the bucket name when you add the account |
 | **Show deleted** shows no deleted files | Check that blob soft delete is turned on for the storage account |
+| An update fails to install | Move the app to **Applications** and try again, or install the new version by hand |
 | The app seems to be closed but is still running | Look for its icon in the menu bar or system tray |
 
 ## Build from source
@@ -352,6 +369,9 @@ rustup target add aarch64-apple-darwin
 npm run tauri build -- --target aarch64-apple-darwin \
   --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
 ```
+
+[RELEASING.md](docs/RELEASING.md) explains how releases and their updates are made.
+
 
 For a Mac build that also runs on Intel, add the `x86_64-apple-darwin` target as
 well and build with `--target universal-apple-darwin`. The `--config` option gives

@@ -30,3 +30,9 @@ pub async fn clear_cache(
     settings.clear_cache().await?;
     Ok(settings.view().await)
 }
+
+#[tauri::command]
+pub async fn set_check_updates(settings: State<'_, SettingsState>, on: bool) -> Result<SettingsView, CommandError> {
+    settings.set_check_updates(on)?;
+    Ok(settings.view().await)
+}

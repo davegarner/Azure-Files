@@ -64,17 +64,21 @@ error.rs        CommandError { code, message }; every core error converts to it
 commands/       the UI's API, one file per area; no logic of their own
 transfers.rs    the queue: concurrency, progress events, pause, cancel, retry
   saved.rs        unfinished transfers on disk (transfers.json)
+updates.rs      find, download and install a newer version of the app
 files/          blobs as files on this computer
   cache.rs        fetch a copy, or reuse a current one
   watch.rs        notice saves to opened copies
   save_back.rs    upload a saved copy, unless the blob changed meanwhile
   viewer.rs       default app, chosen app, Quick Look
   drag_out.rs     native drag to Finder / Explorer
-  settings.rs     cache location
+  settings.rs     cache location, whether to look for updates
 ```
 
 `commands` call the core, `files` and `transfers`. `cache` and `save_back`
 queue work in `transfers`, which uses only `viewer` and `watch`.
+
+Updates are signed; `tauri.conf.json` holds the public key and the address asked. How a
+release is made is in `docs/RELEASING.md`.
 
 The UI acts on `CommandError.code`. `sign_in_required` offers Sign in, so any
 error type that can carry an auth failure must convert to it (tested in

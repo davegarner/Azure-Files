@@ -9,6 +9,7 @@ app/src-tauri/gen/schemas/
 *.env
 .env*
 conn*.txt
+*.key
 
 # macOS Finder
 .DS_Store

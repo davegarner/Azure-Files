@@ -231,4 +231,13 @@ export interface Settings {
   customCacheDir: string | null;
   defaultCacheDir: string;
   cacheBytes: number;
+  /** Look for a newer version of the app by itself. */
+  checkUpdates: boolean;
+}
+
+/** A newer version of the app. */
+export interface UpdateInfo {
+  version: string;
+  /** Plain text. */
+  notes: string | null;
 }

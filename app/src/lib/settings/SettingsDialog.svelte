@@ -1,11 +1,11 @@
 <script lang="ts">
-  // App settings: where opened files are cached.
+  // App settings: where opened files are cached, and updates of the app.
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { api, toError, type Settings } from "$lib/api";
+  import { api, toError, type Settings, type UpdateInfo } from "$lib/api";
   import { formatSize } from "$lib/shared/format";
 
-  let { onclose }: { onclose: () => void } = $props();
+  let { onclose, onupdate }: { onclose: () => void; onupdate: (u: UpdateInfo) => void } = $props();
 
   let settings = $state<Settings | null>(null);
   let error = $state("");
@@ -36,6 +36,21 @@
     });
     if (!dir || Array.isArray(dir)) return;
     await act(() => api.setCacheDir(dir), "Cache folder changed. Files cached in the old location were left there.");
+  }
+
+  async function checkNow() {
+    busy = true;
+    error = "";
+    notice = "";
+    try {
+      const found = await api.checkForUpdate(false);
+      if (found) onupdate(found);
+      else notice = "You have the newest version for this computer.";
+    } catch (e) {
+      error = toError(e).message;
+    } finally {
+      busy = false;
+    }
   }
 
   onMount(() => {
@@ -79,6 +94,24 @@
       {:else if !error}
         <p class="hint">Loading…</p>
       {/if}
+    </section>
+
+    <section>
+      <h3>Updates</h3>
+      {#if settings}
+        <label class="check">
+          <input type="checkbox" checked={settings.checkUpdates} disabled={busy}
+            onchange={(e) => {
+              const on = e.currentTarget.checked;
+              act(() => api.setCheckUpdates(on), on ? "The app will check for updates." : "The app won't check for updates by itself.");
+            }} />
+          Check for updates automatically
+        </label>
+        <p class="hint">Looks on GitHub when the app starts, and once a day while it runs. Nothing is installed until you say so.</p>
+      {/if}
+      <div class="row">
+        <button class="secondary" onclick={checkNow} disabled={busy}>Check now</button>
+      </div>
     </section>
 
     {#if notice}<p class="hint">{notice}</p>{/if}
@@ -140,6 +173,11 @@
     user-select: text;
   }
   .row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .check {
     display: flex;
     gap: 8px;
     align-items: center;

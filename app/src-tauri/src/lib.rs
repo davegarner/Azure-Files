@@ -8,6 +8,7 @@ mod commands;
 mod error;
 mod files;
 mod transfers;
+mod updates;
 
 use std::sync::Arc;
 
@@ -33,11 +34,15 @@ fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The updater would otherwise make its own TLS provider (ring) the default
+    // for every connection of the app, including those to storage.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tauri::Builder::default()
         // Must be registered first: a second launch exits and focuses this instance.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             azure_blob_core::secrets::init_platform_store()?;
             let accounts_file = app.path().app_config_dir()?.join("accounts.json");
@@ -53,6 +58,7 @@ pub fn run() {
                 app.path().app_cache_dir()?.join("Open Files"),
             ));
             app.manage(watch::OpenedFiles::default());
+            app.manage(updates::FoundUpdate::default());
             watch::start_watcher(app.handle().clone());
 
             let open = MenuItem::with_id(app, "open", "Open Azure Blob Client", true, None::<&str>)?;
@@ -144,6 +150,9 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::set_cache_dir,
             commands::settings::clear_cache,
+            commands::settings::set_check_updates,
+            commands::updates::check_for_update,
+            commands::updates::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

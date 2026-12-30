@@ -9,3 +9,4 @@ pub mod files;
 pub mod items;
 pub mod settings;
 pub mod transfers;
+pub mod updates;

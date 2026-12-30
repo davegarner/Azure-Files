@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Azure Blob Client",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "com.azureblobclient.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -34,5 +34,14 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERBNTNCODA1NzM2MTk4RjAKUldUd21HRnpCYmhUMnNTTnRnRDFjK2pITzE1c1hkOVhaV3lBV2pVWEhYQUx1QjkvYXZtVVUvenQK",
+      "endpoints": [
+        "https://github.com/davegarner/Azure-Files/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
   }
 }

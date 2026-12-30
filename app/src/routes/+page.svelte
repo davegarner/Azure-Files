@@ -4,12 +4,13 @@
   import { onMount } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import { BUILD_LABEL } from "$lib/build";
-  import { api, toError, type Account, type ChangedFile } from "$lib/api";
+  import { api, toError, type Account, type ChangedFile, type UpdateInfo } from "$lib/api";
   import AddAccountDialog from "$lib/accounts/AddAccountDialog.svelte";
   import Pane from "$lib/workspace/Pane.svelte";
   import CommandBar from "$lib/workspace/CommandBar.svelte";
   import TransferPanel from "$lib/transfers/TransferPanel.svelte";
   import SettingsDialog from "$lib/settings/SettingsDialog.svelte";
+  import UpdateDialog from "$lib/settings/UpdateDialog.svelte";
   import SaveBackDialog from "$lib/transfers/SaveBackDialog.svelte";
   import PreviewPanel from "$lib/preview/PreviewPanel.svelte";
   import { drag, getPane } from "$lib/shared/panes.svelte";
@@ -64,6 +65,25 @@
     } finally {
       accountsLoaded = true;
     }
+  });
+
+  // A newer version of the app: a button in the toolbar, never a pop-up.
+  let update = $state<UpdateInfo | null>(null);
+  let showUpdate = $state(false);
+
+  onMount(() => {
+    const DAY = 24 * 60 * 60 * 1000;
+    let last = 0;
+    async function check() {
+      if (Date.now() - last < DAY || showUpdate) return;
+      last = Date.now();
+      // Offline, or GitHub is down: the next check will do.
+      update = (await api.checkForUpdate(true).catch(() => null)) ?? update;
+    }
+    check();
+    // The app can run for weeks, and timers stop while the computer sleeps.
+    const timer = setInterval(check, 60 * 60 * 1000);
+    return () => clearInterval(timer);
   });
 
   function updatePane(i: number, change: Partial<PaneState>) {
@@ -141,6 +161,7 @@
       <button class="secondary" class:on={showPreview} aria-pressed={showPreview} title="Show the selected file beside the panes"
         onclick={() => setPreview(!showPreview)}>Preview</button>
     {/if}
+    {#if update}<button onclick={() => (showUpdate = true)}>Update to {update.version}</button>{/if}
     <button class="secondary" onclick={() => (showAdd = true)}>Add account</button>
     <button class="gear" title="Settings" aria-label="Settings" onclick={() => (showSettings = true)}>⚙︎</button>
   </header>
@@ -199,7 +220,16 @@
 {/if}
 
 {#if showSettings}
-  <SettingsDialog onclose={() => (showSettings = false)} />
+  <SettingsDialog onclose={() => (showSettings = false)}
+    onupdate={(u) => {
+      update = u;
+      showSettings = false;
+      showUpdate = true;
+    }} />
+{/if}
+
+{#if showUpdate && update}
+  <UpdateDialog {update} onclose={() => (showUpdate = false)} />
 {/if}
 
 {#if savedFiles.length > 0}

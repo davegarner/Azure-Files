@@ -26,6 +26,7 @@ import type {
   TransferInfo,
   TransferItem,
   TransferKind,
+  UpdateInfo,
 } from "./types";
 
 export type * from "./types";
@@ -176,6 +177,13 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   setCacheDir: (dir: string | null) => invoke<Settings>("set_cache_dir", { dir }),
   clearCache: () => invoke<Settings>("clear_cache"),
+  setCheckUpdates: (on: boolean) => invoke<Settings>("set_check_updates", { on }),
+  /** The newer version, or null. `automatic`: respects the user's setting. */
+  checkForUpdate: (automatic: boolean) => invoke<UpdateInfo | null>("check_for_update", { automatic }),
+  /** Downloads and installs what `checkForUpdate` found; the app restarts. */
+  installUpdate: () => invoke<void>("install_update"),
+  onUpdateProgress: (cb: (p: { done: number; total: number | null }) => void): Promise<UnlistenFn> =>
+    listen<{ done: number; total: number | null }>("update-progress", (e) => cb(e.payload)),
 
   planUpload: (accountId: string, container: string, prefix: string, paths: string[]) =>
     invoke<TransferItem[]>("plan_upload", { accountId, container, prefix, paths }),

@@ -74,7 +74,7 @@ storage the way you would in Finder or Explorer. It works with:
 - Add as many accounts as you like, and keep their keys in the macOS Keychain or
   Windows Credential Manager
 - Sign in with Microsoft Entra ID, or use a connection string or access key
-- Install new versions from inside the app
+- Install new versions from inside the app (macOS only for now)
 
 ### What works with which storage
 
@@ -89,8 +89,6 @@ Everything not in this table works with all of them.
 | Edit tags | Yes, without hierarchical namespace | Yes | No |
 | Access tiers | Yes | No | No |
 | Create and delete containers | Yes | Yes | No |
-
-The Windows version is older and [lacks some of these](#windows-64-bit).
 
 ## Install
 
@@ -111,19 +109,16 @@ The Windows version is older and [lacks some of these](#windows-64-bit).
 
 ### Windows (64-bit)
 
-The newest Windows version is 0.1.7. Search, sorting, previews, favourites, copying
-between accounts, share links, access tiers, earlier versions, resuming transfers,
-updates from inside the app, comparing folders, speed limits, notifications, renaming many
-files, editing file details, the storage breakdown and the grid with thumbnails came later,
-so for now they are only in the macOS version.
-
 1. Download the file ending in `x64-setup.exe` from
-   [v0.1.7](https://github.com/davegarner/Azure-Files/releases/tag/v0.1.7)
+   [v0.8.0](https://github.com/davegarner/Azure-Files/releases/tag/v0.8.0)
    and run it. An `.msi` is there too if you prefer one.
 2. The installer is not code-signed, so SmartScreen may warn you. Choose
    **More info**, then **Run anyway**.
 
 ### Updates
+
+On Windows, updating from inside the app is not available yet: download and run the new
+installer. The rest of this section is about macOS.
 
 From version 0.5.0 the app tells you when there is a new version: an **Update** button
 appears at the top of the window. Click it to see what is new, then **Update and

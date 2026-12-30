@@ -65,8 +65,12 @@ storage the way you would in Finder or Explorer. It works with:
 
 ### Windows (64-bit)
 
-1. Download the file ending in `x64-setup.exe` from the
-   [latest release](https://github.com/davegarner/Azure-Files/releases/latest)
+The newest Windows version is 0.1.7. Search, sorting, previews, favourites, copying
+between accounts, share links, access tiers, earlier versions and resuming transfers
+came later, so for now they are only in the macOS version.
+
+1. Download the file ending in `x64-setup.exe` from
+   [v0.1.7](https://github.com/davegarner/Azure-Files/releases/tag/v0.1.7)
    and run it. An `.msi` is there too if you prefer one.
 2. The installer is not code-signed, so SmartScreen may warn you. Choose
    **More info**, then **Run anyway**.

@@ -5,6 +5,7 @@
   import { api, toError, type Comparison, type Difference, type DifferenceKind } from "$lib/api";
   import Dialog from "$lib/shared/Dialog.svelte";
   import { formatSize, plural } from "$lib/shared/format";
+  import { isLocal } from "$lib/shared/local";
   import { contentChanged, type PaneLocation } from "$lib/shared/panes.svelte";
   import DifferenceList from "./DifferenceList.svelte";
 
@@ -40,6 +41,8 @@
   );
   const bytes = $derived([...ticked].reduce((sum, d) => sum + (d.source?.size ?? 0), 0));
   const replaced = $derived([...ticked].filter((d) => d.dest).length);
+  /** Files can't be copied within this computer yet. */
+  const onlyLooking = $derived(isLocal(from.accountId) && isLocal(to.accountId));
   const place = (l: PaneLocation) => `${names[l.accountId] ? `${names[l.accountId]} › ` : ""}${l.container}/${l.prefix}`;
 
   async function compare() {
@@ -171,6 +174,8 @@
       <button class="secondary" onclick={onclose}>Close</button>
       {#if comparing}
         <button class="secondary" onclick={() => void api.stopCompare()}>Stop</button>
+      {:else if result && onlyLooking}
+        <button disabled title="Files can't be copied within this computer yet">Copy</button>
       {:else if result}
         <button onclick={copy} disabled={ticked.size === 0}>{ticked.size > 0 ? `Copy ${plural(ticked.size, "file")}` : "Copy"}</button>
       {:else}

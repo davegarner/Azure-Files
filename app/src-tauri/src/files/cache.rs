@@ -3,7 +3,10 @@
 
 use std::{path::Path, time::Duration};
 
-use azure_blob_core::{accounts::AccountService, transfers::plan::local_path_for};
+use azure_blob_core::{
+    accounts::{AccountService, LOCAL_ACCOUNT_ID},
+    transfers::plan::local_path_for,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
@@ -51,9 +54,12 @@ fn cache_path(app: &AppHandle, blob: &BlobRef) -> Result<String, CommandError> {
 
 /// Use the cached copy when current, otherwise download it first; then `show`
 /// it (when Some). Opened copies are watched; saving one offers to upload it
-/// back.
-pub fn fetch(app: &AppHandle, listed: &ListedBlob, show: Option<Show>) -> Result<OpenResult, CommandError> {
+/// back. A file of this computer is shown where it is.
+pub async fn fetch(app: &AppHandle, listed: &ListedBlob, show: Option<Show>) -> Result<OpenResult, CommandError> {
     let ListedBlob { blob, size, last_modified_ms } = listed;
+    if blob.account_id == LOCAL_ACCOUNT_ID {
+        return show_in_place(app, blob, show).await;
+    }
     let remote_ms = *last_modified_ms;
     let local = cache_path(app, blob)?;
     let mgr = app.state::<TransferManager>();
@@ -79,6 +85,20 @@ pub fn fetch(app: &AppHandle, listed: &ListedBlob, show: Option<Show>) -> Result
 
     mgr.join_or_queue_download(app, blob, &local, *size, follow_up);
     Ok(OpenResult { local_path: local, downloading: true, local_changes: false })
+}
+
+/// Nothing to download, and saving it needs no upload.
+async fn show_in_place(app: &AppHandle, blob: &BlobRef, show: Option<Show>) -> Result<OpenResult, CommandError> {
+    let disk = app.state::<AccountService>().client(&blob.account_id).await?;
+    let path = disk.local_path(&blob.container, &blob.blob_name)?.ok_or_else(|| CommandError::internal("not a file of this computer"))?;
+    if !path.is_file() {
+        return Err(CommandError::invalid(format!("{} doesn't exist any more", path.display())));
+    }
+    let local_path = path.into_os_string().into_string().map_err(|_| CommandError::invalid("this path is not valid text"))?;
+    if let Some(show) = show {
+        show.run(&local_path).map_err(|e| CommandError::internal(format!("Couldn't open {local_path}: {e}")))?;
+    }
+    Ok(OpenResult { local_path, downloading: false, local_changes: false })
 }
 
 #[cfg(test)]

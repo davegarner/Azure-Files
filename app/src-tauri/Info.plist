@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>To show the files on your Desktop and copy them to and from your storage accounts.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>To show the files in Documents and copy them to and from your storage accounts.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>To show the files in Downloads and copy them to and from your storage accounts.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>To show the files on this drive and copy them to and from your storage accounts.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>To show the files on this network drive and copy them to and from your storage accounts.</string>
+</dict>
+</plist>

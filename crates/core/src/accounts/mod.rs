@@ -8,6 +8,6 @@ pub mod service;
 pub mod store;
 
 pub use connect::AccountError;
-pub use model::{new_account_id, Account, AuthConfig, Provider};
+pub use model::{new_account_id, Account, AuthConfig, Provider, LOCAL_ACCOUNT_ID};
 pub use service::{AccountService, NewS3Account};
 pub use store::{AccountStore, AccountStoreError};

@@ -169,7 +169,7 @@ fn skipped(path: impl Into<String>, reason: impl Into<String>) -> Skipped {
 }
 
 /// Not worth syncing, or (an unfinished download) harmful to sync.
-fn ignored(name: &str, size: u64) -> bool {
+pub(crate) fn ignored(name: &str, size: u64) -> bool {
     JUNK.contains(&name) || is_partial(name) || (size == 0 && name == FOLDER_PLACEHOLDER)
 }
 

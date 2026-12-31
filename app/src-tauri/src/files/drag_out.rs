@@ -25,7 +25,7 @@ pub async fn start(app: AppHandle, window: Window, blobs: Vec<ListedBlob>) -> Re
     let mut paths = Vec::with_capacity(blobs.len());
     let mut downloading = 0;
     for b in &blobs {
-        let r = cache::fetch(&app, b, None)?;
+        let r = cache::fetch(&app, b, None).await?;
         if r.downloading {
             downloading += 1;
         } else {

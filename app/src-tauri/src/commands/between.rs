@@ -1,15 +1,16 @@
-//! Tauri commands that copy and move files between accounts.
+//! Tauri commands that copy and move files between accounts, and copy them
+//! between an account and this computer.
 
 use azure_blob_core::{
     accounts::AccountService,
     ops::PasteMode,
-    transfers::between::{self, BetweenItem, Side},
+    transfers::between::{self, BetweenItem, Route, Side},
 };
 use tauri::{AppHandle, State};
 
 use crate::{
     error::CommandError,
-    transfers::{CopySource, TransferManager},
+    transfers::{CopySource, Kind, TransferManager},
 };
 
 /// Plan copying items of one account into `dest_prefix` of another.
@@ -35,11 +36,12 @@ pub async fn plan_between_accounts(
     Ok(between::plan_between(src, files, &folders, dest, &dest_prefix).await?)
 }
 
-/// Queue planned copies as transfers. `async`: see `start_transfers`.
-#[tauri::command(async)]
+/// Queue planned copies as transfers: all of them, or none if one is refused.
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn start_between_accounts(
+pub async fn start_between_accounts(
     app: AppHandle,
+    accounts: State<'_, AccountService>,
     mgr: State<'_, TransferManager>,
     src_account_id: String,
     src_container: String,
@@ -47,10 +49,15 @@ pub fn start_between_accounts(
     dest_container: String,
     items: Vec<BetweenItem>,
     mode: PasteMode,
-) -> Vec<u64> {
-    items
-        .into_iter()
-        .map(|item| {
+) -> Result<Vec<u64>, CommandError> {
+    let (from, to) = (accounts.client(&src_account_id).await?, accounts.client(&dest_account_id).await?);
+    let src = Side { storage: &*from, container: &src_container };
+    let dest = Side { storage: &*to, container: &dest_container };
+    let routes = items.into_iter().map(|item| between::route(src, dest, item, mode)).collect::<Result<Vec<_>, _>>()?;
+    let queue = |route| match route {
+        Route::Upload(item) => mgr.enqueue(&app, Kind::Upload, &dest_account_id, &dest_container, &item),
+        Route::Download(item) => mgr.enqueue(&app, Kind::Download, &src_account_id, &src_container, &item),
+        Route::Through(item) => {
             let source = CopySource {
                 account_id: src_account_id.clone(),
                 container: src_container.clone(),
@@ -58,6 +65,7 @@ pub fn start_between_accounts(
                 remove: mode == PasteMode::Move,
             };
             mgr.enqueue_copy(&app, source, &dest_account_id, &dest_container, item.to, item.size)
-        })
-        .collect()
+        }
+    };
+    Ok(routes.into_iter().map(queue).collect())
 }

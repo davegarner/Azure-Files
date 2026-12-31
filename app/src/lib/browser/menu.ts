@@ -26,8 +26,8 @@ export function selectionMenu(b: Browser): MenuEntry[] {
     ...(c.view ? [entry(c.view, "Quick Look", "Space")] : []),
     ...(b.listing.results ? [{ text: "Show in Folder", enabled: b.selection.single !== null, action: b.showInFolder }] : []),
     SEP,
-    entry(c.download, `${c.download?.label}…`),
-    entry(c.rename, `${c.rename?.label}…`, KEYS.rename),
+    entry(c.download, `${c.download?.label ?? "Download"}…`),
+    entry(c.rename, `${c.rename?.label ?? "Rename"}…`, KEYS.rename),
     SEP,
     entry(c.cut, "Cut", "CmdOrCtrl+X"),
     entry(c.copy, "Copy", "CmdOrCtrl+C"),
@@ -42,7 +42,7 @@ export function selectionMenu(b: Browser): MenuEntry[] {
     entry(c.properties, "Properties", KEYS.props),
     ...(b.selection.single?.endsWith("/") ? [entry(c.usage, "Storage Breakdown…")] : []),
     SEP,
-    entry(c.delete, `${c.delete?.label}…`, KEYS.del),
+    entry(c.delete, `${c.delete?.label ?? "Delete"}…`, KEYS.del),
   ];
 }
 

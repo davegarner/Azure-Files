@@ -1,4 +1,5 @@
 import { api, type BlobEntry, type FolderStats } from "$lib/api";
+import { isLocal } from "$lib/shared/local";
 import type { PaneLocation } from "$lib/shared/panes.svelte";
 import { crumbsOf } from "$lib/shared/paths";
 import { folderStats } from "./folderStats";
@@ -71,6 +72,20 @@ export class Listing {
     this.#place = place;
     this.#status = status;
     this.#on = on;
+  }
+
+  /**
+   * Folder totals come by themselves. Not on this computer: walking through
+   * everything below Home is slow, and macOS would ask for access to each
+   * protected folder in it.
+   */
+  get countsFolders(): boolean {
+    return !isLocal(this.#place.accountId);
+  }
+
+  /** Count one folder that is not counted by itself. */
+  countFolder(prefix: string) {
+    if (!this.countsFolders && this.stats[prefix] === undefined) void this.#countFolders([prefix], this.#statsGen);
   }
 
   get parentPrefix(): string {
@@ -198,6 +213,10 @@ export class Listing {
 
   /** Count files/bytes for each folder, a few at a time; results from an older listing are dropped. */
   async #fetchStats(list: string[], gen: number) {
+    if (this.countsFolders) await this.#countFolders(list, gen);
+  }
+
+  async #countFolders(list: string[], gen: number) {
     const queue = [...list];
     const { accountId, container } = this.#place;
     const worker = async () => {

@@ -13,6 +13,7 @@
   import UpdateDialog from "$lib/settings/UpdateDialog.svelte";
   import SaveBackDialog from "$lib/transfers/SaveBackDialog.svelte";
   import PreviewPanel from "$lib/preview/PreviewPanel.svelte";
+  import { isLocal, LOCAL_ACCOUNT } from "$lib/shared/local";
   import { drag, getPane } from "$lib/shared/panes.svelte";
   import { forgetAccount } from "$lib/shared/places.svelte";
   import { forgetSyncs } from "$lib/shared/syncs.svelte";
@@ -36,6 +37,9 @@
 
   let accounts = $state<Account[]>([]);
   let accountsLoaded = $state(false);
+  const thisComputer = $derived(accounts.find((a) => isLocal(a.id)));
+  /** This computer is always there, but alone it is shown only when asked for. */
+  const started = $derived(accounts.some((a) => !isLocal(a.id)) || panes.slice(0, layout).some((p) => isLocal(p.accountId)));
   let loadError = $state("");
   let showAdd = $state(false);
   let showSettings = $state(false);
@@ -106,7 +110,7 @@
 
   function added(a: Account) {
     showAdd = false;
-    accounts = [...accounts, a];
+    accounts = [...accounts.filter((o) => !isLocal(o.id)), a, ...accounts.filter((o) => isLocal(o.id))];
     updatePane(active, { accountId: a.id, container: null, prefix: "" });
   }
 
@@ -153,7 +157,7 @@
     <span class="title">Azure Blob Client</span>
     {#if appVersion}<span class="version">v{appVersion} · {BUILD_LABEL}</span>{/if}
     <span class="spacer"></span>
-    {#if accounts.length > 0}
+    {#if accountsLoaded && started}
       <div class="layouts" role="group" aria-label="Layout">
         {#each LAYOUTS as l (l.n)}
           <button class="layout-btn" class:on={layout === l.n} title={l.title} aria-label={l.title}
@@ -167,17 +171,20 @@
     <button class="secondary" onclick={() => (showAdd = true)}>Add account</button>
     <button class="gear" title="Settings" aria-label="Settings" onclick={() => (showSettings = true)}>⚙︎</button>
   </header>
-  {#if accountsLoaded && accounts.length > 0}
+  {#if accountsLoaded && started}
     <CommandBar commands={paneRefs[active]?.commands() ?? {}} multiPane={layout > 1} />
   {/if}
 
   <main>
     {#if loadError}<p class="error">{loadError}</p>{/if}
-    {#if accountsLoaded && accounts.length === 0}
+    {#if accountsLoaded && !started}
       <div class="empty">
         <h1>Azure Blob Client</h1>
         <p>Add a storage account to get started.</p>
         <button onclick={() => (showAdd = true)}>Add account</button>
+        {#if thisComputer}
+          <button class="secondary" onclick={() => updatePane(active, { accountId: LOCAL_ACCOUNT, container: null, prefix: "" })}>Browse {thisComputer.displayName}</button>
+        {/if}
       </div>
     {:else if accountsLoaded}
       <div class="work">

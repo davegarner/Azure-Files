@@ -5,6 +5,7 @@
   import { api, toError, type Account, type CommandError, type TransferInfo } from "$lib/api";
   import BlobBrowser from "$lib/browser/BlobBrowser.svelte";
   import UsageDialog from "$lib/browser/UsageDialog.svelte";
+  import { isLocal } from "$lib/shared/local";
   import PromptDialog from "$lib/shared/PromptDialog.svelte";
   import type { Commands } from "$lib/shared/commands";
   import { ContextMenu, menuText, SEPARATOR, type MenuEntry } from "$lib/shared/nativeMenu";
@@ -52,11 +53,11 @@
   const account = $derived(accounts.find((a) => a.id === accountId) ?? null);
   /** What this account calls its top-level roots. */
   const rootWord = $derived(
-    { azure_blob: "container", s3: "bucket", onedrive: "drive", sharepoint: "library" }[account?.provider ?? "azure_blob"],
+    { azure_blob: "container", s3: "bucket", onedrive: "drive", sharepoint: "library", local: "location" }[account?.provider ?? "azure_blob"],
   );
   const rootWords = $derived(rootWord === "library" ? "libraries" : `${rootWord}s`);
-  /** Drives and libraries are managed in OneDrive / SharePoint, not here. */
-  const canManageRoots = $derived(account?.provider !== "onedrive" && account?.provider !== "sharepoint");
+  /** Drives and libraries are managed in OneDrive / SharePoint, and folders of this computer by its system. */
+  const canManageRoots = $derived(account?.provider !== "onedrive" && account?.provider !== "sharepoint" && !isLocal(accountId));
   const RootWord = $derived(rootWord[0].toUpperCase() + rootWord.slice(1));
 
   // The account vanished (removed) or none chosen yet: use the first one.
@@ -188,10 +189,10 @@
 <section class="pane" class:active data-pane={paneKey} onpointerdowncapture={onactivate} onfocusin={onactivate}
   aria-label={`Pane ${order + 1}`}>
   <header>
-    <select value={accountId ?? ""} aria-label="Storage account" title={account ? `${account.accountName}.blob.core.windows.net` : ""}
+    <select value={accountId ?? ""} aria-label="Storage account" title={account?.provider === "azure_blob" ? `${account.accountName}.blob.core.windows.net` : ""}
       onchange={(e) => onchange({ accountId: e.currentTarget.value, container: null, prefix: "" })}>
       {#each accounts as a (a.id)}
-        <option value={a.id}>{a.displayName} ({a.accountName} · {a.authType === "entra" ? "Entra ID" : "Key"})</option>
+        <option value={a.id}>{a.displayName}{isLocal(a.id) ? "" : ` (${a.accountName} · ${a.authType === "entra" ? "Entra ID" : "Key"})`}</option>
       {/each}
     </select>
     <button class="secondary small" onclick={showPlaces} title="Favourite and recent folders">★ Places</button>
@@ -201,7 +202,7 @@
       <span class="confirm">Remove account?</span>
       <button class="danger small" onclick={removeAccount}>Remove</button>
       <button class="secondary small" onclick={() => (confirmRemove = false)}>Cancel</button>
-    {:else}
+    {:else if !isLocal(accountId)}
       <button class="secondary small" onclick={() => (confirmRemove = true)} disabled={!account}
         title="Remove this account from the app (all panes)">Remove…</button>
     {/if}
@@ -251,7 +252,7 @@
       <ul class="list">
         {#each containers as c}
           <li class="container-row">
-            <button class="row-link" onclick={() => onchange({ container: c, prefix: "" })}>🗄️ {c}</button>
+            <button class="row-link" onclick={() => onchange({ container: c, prefix: "" })}>{isLocal(accountId) ? "💻" : "🗄️"} {c}</button>
             <button class="icon-btn" title={`What takes up the space in ${c}`} aria-label={`Storage breakdown of ${c}`}
               onclick={() => (usageOf = c)}>📊</button>
             {#if canManageRoots}

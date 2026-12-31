@@ -60,7 +60,7 @@
   }
 
   function folderFacts(s: FolderStats | "error" | undefined): string {
-    if (s === undefined) return "…";
+    if (s === undefined) return listing.countsFolders ? "…" : "";
     if (s === "error") return "—";
     return `${s.truncated ? "≥ " : ""}${formatSize(s.bytes)} · ${plural(s.files, "file")}`;
   }

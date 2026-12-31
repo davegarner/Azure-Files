@@ -1,6 +1,7 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api } from "$lib/api";
 import { plural } from "$lib/shared/format";
+import { isLocal } from "$lib/shared/local";
 import { isMac } from "$lib/shared/platform";
 import type { Listing, Place } from "./listing.svelte";
 import type { Selection } from "./selection.svelte";
@@ -65,6 +66,7 @@ export class FileDrag {
 
   /** Folder of this pane at a position from Tauri, or null when it isn't over this pane. */
   #folderAt(pos: { x: number; y: number }): string | null {
+    if (isLocal(this.#pane.accountId)) return null; // files can't be put here from outside yet
     // Tauri labels the position "physical", but on macOS wry passes view
     // points (already CSS pixels) unconverted; Windows gives real physical
     // pixels. Guessing the scale made Retina drops land on the left pane.

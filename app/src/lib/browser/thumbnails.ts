@@ -2,6 +2,7 @@
 // image is read whole, once: a few at a time, big ones not at all.
 import { api, type BlobEntry } from "$lib/api";
 import { imageType, isImage } from "$lib/shared/images";
+import { isOnlineOnly } from "$lib/shared/local";
 import { extensionOf } from "$lib/shared/paths";
 import { isMac } from "$lib/shared/platform";
 
@@ -24,6 +25,7 @@ export const hasThumbnail = (b: BlobEntry): boolean =>
   b.size > 0 &&
   b.size <= MAX_BYTES &&
   !ARCHIVED.has(b.accessTier ?? "") &&
+  !isOnlineOnly(b) &&
   (isMac || !MAC_ONLY.has(extensionOf(b.name)));
 
 /** Null: not an image the engine can show, so there is no point in reading it again. */

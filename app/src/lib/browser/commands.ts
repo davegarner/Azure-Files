@@ -1,6 +1,7 @@
 import type { PasteMode } from "$lib/api";
 import { clipboard } from "$lib/shared/clipboard.svelte";
-import type { Command, Commands } from "$lib/shared/commands";
+import type { Command, CommandId, Commands } from "$lib/shared/commands";
+import { isLocal, NOT_YET } from "$lib/shared/local";
 import { isMac } from "$lib/shared/platform";
 import type { Browser } from "./browser.svelte";
 
@@ -14,8 +15,17 @@ export function browserCommands(b: Browser): Commands {
     up: { enabled: true, run: () => void (b.up() || b.props.onback()), reason: "" },
     refresh: { enabled: !listing.loading, run: listing.refresh },
   };
-  return { ...navigation, ...(listing.showDeleted ? deletedCommands(b) : liveCommands(b)) };
+  const commands = { ...navigation, ...(listing.showDeleted ? deletedCommands(b) : liveCommands(b)) };
+  if (isLocal(b.props.accountId)) {
+    for (const id of NOT_LOCAL) commands[id] = { enabled: false, run: () => {}, reason: NOT_YET };
+  }
+  return commands;
 }
+
+/** What can't be done with files of this computer. */
+const NOT_LOCAL: CommandId[] = [
+  "newFolder", "upload", "uploadFolder", "download", "sync", "cut", "duplicate", "rename", "delete", "moveToPane",
+];
 
 function deletedCommands({ status, selection, edit }: Browser): Commands {
   const restorable = selection.deletedCount + selection.folders.size;

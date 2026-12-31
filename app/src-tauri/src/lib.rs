@@ -12,7 +12,7 @@ mod updates;
 
 use std::sync::Arc;
 
-use azure_blob_core::accounts::AccountService;
+use azure_blob_core::{accounts::AccountService, backends::local::LocalDisk};
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -23,6 +23,26 @@ use tauri::{
 use files::{settings::SettingsState, watch};
 
 const MAIN_WINDOW: &str = "main";
+const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
+    "This Mac"
+} else if cfg!(windows) {
+    "This PC"
+} else {
+    "This computer"
+};
+
+/// The user's own folders, wherever the system keeps them, and the drives.
+fn local_disk(app: &AppHandle) -> LocalDisk {
+    let p = app.path();
+    let folders = [
+        ("Home", p.home_dir()),
+        ("Desktop", p.desktop_dir()),
+        ("Documents", p.document_dir()),
+        ("Downloads", p.download_dir()),
+    ];
+    let there = folders.into_iter().filter_map(|(name, dir)| Some((name.to_string(), dir.ok().filter(|d| d.is_dir())?)));
+    LocalDisk::new(there.collect(), true)
+}
 
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
@@ -51,7 +71,7 @@ pub fn run() {
             let open_browser = Arc::new(|url: &url::Url| {
                 tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(std::io::Error::other)
             });
-            app.manage(AccountService::load(accounts_file, open_browser)?);
+            app.manage(AccountService::load(accounts_file, open_browser)?.with_local(THIS_COMPUTER, local_disk(app.handle())));
             transfers::clear_unfinished_copies(app.handle());
             app.manage(transfers::TransferManager::load(app.path().app_config_dir()?.join("transfers.json")));
             transfers::start_saving(app.handle().clone());

@@ -3,6 +3,7 @@
   import { onMount } from "svelte";
   import { api, toError, type BlobProperties, type FolderStats } from "$lib/api";
   import { formatSize } from "$lib/shared/format";
+  import { isLocal } from "$lib/shared/local";
 
   type Target =
     | { kind: "file"; name: string }
@@ -60,13 +61,13 @@
     if (!p) return [["Path", `${container}/${target.name}`]];
     const r: [string, string][] = [
       ["Path", `${container}/${p.name}`],
-      ["URL", p.url],
+      [isLocal(accountId) ? "Location" : "URL", p.url],
       ["Size", p.size != null ? `${formatSize(p.size)} (${p.size.toLocaleString()} bytes)` : ""],
       ["Content type", p.contentType ?? ""],
       ["Created", fmtDate(p.createdMs)],
       ["Modified", fmtDate(p.lastModifiedMs)],
       ["Blob type", p.blobType ?? ""],
-      ["Access tier", p.accessTier ? `${p.accessTier}${p.accessTierInferred ? " (inferred)" : ""}` : ""],
+      [isLocal(accountId) ? "Availability" : "Access tier", p.accessTier ? `${p.accessTier}${p.accessTierInferred ? " (inferred)" : ""}` : ""],
       ["Leaving Archive", p.archiveStatus ? "Yes, Azure is still bringing it back" : ""],
       ["ETag", p.etag ?? ""],
       ["Content-MD5", p.contentMd5 ?? ""],

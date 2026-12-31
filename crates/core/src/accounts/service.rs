@@ -11,10 +11,10 @@ use tokio::sync::OnceCell;
 
 use super::{
     connect::{self, AccountError, BrowserOpener, Result, S3Keys},
-    new_account_id, Account, AccountStore, AccountStoreError, AuthConfig, Provider,
+    new_account_id, Account, AccountStore, AccountStoreError, AuthConfig, Provider, LOCAL_ACCOUNT_ID,
 };
 use crate::{
-    backends::{graph::GraphClient, s3},
+    backends::{graph::GraphClient, local::LocalDisk, s3},
     secrets::{self, SecretKind},
     storage::{self, Storage},
     ConnectionString, EntraConfig,
@@ -30,6 +30,8 @@ pub struct AccountService {
     /// map lock is only held to look up or replace a cell, never while building.
     clients: Mutex<HashMap<String, ClientCell>>,
     open_browser: BrowserOpener,
+    /// This computer, when it is offered next to the accounts.
+    local: Option<(Account, Arc<dyn Storage>)>,
 }
 
 /// An Amazon S3 account to add, or an S3-compatible one when `endpoint` is
@@ -47,14 +49,35 @@ impl AccountService {
     /// `open_browser` shows the sign-in page when an account needs one.
     pub fn load(accounts_file: PathBuf, open_browser: BrowserOpener) -> std::result::Result<Self, AccountStoreError> {
         let store = AccountStore::load(accounts_file)?;
-        Ok(Self { store: Mutex::new(store), clients: Mutex::new(HashMap::new()), open_browser })
+        Ok(Self { store: Mutex::new(store), clients: Mutex::new(HashMap::new()), open_browser, local: None })
     }
 
+    /// Also offer the disks of this computer, as an account that is always
+    /// there: it is not saved and can't be removed.
+    pub fn with_local(mut self, display_name: &str, disk: LocalDisk) -> Self {
+        let account = Account {
+            id: LOCAL_ACCOUNT_ID.to_string(),
+            display_name: display_name.to_string(),
+            provider: Provider::Local,
+            account_name: String::new(),
+            blob_endpoint: String::new(),
+            auth: AuthConfig::None,
+        };
+        self.local = Some((account, Arc::new(disk)));
+        self
+    }
+
+    /// The user's accounts, then this computer.
     pub fn accounts(&self) -> Vec<Account> {
-        self.store.lock().expect("account store lock").list().to_vec()
+        let mut all = self.store.lock().expect("account store lock").list().to_vec();
+        all.extend(self.local.iter().map(|(a, _)| a.clone()));
+        all
     }
 
     pub fn account(&self, id: &str) -> Result<Account> {
+        if let Some((a, _)) = self.local.as_ref().filter(|(a, _)| a.id == id) {
+            return Ok(a.clone());
+        }
         self.store
             .lock()
             .expect("account store lock")
@@ -69,6 +92,9 @@ impl AccountService {
     /// use. Concurrent callers for the same account share one build; a failed
     /// build is retried next call.
     pub async fn client(&self, account_id: &str) -> Result<Arc<dyn Storage>> {
+        if let Some((_, disk)) = self.local.as_ref().filter(|(a, _)| a.id == account_id) {
+            return Ok(disk.clone());
+        }
         let account = self.account(account_id)?;
         self.client_cell(&account.id).get_or_try_init(|| connect::connect(&account)).await.cloned()
     }
@@ -333,6 +359,22 @@ mod tests {
         assert!(s.accounts().is_empty());
         assert_eq!(secrets::get(&a.id, SecretKind::ConnectionString).unwrap(), None);
         assert!(matches!(s.client(&a.id).await, Err(AccountError::Invalid(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn this_computer_is_always_there_and_never_saved() {
+        let (s, dir) = service("local");
+        let s = s.with_local("This Mac", LocalDisk::new(vec![("Home".into(), dir.clone())], false));
+        let (_server, cs) = azure_answering(200).await;
+        s.add_connection_string("Prod", &cs).await.unwrap();
+        let names: Vec<_> = s.accounts().into_iter().map(|a| a.display_name).collect();
+        assert_eq!(names, ["Prod", "This Mac"]);
+        assert_eq!(s.client(LOCAL_ACCOUNT_ID).await.unwrap().list_roots().await.unwrap(), ["Home"]);
+        assert!(!std::fs::read_to_string(dir.join("accounts.json")).unwrap().contains("This Mac"));
+        assert!(s.remove(LOCAL_ACCOUNT_ID).is_err());
+        assert!(s.create_root(LOCAL_ACCOUNT_ID, "x").await.is_err());
+        assert_eq!(s.accounts().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

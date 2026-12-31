@@ -34,6 +34,7 @@ storage the way you would in Finder or Explorer. It works with:
 ### Browse and find
 
 - Browse containers, buckets, drives and libraries as folders and files
+- Browse, preview and open the files on your own computer in the same window
 - Work in up to four panes at once, each showing its own account and folder
 - Filter and sort a folder, or search everything below it by name
 - Preview images, PDFs and text beside the file list, or use Quick Look on a Mac
@@ -47,6 +48,7 @@ storage the way you would in Finder or Explorer. It works with:
 
 - Upload and download files and whole folders, with progress for each file
 - Drag files in from Finder or Explorer, and out again
+- Copy between a folder on your computer and one in storage, side by side in two panes
 - Pause and resume transfers, even after closing the app
 - Carry on by itself after a dropped connection
 - Sync a folder one way, up or down: see what is new or changed, then transfer only that
@@ -258,6 +260,18 @@ folders you visited last.
 **Upload and download.** Use the buttons, or drag files in from Finder or
 Explorer. If a name is already taken, the app asks whether to overwrite or skip,
 and can apply your answer to all. Up to four transfers run at once.
+
+**Files on this computer.** Choose **This Mac** (or **This PC**) in the account list of a
+pane to see your Home, Desktop, Documents and Downloads folders and your drives. Open a
+folder in storage in a second pane, then drag, copy and paste, or press <kbd>F5</kbd> to
+copy either way. Files open where they are, so there is nothing to upload after you save.
+For now you can only look at, open and copy these files: you can't rename, move or delete
+them, or copy from one local folder to another. Copying a file from storage over a local
+one replaces it, and the app asks first. Hidden files are not shown in a folder, but they
+are copied along with it. A file marked **Online only** has its content in a service such as iCloud or
+OneDrive, and is downloaded to your computer when you open, preview or copy it. Folder
+sizes are counted when you choose **Info**. On a Mac, the system may ask whether the app
+can use your Desktop, Documents and Downloads folders and external drives.
 
 **Interrupted transfers.** If the connection drops, the app keeps trying for a couple
 of minutes and goes on where it stopped. You can also **Pause** an upload or download

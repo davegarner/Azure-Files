@@ -1,6 +1,7 @@
 import { api, type PasteMode, type RenameItem } from "$lib/api";
 import { clipboard } from "$lib/shared/clipboard.svelte";
 import { plural } from "$lib/shared/format";
+import { isLocal, localBlock, NOT_YET } from "$lib/shared/local";
 import { contentChanged, dropVerdict, nextPane, type DragSource, type PaneLocation } from "$lib/shared/panes.svelte";
 import type { Conflicts } from "./conflicts.svelte";
 import type { Listing, Place } from "./listing.svelte";
@@ -42,8 +43,10 @@ export class Copy {
 
   /** Why the clipboard can't be pasted here; empty when it can. */
   get blockedReason(): string {
-    if (!clipboard.clip) return "Nothing to paste.";
-    return this.#listing.results ? "Close the search first." : "";
+    const clip = clipboard.clip;
+    if (!clip) return "Nothing to paste.";
+    if (this.#listing.results) return "Close the search first.";
+    return localBlock(clip.accountId, this.#place.accountId, clip.mode);
   }
 
   /** The selection, as something to drag or send to a pane. */
@@ -55,6 +58,10 @@ export class Copy {
   toClipboard(mode: PasteMode) {
     if (!this.#selection.canCopy) return;
     const { accountId, container } = this.#place;
+    if (mode === "move" && isLocal(accountId)) {
+      this.#status.error = `${NOT_YET}.`;
+      return;
+    }
     clipboard.clip = { mode, accountId, container, ...this.#selection.names };
     const count = this.#selection.count;
     this.#status.error = "";
@@ -72,6 +79,11 @@ export class Copy {
   ): Promise<boolean> {
     const status = this.#status;
     const { accountId, container } = this.#place;
+    const blocked = localBlock(src.accountId, accountId, mode);
+    if (blocked) {
+      status.error = blocked;
+      return false;
+    }
     if (src.accountId !== accountId) return this.#fromAccount(destPrefix, src, mode);
     status.clear();
     status.planning = true;
@@ -121,7 +133,7 @@ export class Copy {
       if (items === null) return false;
       const skipped = plan.length - items.length;
       if (items.length > 0) await api.startBetweenAccounts(src, accountId, container, items, mode);
-      status.notice = `${plural(items.length, "file")} queued to ${mode} from another account${skipped ? `, ${skipped} skipped` : ""}. See Transfers for progress.`;
+      status.notice = `${plural(items.length, "file")} queued to ${mode}${isLocal(accountId) || isLocal(src.accountId) ? "" : " from another account"}${skipped ? `, ${skipped} skipped` : ""}. See Transfers for progress.`;
       return skipped === 0;
     } catch (e) {
       status.fail(e);

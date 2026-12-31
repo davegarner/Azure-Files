@@ -2,6 +2,7 @@
 // F5/F6 and drops), the in-app drag between panes, and "contents changed"
 // notices so every pane showing a container refreshes after a change.
 import type { PasteMode } from "$lib/api";
+import { localBlock } from "./local";
 import { parentOf } from "./paths";
 
 /** Items being dragged (full blob names and folder prefixes). */
@@ -64,6 +65,7 @@ export interface Modifiers {
 /**
  * What a drop of `src` into `dest` would do. Finder rule: same container
  * moves, another container or account copies; Option/Alt forces copy, Cmd/Shift move.
+ * Files of this computer are only ever copied.
  * `reason` is set when the drop isn't allowed.
  */
 export function dropVerdict(
@@ -77,6 +79,8 @@ export function dropVerdict(
   if (mods.altKey) mode = "copy";
   else if (mods.metaKey || mods.shiftKey) mode = "move";
   if (!dest) return { mode, reason: "Open a container to drop here." };
+  const blocked = localBlock(src.accountId, dest.accountId, mode);
+  if (blocked) return { mode, reason: blocked };
   if (sameContainer && src.folders.some((f) => destPrefix.startsWith(f))) {
     return { mode, reason: "Can't drop a folder into itself." };
   }

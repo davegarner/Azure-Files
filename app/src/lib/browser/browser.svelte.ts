@@ -1,4 +1,5 @@
 import type { CommandError, TransferInfo } from "$lib/api";
+import { isLocal } from "$lib/shared/local";
 import { onContentChanged, registerPane } from "$lib/shared/panes.svelte";
 import { parentOf } from "$lib/shared/paths";
 import { visited } from "$lib/shared/places.svelte";
@@ -116,7 +117,12 @@ export class Browser {
       accountId === this.props.accountId && container === this.props.container && name.startsWith(this.listing.prefix);
     const arrived = t.kind !== "download" && here(t.accountId, t.container, t.blobName);
     const left = t.source?.remove && here(t.source.accountId, t.source.container, t.source.blobName);
-    if (arrived || left) this.#changed(UPLOAD_REFRESH_MS);
+    // Downloads say where on the disk they went, not in which pane that is.
+    const saved =
+      t.kind === "download" &&
+      isLocal(this.props.accountId) &&
+      t.localPath.replaceAll("\\", "/").includes(`/${this.listing.prefix}`);
+    if (arrived || left || saved) this.#changed(UPLOAD_REFRESH_MS);
   }
 
   #changed(wait: number) {

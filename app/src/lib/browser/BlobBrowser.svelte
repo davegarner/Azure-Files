@@ -6,6 +6,7 @@
   import type { TransferInfo } from "$lib/api";
   import type { Commands } from "$lib/shared/commands";
   import { formatSize, plural } from "$lib/shared/format";
+  import { isLocal } from "$lib/shared/local";
   import { ContextMenu } from "$lib/shared/nativeMenu";
   import { leaf } from "$lib/shared/paths";
   import { isFavourite, toggleFavourite } from "$lib/shared/places.svelte";
@@ -138,7 +139,9 @@
       ? "No files with that name."
       : listing.filter.trim()
         ? "Nothing here matches the filter."
-        : "This folder is empty. Drop files here to upload.",
+        : isLocal(props.accountId)
+          ? "Nothing to show here. Hidden files are left out."
+          : "This folder is empty. Drop files here to upload.",
   });
 
   function backgroundContextMenu(e: MouseEvent) {
@@ -151,16 +154,18 @@
 <svelte:window onkeydown={(e) => handleKey(e, browser, view, () => findBar?.focus())}
   onkeyup={(e) => rowDrag.active && rowDrag.track(e)} onpointermove={rowDrag.move} onpointerup={rowDrag.release} />
 
-<Breadcrumbs container={props.container} prefix={listing.prefix} crumbs={listing.crumbs} dropOver={rowDrag.over}
+<Breadcrumbs top={isLocal(props.accountId) ? (isMac ? "This Mac" : "This PC") : "Containers"} container={props.container} prefix={listing.prefix} crumbs={listing.crumbs} dropOver={rowDrag.over}
   favourite={isFavourite(here)} onback={props.onback} onopen={open} onfavourite={() => toggleFavourite(here)} />
 
 <div class="actions">
   <FindBar bind:this={findBar} container={props.container} {listing} {search} onclose={browser.closeSearch} />
   {#if listing.showDeleted && edit.purgeBlockedReason}<span class="muted small">{edit.purgeBlockedReason}</span>{/if}
   <span class="spacer"></span>
+  {#if !isLocal(props.accountId)}
   <label class="toggle-deleted" title={edit.policy?.recycleBin ? "Deleted items are in the recycle bin on the web" : edit.policy?.known && !edit.policy.softDeleteEnabled ? "Soft delete is off for this account" : ""}>
     <input type="checkbox" checked={listing.showDeleted} onchange={listing.toggleDeleted} disabled={status.working || listing.results} /> Show deleted
   </label>
+  {/if}
   <div class="views" role="group" aria-label="View">
     <button class="secondary small" aria-pressed={!grid} title="Show as a list" onclick={() => setGrid(props.paneKey, false)}>List</button>
     <button class="secondary small" aria-pressed={grid} title="Show as a grid, with thumbnails of images"

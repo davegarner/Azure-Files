@@ -60,6 +60,7 @@ pub fn validate_root_name(provider: Provider, name: &str) -> std::result::Result
         Provider::AzureBlob => validate_container_name(name),
         Provider::S3 => s3::validate_bucket_name(name),
         Provider::OneDrive | Provider::SharePoint => Err("drives and document libraries can't be created from this app".into()),
+        Provider::Local => Err("drives can't be created".into()),
     }
 }
 
@@ -69,6 +70,8 @@ pub async fn connect(account: &Account) -> Result<Arc<dyn Storage>> {
         Provider::AzureBlob => connect_azure(account).await,
         Provider::S3 => connect_s3(account),
         Provider::OneDrive | Provider::SharePoint => connect_graph(account).await,
+        // `AccountService` has its client from the start.
+        Provider::Local => Err(AccountError::internal("this computer is not an account to connect to")),
     }
 }
 
@@ -140,7 +143,7 @@ async fn connect_azure(account: &Account) -> Result<Arc<dyn Storage>> {
             let cred = restore_session(&account.id, EntraConfig::storage(tenant_id.clone(), client_id.clone())).await?;
             azure_entra_client(account, cred)
         }
-        AuthConfig::S3 { .. } | AuthConfig::Graph { .. } => {
+        AuthConfig::None | AuthConfig::S3 { .. } | AuthConfig::Graph { .. } => {
             Err(AccountError::internal("this Azure account has another kind of sign-in; remove and re-add it"))
         }
     }

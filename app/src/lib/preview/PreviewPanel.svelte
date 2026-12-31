@@ -4,6 +4,7 @@
   import { api, toError, type BlobEntry } from "$lib/api";
   import { formatDate, formatSize } from "$lib/shared/format";
   import { imageType } from "$lib/shared/images";
+  import { isOnlineOnly } from "$lib/shared/local";
   import { leaf } from "$lib/shared/paths";
   import { decodeText, previewKind } from "./kind";
   import PdfView from "./PdfView.svelte";
@@ -27,6 +28,7 @@
     | { kind: "text"; text: string; cut: boolean }
     | { kind: "loading" }
     | { kind: "big" }
+    | { kind: "online" }
     | { kind: "message"; text: string };
 
   let shown = $state.raw<Shown>({ kind: "loading" });
@@ -45,6 +47,10 @@
     const kind = previewKind({ name, contentType: target?.blob.contentType ?? null } as BlobEntry);
     if (kind === "none") {
       shown = { kind: "message", text: "No preview for this kind of file." };
+      return;
+    }
+    if (target && isOnlineOnly(target.blob) && allowed !== key) {
+      shown = { kind: "online" };
       return;
     }
     if (kind !== "text" && size > MAX_BYTES) {
@@ -104,6 +110,9 @@
         {#if shown.cut}<p class="muted">Showing the first {formatSize(TEXT_BYTES)}.</p>{/if}
       {:else if shown.kind === "big"}
         <p class="muted">This is a big file.</p>
+        <button class="secondary small" onclick={() => (allowed = key)}>Load preview ({formatSize(target.blob.size)})</button>
+      {:else if shown.kind === "online"}
+        <p class="muted">This file is online only. Previewing it downloads it to this computer.</p>
         <button class="secondary small" onclick={() => (allowed = key)}>Load preview ({formatSize(target.blob.size)})</button>
       {:else if shown.kind === "loading"}
         <p class="muted">Loading…</p>

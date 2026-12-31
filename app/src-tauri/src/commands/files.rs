@@ -27,7 +27,7 @@ pub async fn open_blob(
     with_app: Option<String>,
 ) -> Result<OpenResult, CommandError> {
     let blob = BlobRef { account_id, container, blob_name };
-    cache::fetch(&app, &ListedBlob { blob, size, last_modified_ms }, Some(Show::Open(with_app)))
+    cache::fetch(&app, &ListedBlob { blob, size, last_modified_ms }, Some(Show::Open(with_app))).await
 }
 
 /// Quick Look preview (macOS); like Open, via the cache.
@@ -41,7 +41,7 @@ pub async fn quick_look_blob(
     last_modified_ms: Option<i64>,
 ) -> Result<OpenResult, CommandError> {
     let blob = BlobRef { account_id, container, blob_name };
-    cache::fetch(&app, &ListedBlob { blob, size, last_modified_ms }, Some(Show::QuickLook))
+    cache::fetch(&app, &ListedBlob { blob, size, last_modified_ms }, Some(Show::QuickLook)).await
 }
 
 #[derive(Debug, Deserialize)]

@@ -10,7 +10,7 @@
 //! sync                what to transfer to bring a folder up to date with a local one, or back
 //! usage               what takes up the space in a folder
 //! listing  search     recursive listings, shared by the use cases; finding files
-//! backends            Azure Blob, Amazon S3, Microsoft Graph
+//! backends            Azure Blob, Amazon S3, Microsoft Graph, the disks of this computer
 //! speed               the user's speed limits; depends on nothing here
 //! storage             the interface and its types; depends on nothing here
 //! ```

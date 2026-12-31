@@ -22,6 +22,7 @@ pub struct AccountView {
 impl From<&Account> for AccountView {
     fn from(a: &Account) -> Self {
         let (auth_type, tenant_id, client_id) = match &a.auth {
+            AuthConfig::None => ("none", None, None),
             AuthConfig::ConnectionString => ("connection_string", None, None),
             AuthConfig::Entra { tenant_id, client_id } => ("entra", Some(tenant_id.clone()), Some(client_id.clone())),
             AuthConfig::S3 { .. } => ("access_key", None, None),

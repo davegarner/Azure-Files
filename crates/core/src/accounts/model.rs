@@ -18,6 +18,8 @@ pub enum Provider {
     /// Document libraries of one SharePoint Online site (Microsoft Graph).
     #[serde(rename = "sharepoint")]
     SharePoint,
+    /// The disks of this computer. Built in: never saved.
+    Local,
 }
 
 impl Provider {
@@ -28,6 +30,7 @@ impl Provider {
             Provider::S3 => "s3",
             Provider::OneDrive => "onedrive",
             Provider::SharePoint => "sharepoint",
+            Provider::Local => "local",
         }
     }
 }
@@ -35,6 +38,8 @@ impl Provider {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthConfig {
+    /// Nothing to sign in to: this computer.
+    None,
     /// Secret (connection string, account key form or SAS form) in keychain.
     ConnectionString,
     /// Entra ID sign-in; refresh token in keychain.
@@ -72,6 +77,9 @@ pub struct Account {
     pub blob_endpoint: String,
     pub auth: AuthConfig,
 }
+
+/// Id of the built-in account for this computer. Other ids are 16 characters.
+pub const LOCAL_ACCOUNT_ID: &str = "local";
 
 pub fn new_account_id() -> String {
     let mut b = [0u8; 8];

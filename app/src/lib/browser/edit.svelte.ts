@@ -162,7 +162,9 @@ export class Edit {
   }
 
   showProperties = () => {
-    if (this.canShowProperties) this.propertiesOf = this.#selection.single;
+    if (!this.canShowProperties) return;
+    const key = (this.propertiesOf = this.#selection.single);
+    if (key?.endsWith("/")) this.#listing.countFolder(key);
   };
 
   /** What the Properties dialog shows. */

@@ -12,7 +12,7 @@ Shell (Tauri)          app/src-tauri/src
    │  function calls
 Core (no Tauri, no UI) crates/core/src
    │  the Storage trait
-Azure Blob · Amazon S3 · Microsoft Graph
+Azure Blob · Amazon S3 · Microsoft Graph · this computer
 ```
 
 Each layer uses only the one below it. The core never knows about Tauri, and
@@ -28,6 +28,7 @@ storage/        the interface every backend implements; depends on nothing here
   error.rs        StorageError, TransferError
 backends/       implementations of Storage
   azure/  s3.rs  graph.rs
+  local.rs        the disks of this computer; read-only
   azure/details.rs  s3/details.rs   headers, metadata and tags of a file
   azure/http.rs   sends large bodies without the SDK's 60 s limit for a whole request
   upload.rs       shared by their uploads: block reads, content types, pacing, and giving
@@ -45,7 +46,8 @@ transfers/
   mod.rs          one-go downloads; start of a file for previews
   resume.rs       uploads and downloads that wait out dropped connections and can go on
                   later from a Checkpoint
-  between.rs      copy and move between accounts, through a temporary file
+  between.rs      copy and move between accounts, through a temporary file; to or from this
+                  computer it becomes an ordinary download or upload (`route`)
   plan.rs         what an upload or download will do, and its conflicts
 accounts/
   model.rs        Account, Provider, AuthConfig (no secrets)
@@ -64,6 +66,11 @@ or address) in a `SessionSlot`. `resume.rs` pairs it with the local file's size 
 changed file is never mixed with an old upload. Downloads go on only while the etag is the same.
 A session marked `secret` (Microsoft Graph's upload address needs no sign-in) must be saved in
 the OS credential store and must not appear in messages.
+
+This computer is a built-in account (`LOCAL_ACCOUNT_ID`, `AccountService::with_local`): it is
+not saved and can't be removed. The shell passes in the user's folders. `Storage::local_path`
+says where its files are, so transfers read and write them directly and can be paused. Every
+method of `LocalDisk` that would change something refuses; the UI goes by `shared/local.ts`.
 
 ## Shell: `app/src-tauri/src`
 

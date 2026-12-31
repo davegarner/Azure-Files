@@ -84,7 +84,7 @@
         </td>
         <td class="name" title={f}>📁 <span class="fname">{leaf(f)}</span></td>
         {#if listing.stats[f] === undefined}
-          <td class="num muted">…</td>
+          <td class="num muted">{listing.countsFolders ? "…" : ""}</td>
           <td class="col-mod"></td>
           <td class="muted col-type">Folder</td>
         {:else if listing.stats[f] === "error"}

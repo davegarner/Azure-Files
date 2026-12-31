@@ -1,8 +1,8 @@
 // The data exchanged with the Rust commands (app/src-tauri/src/commands).
 
-export type AuthType = "connection_string" | "entra" | "access_key";
+export type AuthType = "connection_string" | "entra" | "access_key" | "none";
 /** Kind of storage behind an account. */
-export type Provider = "azure_blob" | "s3" | "onedrive" | "sharepoint";
+export type Provider = "azure_blob" | "s3" | "onedrive" | "sharepoint" | "local";
 
 export interface Account {
   id: string;

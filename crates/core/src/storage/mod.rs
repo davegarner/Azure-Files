@@ -10,7 +10,7 @@
 //! - names and prefixes: `/`-separated paths inside a container; a folder is
 //!   a prefix ending in `/`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -161,6 +161,14 @@ pub trait Storage: Send + Sync {
     /// Start downloading an earlier version.
     async fn download_version(&self, _container: &str, _name: &str, _version: &str) -> Result<ByteStream> {
         unsupported("earlier versions")
+    }
+
+    // ---- this computer ----
+
+    /// Where a file or folder is on this computer; `None` for storage
+    /// elsewhere. Transfers read and write that path directly.
+    fn local_path(&self, _container: &str, _name: &str) -> Result<Option<PathBuf>> {
+        Ok(None)
     }
 
     // ---- names ----

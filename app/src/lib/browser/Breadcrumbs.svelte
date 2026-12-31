@@ -3,6 +3,7 @@
   import type { Crumb } from "$lib/shared/paths";
 
   let {
+    top,
     container,
     prefix,
     crumbs,
@@ -12,6 +13,8 @@
     onopen,
     onfavourite,
   }: {
+    /** What the list of containers is called. */
+    top: string;
     container: string;
     prefix: string;
     crumbs: Crumb[];
@@ -26,7 +29,7 @@
 </script>
 
 <nav class="crumbs" aria-label="Path">
-  <button class="link" onclick={onback}>Containers</button>
+  <button class="link" onclick={onback}>{top}</button>
   <span class="sep">/</span>
   <button class="link" onclick={() => onopen("")} disabled={prefix === ""} data-drop-prefix=""
     class:drop-over={dropOver === ""}>{container}</button>

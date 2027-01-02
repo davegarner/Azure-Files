@@ -151,8 +151,8 @@ added.
 | Azure Blob Storage, with a key | A connection string |
 | Azure Blob Storage, with sign-in | Storage account name, plus an [Entra app registration](#entra-app-registration) |
 | Amazon S3 or compatible | Access key ID and secret access key |
-| OneDrive | An [Entra app registration](#entra-app-registration) |
-| SharePoint Online | The site address, plus an [Entra app registration](#entra-app-registration) |
+| OneDrive | Your Microsoft account |
+| SharePoint Online | Your work or school account |
 
 ### Azure with a connection string
 
@@ -192,15 +192,26 @@ needs `s3:GetObjectAcl` and `s3:PutObjectAcl` to keep them.
 
 ### OneDrive and SharePoint Online
 
-Enter the tenant ID and client ID of your app registration. For SharePoint, also
-enter the site address, such as `https://contoso.sharepoint.com/sites/Team`. Each
-SharePoint account in the app is one site, and its document libraries appear at
-the top level.
+Choose **Sign in with Microsoft**; your browser opens for you to sign in. OneDrive
+works with work, school and personal Microsoft accounts.
+
+For SharePoint, then choose one of the sites you follow, or search by name or web
+address. Each SharePoint account in the app is one site, and its document
+libraries appear at the top level. To add another site, you can use the sign-in
+of a SharePoint account you already added.
+
+**If Microsoft says approval is needed,** your organization wants an administrator
+to approve the app first. Open **Sign-in options for organizations** and send them
+the link shown there. They approve once for everyone in the organization.
+
+You can also enter a tenant ID there, to reach another organization you are a
+guest in, or the IDs of [your own app registration](#entra-app-registration).
 
 ### Entra app registration
 
-Signing in to Azure, OneDrive or SharePoint needs an app registration in your own
-Microsoft Entra tenant. You, or your administrator, set it up once:
+Signing in to Azure Blob Storage needs an app registration in your own Microsoft
+Entra tenant. For OneDrive and SharePoint it is optional. You, or your
+administrator, set it up once:
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com), go to
    **App registrations** and choose **New registration**. Give it any name.

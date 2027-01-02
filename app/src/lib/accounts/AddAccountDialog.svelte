@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { api, toError, type Account } from "$lib/api";
+  import { api, toError, type Account, type Site } from "$lib/api";
+  import { copyField } from "$lib/shared/copyText";
 
-  let { onadded, oncancel }: { onadded: (a: Account) => void; oncancel: () => void } = $props();
+  let { accounts, onadded, oncancel }: { accounts: Account[]; onadded: (a: Account) => void; oncancel: () => void } = $props();
 
   // Entra app registration IDs are remembered between additions (not secret).
   const LAST_TENANT = "lastTenantId";
@@ -22,23 +23,41 @@
   let region = $state("");
   let endpoint = $state("");
   let bucket = $state("");
-  let siteUrl = $state("");
+
+  // OneDrive and SharePoint sign in with the app's own registration unless these are filled in.
+  let ownTenantId = $state("");
+  let ownClientId = $state("");
+  /** SharePoint account whose sign-in to go on with; "" = sign in. */
+  let reuse = $state("");
+  /** Sites to choose from; null until signed in to SharePoint. */
+  let sites = $state<Site[] | null>(null);
+  let siteId = $state("");
+  let siteQuery = $state("");
+  let searched = $state(false);
+  let searching = $state(false);
+  let approvalLink = $state("");
+  let approvalField = $state<HTMLInputElement>();
+  let copied = $state(false);
 
   let busy = $state(false);
   let error = $state("");
 
-  /** Signs in through the browser with an Entra app registration. */
-  const usesEntra = $derived(kind === "onedrive" || kind === "sharepoint" || (kind === "azure" && azureAuth === "entra"));
+  const usesEntra = $derived(kind === "azure" && azureAuth === "entra");
+  const microsoft365 = $derived(kind === "onedrive" || kind === "sharepoint");
+  const sharePointAccounts = $derived(accounts.filter((a) => a.provider === "sharepoint"));
+  const site = $derived(sites?.find((s) => s.id === siteId));
+  /** The submit button opens the browser. */
+  const opensBrowser = $derived(usesEntra || kind === "onedrive" || (kind === "sharepoint" && !sites && !reuse));
   const filled = (...values: string[]) => values.every((v) => v.trim() !== "");
   const canSubmit = $derived(
     !busy &&
-      filled(displayName) &&
+      (microsoft365 || filled(displayName)) &&
       (kind === "s3"
         ? filled(accessKeyId, secretAccessKey)
         : kind === "onedrive"
-          ? filled(tenantId, clientId)
+          ? true
           : kind === "sharepoint"
-            ? filled(tenantId, clientId, siteUrl)
+            ? !sites || !!site
             : azureAuth === "connection_string"
               ? filled(connectionString)
               : filled(accountName, tenantId, clientId)),
@@ -48,25 +67,70 @@
     if (kind === "s3") {
       return api.addS3Account(displayName, accessKeyId, secretAccessKey, region, endpoint.trim() || null, bucket.trim() || null);
     }
-    if (kind === "onedrive") return api.addGraphAccount(displayName, tenantId, clientId, null);
-    if (kind === "sharepoint") return api.addGraphAccount(displayName, tenantId, clientId, siteUrl);
+    if (kind === "onedrive") return api.addOneDriveAccount(displayName, ownTenantId, ownClientId);
     if (azureAuth === "connection_string") return api.addConnectionStringAccount(displayName, connectionString);
     return api.addEntraAccount(displayName, accountName, tenantId, clientId);
   }
 
-  async function submit(event: Event) {
-    event.preventDefault();
-    busy = true;
+  function show(found: Site[]) {
+    sites = found;
+    siteId = found.length === 1 ? found[0].id : "";
+  }
+
+  async function findSites() {
+    if (!filled(siteQuery) || searching) return;
+    searching = true;
     error = "";
     try {
-      const account = await add();
+      show(await api.findSharePointSites(siteQuery));
+      searched = true;
+    } catch (e) {
+      error = toError(e).message;
+    } finally {
+      searching = false;
+    }
+  }
+
+  /** Another storage type starts over. */
+  function kindChanged() {
+    void api.cancelSignIn();
+    sites = null;
+    siteQuery = "";
+    searched = false;
+    error = "";
+    approvalLink = "";
+    copied = false;
+    if (microsoft365) api.adminApprovalLink(kind === "sharepoint").then((l) => (approvalLink = l), () => {});
+  }
+
+  /** While the browser is open, Cancel only stops waiting for it. */
+  let stopped = false;
+  function cancel() {
+    void api.cancelSignIn();
+    if (busy) stopped = true;
+    else oncancel();
+  }
+
+  async function submit(event: Event) {
+    event.preventDefault();
+    if (!canSubmit) return;
+    busy = true;
+    stopped = false;
+    error = "";
+    try {
+      if (kind === "sharepoint" && !sites) {
+        show(await api.openSharePoint(ownTenantId, ownClientId, reuse || null));
+        searched = false;
+        return;
+      }
+      const account = kind === "sharepoint" ? await api.addSharePointAccount(displayName, $state.snapshot(site!)) : await add();
       if (usesEntra) {
         localStorage.setItem(LAST_TENANT, tenantId.trim());
         localStorage.setItem(LAST_CLIENT, clientId.trim());
       }
       onadded(account);
     } catch (e) {
-      error = toError(e).message;
+      if (!stopped) error = toError(e).message;
     } finally {
       busy = false;
     }
@@ -82,12 +146,42 @@
   </label>
 {/snippet}
 
+{#snippet signInOptions()}
+  <details>
+    <summary>Sign-in options for organizations</summary>
+    <div class="options">
+      {#if approvalLink}
+        <label>If sign-in says approval is needed, send this link to your administrator
+          <span class="row">
+            <input bind:this={approvalField} value={approvalLink} readonly />
+            <button type="button" class="secondary"
+              onclick={async () => (copied = !!approvalField && (await copyField(approvalField)))}>{copied ? "Copied" : "Copy"}</button>
+          </span>
+        </label>
+        <p class="hint">
+          After they approve, their browser may show a page that can't be reached. That is expected.
+        </p>
+      {/if}
+      <label>Tenant ID <span class="optional">(optional)</span>
+        <input bind:value={ownTenantId} placeholder="Only to sign in to a particular organization" disabled={busy} />
+      </label>
+      <label>Client (application) ID <span class="optional">(optional)</span>
+        <input bind:value={ownClientId} placeholder="Only for your own app registration" disabled={busy} />
+      </label>
+      <p class="hint">
+        Your own registration needs the Microsoft Graph delegated permission
+        {kind === "sharepoint" ? "Files.ReadWrite.All and Sites.Read.All" : "Files.ReadWrite.All"}.
+      </p>
+    </div>
+  </details>
+{/snippet}
+
 <div class="backdrop" role="presentation">
   <form class="dialog" onsubmit={submit} aria-labelledby="add-title">
     <h2 id="add-title">Add storage account</h2>
 
     <label>Storage type
-      <select bind:value={kind} disabled={busy}>
+      <select bind:value={kind} onchange={kindChanged} disabled={busy}>
         <option value="azure">Azure Blob Storage</option>
         <option value="s3">Amazon S3</option>
         <option value="onedrive">OneDrive</option>
@@ -105,9 +199,12 @@
       </div>
     {/if}
 
-    <label>Display name
-      <input bind:value={displayName} placeholder="e.g. Production" disabled={busy} />
-    </label>
+    {#if kind !== "sharepoint" || sites}
+      <label>Display name {#if microsoft365}<span class="optional">(optional)</span>{/if}
+        <input bind:value={displayName} disabled={busy}
+          placeholder={kind === "onedrive" ? "OneDrive" : kind === "sharepoint" ? (site?.displayName ?? "Name of the site") : "e.g. Production"} />
+      </label>
+    {/if}
 
     {#if kind === "s3"}
       <label>Access key ID
@@ -130,20 +227,50 @@
         isn't allowed to list buckets. The key is stored in your system keychain, never in a file.
       </p>
     {:else if kind === "onedrive"}
-      {@render entraIds()}
-      <p class="hint">
-        Your browser opens to sign in. The app registration needs the Microsoft Graph delegated permission
-        Files.ReadWrite.All.
-      </p>
+      <p class="hint">Your browser opens to sign in with your work, school or personal Microsoft account.</p>
+      {@render signInOptions()}
     {:else if kind === "sharepoint"}
-      <label>Site address
-        <input bind:value={siteUrl} placeholder="https://contoso.sharepoint.com/sites/Team" disabled={busy} />
-      </label>
-      {@render entraIds()}
-      <p class="hint">
-        Your browser opens to sign in. The app registration needs the Microsoft Graph delegated permissions
-        Files.ReadWrite.All and Sites.Read.All. The site's document libraries appear as its top-level folders.
-      </p>
+      {#if !sites}
+        {#if sharePointAccounts.length}
+          <label>Sign-in
+            <select bind:value={reuse} disabled={busy}>
+              <option value="">Sign in with Microsoft</option>
+              {#each sharePointAccounts as a (a.id)}<option value={a.id}>Same as {a.displayName}</option>{/each}
+            </select>
+          </label>
+        {/if}
+        <p class="hint">
+          {reuse ? "Next, choose" : "Your browser opens to sign in with your work or school account. Then choose"} a site.
+          Each site is added as its own account.
+        </p>
+        {#if !reuse}{@render signInOptions()}{/if}
+      {:else}
+        <label>Find a site
+          <span class="row">
+            <input bind:value={siteQuery} placeholder="Name or web address" disabled={busy}
+              onkeydown={(e) => {
+                if (e.key !== "Enter") return;
+                e.preventDefault();
+                void findSites();
+              }} />
+            <button type="button" class="secondary" onclick={findSites} disabled={busy || searching || !filled(siteQuery)}>
+              {searching ? "Searching…" : "Search"}
+            </button>
+          </span>
+        </label>
+        {#if sites.length}
+          <div class="sites" role="radiogroup" aria-label={searched ? "Sites found" : "Sites you follow"}>
+            {#each sites as s (s.id)}
+              <label>
+                <input type="radio" name="site" value={s.id} bind:group={siteId} disabled={busy} />
+                <span>{s.displayName || s.webUrl || s.id}{#if s.webUrl}<small>{s.webUrl}</small>{/if}</span>
+              </label>
+            {/each}
+          </div>
+        {:else}
+          <p class="hint">{searched ? "No sites found." : "You don't follow any sites yet. Search for one above."}</p>
+        {/if}
+      {/if}
     {:else if azureAuth === "entra"}
       <label>Storage account name
         <input bind:value={accountName} placeholder="mystorageaccount" disabled={busy} />
@@ -161,9 +288,12 @@
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 
     <div class="actions">
-      <button type="button" class="secondary" onclick={oncancel} disabled={busy}>Cancel</button>
+      <button type="button" class="secondary" onclick={cancel} disabled={busy && !opensBrowser}>{busy && opensBrowser ? "Stop waiting" : "Cancel"}</button>
       <button type="submit" disabled={!canSubmit}>
-        {busy ? (usesEntra ? "Waiting for sign-in…" : "Connecting…") : "Add account"}
+        {#if busy}{opensBrowser ? "Waiting for sign-in…" : "Connecting…"}
+        {:else if kind === "sharepoint" && !sites}{reuse ? "Continue" : "Sign in with Microsoft"}
+        {:else if kind === "onedrive"}Sign in with Microsoft
+        {:else}Add account{/if}
       </button>
     </div>
   </form>
@@ -240,6 +370,49 @@
     margin: 0;
     color: var(--muted);
     font-size: 0.85rem;
+  }
+  details {
+    font-size: 0.9rem;
+  }
+  summary {
+    cursor: pointer;
+    color: var(--muted);
+  }
+  .options {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .row {
+    display: flex;
+    gap: 6px;
+  }
+  .row input {
+    flex: 1;
+    min-width: 0;
+  }
+  .sites {
+    margin: 0;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .sites label {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+  }
+  .sites span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .sites small {
+    display: block;
+    color: var(--muted);
   }
   .error {
     margin: 0;

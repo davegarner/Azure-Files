@@ -215,14 +215,18 @@ struct Identity {
     display_name: Option<String>,
 }
 
-/// A SharePoint site, as resolved from its address.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// A SharePoint site, as Graph describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Site {
     pub id: String,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub web_url: Option<String>,
 }
+
+const SITE_FIELDS: &str = "id,displayName,webUrl";
 
 /// Progress of a recursive listing: Graph lists one folder at a time, so the
 /// marker between pages carries the folders still to visit.
@@ -413,11 +417,24 @@ impl GraphClient {
         // The parsed path is already percent-encoded; decode it so it is encoded once.
         let path = encode_path(&percent_decode(url.path()));
         let target = if path.is_empty() {
-            format!("{}/sites/{host}?$select=id,displayName", self.base)
+            format!("{}/sites/{host}?$select={SITE_FIELDS}", self.base)
         } else {
-            format!("{}/sites/{host}:/{path}?$select=id,displayName", self.base)
+            format!("{}/sites/{host}:/{path}?$select={SITE_FIELDS}", self.base)
         };
         self.get_json(&target).await
+    }
+
+    /// The sites the signed-in user follows.
+    pub async fn followed_sites(&self) -> Result<Vec<Site>> {
+        let page: Collection<Site> = self.get_json(&format!("{}/me/followedSites?$select={SITE_FIELDS}", self.base)).await?;
+        Ok(page.value)
+    }
+
+    /// Sites matching some words, best matches first; only the first page.
+    pub async fn search_sites(&self, words: &str) -> Result<Vec<Site>> {
+        let url = format!("{}/sites?search={}&$select={SITE_FIELDS}", self.base, encode_segment(words.trim()));
+        let page: Collection<Site> = self.get_json(&url).await?;
+        Ok(page.value)
     }
 
     /// Id of the drive shown as `name`.

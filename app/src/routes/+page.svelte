@@ -225,7 +225,7 @@
 {/if}
 
 {#if showAdd}
-  <AddAccountDialog onadded={added} oncancel={() => (showAdd = false)} />
+  <AddAccountDialog {accounts} onadded={added} oncancel={() => (showAdd = false)} />
 {/if}
 
 {#if showSettings}

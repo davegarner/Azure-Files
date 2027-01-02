@@ -18,7 +18,8 @@ use crate::{
     },
     secrets::{self, SecretKind},
     storage::{Storage, StorageError},
-    ConnectionString, EntraConfig, EntraCredential, RefreshListener, ONEDRIVE_SCOPE, SHAREPOINT_SCOPE,
+    ConnectionString, EntraConfig, EntraCredential, Prompt, RefreshListener, ONEDRIVE_SCOPE, OWN_FILES_SCOPE, SHAREPOINT_SCOPE,
+    SHARED_CLIENT_ID,
 };
 
 /// Why an account could not be added, connected or changed.
@@ -95,7 +96,12 @@ pub async fn sign_in(account: &Account, open_browser: &BrowserOpener) -> Result<
 // ---------- Entra sessions ----------
 
 pub(super) async fn interactive_sign_in(cfg: EntraConfig, open_browser: &BrowserOpener) -> Result<EntraCredential> {
-    EntraCredential::sign_in_interactive(cfg, |url| open_browser(url)).await.map_err(AccountError::sign_in)
+    let mut result = EntraCredential::sign_in_interactive(cfg.clone(), |url| open_browser(url)).await;
+    if cfg.prompt != Prompt::Login && result.as_ref().is_err_and(|e| e.is_stale_browser_session()) {
+        let cfg = EntraConfig { prompt: Prompt::Login, ..cfg };
+        result = EntraCredential::sign_in_interactive(cfg, |url| open_browser(url)).await;
+    }
+    result.map_err(AccountError::sign_in)
 }
 
 async fn save_session(account_id: &str, cred: &EntraCredential) -> Result<()> {
@@ -103,7 +109,7 @@ async fn save_session(account_id: &str, cred: &EntraCredential) -> Result<()> {
 }
 
 /// Resume the saved session. Entra may rotate the token, so it is saved again.
-async fn restore_session(account_id: &str, cfg: EntraConfig) -> Result<EntraCredential> {
+pub(super) async fn restore_session(account_id: &str, cfg: EntraConfig) -> Result<EntraCredential> {
     let refresh_token = secrets::get(account_id, SecretKind::RefreshToken)
         .map_err(AccountError::internal)?
         .ok_or_else(|| AccountError::sign_in("not signed in"))?;
@@ -209,10 +215,41 @@ async fn connect_graph(account: &Account) -> Result<Arc<dyn Storage>> {
 }
 
 /// Sign-in settings for a Microsoft Graph account: OneDrive asks for the
-/// user's files, SharePoint also for looking sites up.
+/// user's files, SharePoint also for looking sites up. A registration of the
+/// user's own was set up with the wider OneDrive permission, so it keeps that.
 pub(super) fn graph_config(provider: Provider, tenant_id: &str, client_id: &str) -> EntraConfig {
-    let scope = if provider == Provider::SharePoint { SHAREPOINT_SCOPE } else { ONEDRIVE_SCOPE };
-    EntraConfig { tenant_id: tenant_id.to_string(), client_id: client_id.to_string(), scope }
+    EntraConfig {
+        tenant_id: tenant_id.to_string(),
+        client_id: client_id.to_string(),
+        scope: graph_scope(provider, client_id),
+        prompt: Prompt::SelectAccount,
+    }
+}
+
+fn graph_scope(provider: Provider, client_id: &str) -> &'static str {
+    match provider {
+        Provider::SharePoint => SHAREPOINT_SCOPE,
+        _ if client_id == SHARED_CLIENT_ID => OWN_FILES_SCOPE,
+        _ => ONEDRIVE_SCOPE,
+    }
+}
+
+/// Tenant and client to sign in with. Without a client ID this app's shared
+/// registration is used; a tenant ID then only says which organization.
+pub(super) fn graph_registration(provider: Provider, tenant_id: &str, client_id: &str) -> Result<(String, String)> {
+    // Personal Microsoft accounts have a OneDrive but no SharePoint.
+    let any_tenant = if provider == Provider::SharePoint { "organizations" } else { "common" };
+    match (tenant_id.trim(), client_id.trim()) {
+        ("", "") => Ok((any_tenant.to_string(), SHARED_CLIENT_ID.to_string())),
+        ("", _) => Err(AccountError::invalid("enter the tenant ID that goes with your client ID")),
+        (tenant, "") => Ok((tenant.to_string(), SHARED_CLIENT_ID.to_string())),
+        (tenant, client) => Ok((tenant.to_string(), client.to_string())),
+    }
+}
+
+/// Link an administrator opens to approve this app for their organization.
+pub fn admin_approval_link(provider: Provider) -> String {
+    crate::admin_approval_url(graph_scope(provider, SHARED_CLIENT_ID)).to_string()
 }
 
 /// The site's document libraries, or the user's own drives without a site.
@@ -231,6 +268,22 @@ fn graph_client(account_id: &str, cred: EntraCredential, drives: DriveSet) -> Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shared_registration_fills_in_and_asks_for_less() {
+        let reg = |p, t, c| graph_registration(p, t, c).unwrap();
+        let shared = SHARED_CLIENT_ID.to_string();
+        assert_eq!(reg(Provider::OneDrive, "", " "), ("common".into(), shared.clone()));
+        assert_eq!(reg(Provider::SharePoint, "", ""), ("organizations".into(), shared.clone()));
+        assert_eq!(reg(Provider::SharePoint, " t ", ""), ("t".into(), shared));
+        assert_eq!(reg(Provider::OneDrive, "t", "c"), ("t".into(), "c".into()));
+        assert!(graph_registration(Provider::OneDrive, "", "c").is_err());
+
+        assert_eq!(graph_config(Provider::OneDrive, "common", SHARED_CLIENT_ID).scope, OWN_FILES_SCOPE);
+        // Accounts added with the user's own registration keep what it was set up for.
+        assert_eq!(graph_config(Provider::OneDrive, "t", "c").scope, ONEDRIVE_SCOPE);
+        assert_eq!(graph_config(Provider::SharePoint, "t", SHARED_CLIENT_ID).scope, SHAREPOINT_SCOPE);
+    }
 
     #[test]
     fn root_names_follow_the_provider() {

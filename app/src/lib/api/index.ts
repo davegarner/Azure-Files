@@ -34,6 +34,7 @@ import type {
   TransferKind,
   UpdateInfo,
   Usage,
+  Site,
 } from "./types";
 
 export type * from "./types";
@@ -67,9 +68,19 @@ export const api = {
     endpoint: string | null,
     bucket: string | null,
   ) => invoke<Account>("add_s3_account", { displayName, accessKeyId, secretAccessKey, region, endpoint, bucket }),
-  /** OneDrive, or with `siteUrl` the document libraries of a SharePoint site. */
-  addGraphAccount: (displayName: string, tenantId: string, clientId: string, siteUrl: string | null) =>
-    invoke<Account>("add_graph_account", { displayName, tenantId, clientId, siteUrl }),
+  /** Blank IDs use the app's own registration; a blank name is filled in. */
+  addOneDriveAccount: (displayName: string, tenantId: string, clientId: string) =>
+    invoke<Account>("add_onedrive_account", { displayName, tenantId, clientId }),
+  /** Sign in to SharePoint, or go on with the sign-in of account `reuse`. Returns the sites the user follows. */
+  openSharePoint: (tenantId: string, clientId: string, reuse: string | null) =>
+    invoke<Site[]>("open_sharepoint", { tenantId, clientId, reuse }),
+  /** By words or web address; after `openSharePoint`. */
+  findSharePointSites: (query: string) => invoke<Site[]>("find_sharepoint_sites", { query }),
+  addSharePointAccount: (displayName: string, site: Site) =>
+    invoke<Account>("add_sharepoint_account", { displayName, site }),
+  /** Stop waiting for the browser while adding an account. */
+  cancelSignIn: () => invoke<void>("cancel_sign_in"),
+  adminApprovalLink: (sharepoint: boolean) => invoke<string>("admin_approval_link", { sharepoint }),
   signIn: (accountId: string) => invoke<void>("sign_in", { accountId }),
   removeAccount: (accountId: string) => invoke<void>("remove_account", { accountId }),
   listContainers: (accountId: string) => invoke<string[]>("list_containers", { accountId }),

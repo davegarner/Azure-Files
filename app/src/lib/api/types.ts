@@ -14,6 +14,13 @@ export interface Account {
   clientId: string | null;
 }
 
+/** A SharePoint site. */
+export interface Site {
+  id: string;
+  displayName: string | null;
+  webUrl: string | null;
+}
+
 export type ErrorCode = "invalid_input" | "sign_in_required" | "storage" | "internal";
 
 export interface CommandError {

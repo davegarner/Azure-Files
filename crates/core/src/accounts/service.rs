@@ -7,17 +7,21 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 
 use super::{
     connect::{self, AccountError, BrowserOpener, Result, S3Keys},
     new_account_id, Account, AccountStore, AccountStoreError, AuthConfig, Provider, LOCAL_ACCOUNT_ID,
 };
 use crate::{
-    backends::{graph::GraphClient, local::LocalDisk, s3},
+    backends::{
+        graph::{GraphClient, Site},
+        local::LocalDisk,
+        s3,
+    },
     secrets::{self, SecretKind},
     storage::{self, Storage},
-    ConnectionString, EntraConfig,
+    ConnectionString, EntraConfig, EntraCredential,
 };
 
 /// A client being built (or built) for one account; building it may refresh
@@ -30,8 +34,27 @@ pub struct AccountService {
     /// map lock is only held to look up or replace a cell, never while building.
     clients: Mutex<HashMap<String, ClientCell>>,
     open_browser: BrowserOpener,
+    /// Wakes an add that waits for the browser, to give up.
+    cancel: Notify,
+    /// Signed in to SharePoint, no site chosen yet.
+    sharepoint: Mutex<Option<SharePointSession>>,
     /// This computer, when it is offered next to the accounts.
     local: Option<(Account, Arc<dyn Storage>)>,
+}
+
+/// A sign-in to SharePoint that is not an account until a site is chosen.
+#[derive(Clone)]
+struct SharePointSession {
+    tenant_id: String,
+    client_id: String,
+    cred: Arc<EntraCredential>,
+}
+
+impl SharePointSession {
+    /// Client for finding sites; its own drives are not used.
+    fn lookup(&self) -> GraphClient {
+        GraphClient::new(self.cred.clone(), connect::drive_set(None))
+    }
 }
 
 /// An Amazon S3 account to add, or an S3-compatible one when `endpoint` is
@@ -49,7 +72,14 @@ impl AccountService {
     /// `open_browser` shows the sign-in page when an account needs one.
     pub fn load(accounts_file: PathBuf, open_browser: BrowserOpener) -> std::result::Result<Self, AccountStoreError> {
         let store = AccountStore::load(accounts_file)?;
-        Ok(Self { store: Mutex::new(store), clients: Mutex::new(HashMap::new()), open_browser, local: None })
+        Ok(Self {
+            store: Mutex::new(store),
+            clients: Mutex::new(HashMap::new()),
+            open_browser,
+            cancel: Notify::new(),
+            sharepoint: Mutex::new(None),
+            local: None,
+        })
     }
 
     /// Also offer the disks of this computer, as an account that is always
@@ -155,7 +185,7 @@ impl AccountService {
         let (tenant_id, client_id) = required_entra_ids(tenant_id, client_id)?;
 
         let cfg = EntraConfig::storage(tenant_id.clone(), client_id.clone());
-        let cred = connect::interactive_sign_in(cfg, &self.open_browser).await?;
+        let cred = self.interactive_sign_in(cfg).await?;
         let refresh_token = cred.refresh_token().await;
         let account = Account {
             id: new_account_id(),
@@ -214,53 +244,124 @@ impl AccountService {
         Ok(account)
     }
 
-    /// Add a OneDrive account, or (with `site_url`) the document libraries of a
-    /// SharePoint Online site. Signs in with Entra ID for Microsoft Graph.
-    pub async fn add_graph(
-        &self,
-        display_name: &str,
-        tenant_id: &str,
-        client_id: &str,
-        site_url: Option<String>,
-    ) -> Result<Account> {
-        let display_name = required_name(display_name)?;
-        let (tenant_id, client_id) = required_entra_ids(tenant_id, client_id)?;
-        let site_url = non_empty(site_url);
-        let provider = if site_url.is_some() { Provider::SharePoint } else { Provider::OneDrive };
-
-        let cfg = connect::graph_config(provider, &tenant_id, &client_id);
-        let cred = Arc::new(connect::interactive_sign_in(cfg, &self.open_browser).await?);
-        let refresh_token = cred.refresh_token().await;
-        // Find the site while signed in; its id is what the account keeps.
-        let site = match &site_url {
-            Some(url) => Some(
-                GraphClient::new(cred.clone(), connect::drive_set(None))
-                    .resolve_site(url)
-                    .await
-                    .map_err(|e| AccountError::invalid(format!("Couldn't find a SharePoint site at that address: {e}")))?,
-            ),
-            None => None,
-        };
+    /// Add the signed-in user's OneDrive. Blank IDs use the shared app
+    /// registration; a blank name is filled in.
+    pub async fn add_onedrive(&self, display_name: &str, tenant_id: &str, client_id: &str) -> Result<Account> {
+        let (tenant_id, client_id) = connect::graph_registration(Provider::OneDrive, tenant_id, client_id)?;
+        let cfg = connect::graph_config(Provider::OneDrive, &tenant_id, &client_id);
+        let cred = Arc::new(self.interactive_sign_in(cfg).await?);
         // Prove access before saving anything.
-        let drives = connect::drive_set(site.as_ref().map(|s| s.id.as_str()));
-        GraphClient::new(cred, drives).list_roots().await?;
+        GraphClient::new(cred.clone(), connect::drive_set(None)).list_roots().await?;
 
         let account = Account {
             id: new_account_id(),
-            display_name,
-            provider,
+            display_name: self.name_or(display_name, "OneDrive"),
+            provider: Provider::OneDrive,
             // What the account list shows next to the name.
-            account_name: match &site {
-                Some(s) => s.display_name.clone().unwrap_or_else(|| "SharePoint".to_string()),
-                None => "OneDrive".to_string(),
-            },
-            blob_endpoint: site_url.clone().unwrap_or_else(|| "https://graph.microsoft.com/".to_string()),
-            auth: AuthConfig::Graph { tenant_id, client_id, site_id: site.map(|s| s.id), site_url },
+            account_name: "OneDrive".to_string(),
+            blob_endpoint: "https://graph.microsoft.com/".to_string(),
+            auth: AuthConfig::Graph { tenant_id, client_id, site_id: None, site_url: None },
         };
         // No client is kept: the first use builds one from the saved session,
         // which then saves its own token rotations.
-        self.persist_new(&account, SecretKind::RefreshToken, &refresh_token)?;
+        self.persist_new(&account, SecretKind::RefreshToken, &cred.refresh_token().await)?;
         Ok(account)
+    }
+
+    /// First step of adding a SharePoint site: sign in, or go on with the
+    /// sign-in of the SharePoint account `reuse`. Returns the sites the user
+    /// follows; [`Self::find_sites`] finds others.
+    pub async fn open_sharepoint(&self, tenant_id: &str, client_id: &str, reuse: Option<&str>) -> Result<Vec<Site>> {
+        let (tenant_id, client_id, cred) = match reuse {
+            Some(id) => {
+                let AuthConfig::Graph { tenant_id, client_id, site_id: Some(_), .. } = self.account(id)?.auth else {
+                    return Err(AccountError::invalid("that account is not a SharePoint account"));
+                };
+                let cfg = connect::graph_config(Provider::SharePoint, &tenant_id, &client_id);
+                let cred = connect::restore_session(id, cfg).await?;
+                (tenant_id, client_id, cred)
+            }
+            None => {
+                let (tenant_id, client_id) = connect::graph_registration(Provider::SharePoint, tenant_id, client_id)?;
+                let cfg = connect::graph_config(Provider::SharePoint, &tenant_id, &client_id);
+                let cred = self.interactive_sign_in(cfg).await?;
+                (tenant_id, client_id, cred)
+            }
+        };
+        let session = SharePointSession { tenant_id, client_id, cred: Arc::new(cred) };
+        // Only a convenience: without it the user searches or enters an address.
+        let followed = session.lookup().followed_sites().await.unwrap_or_default();
+        *self.sharepoint.lock().expect("sharepoint session lock") = Some(session);
+        Ok(followed)
+    }
+
+    /// Sites matching some words, or the one at a web address.
+    pub async fn find_sites(&self, query: &str) -> Result<Vec<Site>> {
+        let lookup = self.sharepoint_session()?.lookup();
+        if query.contains("://") || query.contains(".sharepoint.") {
+            return match lookup.resolve_site(query).await {
+                Ok(site) => Ok(vec![site]),
+                Err(e) => Err(AccountError::invalid(format!("Couldn't find a SharePoint site at that address: {e}"))),
+            };
+        }
+        Ok(lookup.search_sites(query).await?)
+    }
+
+    /// Last step: add the document libraries of `site` as an account.
+    pub async fn add_sharepoint(&self, display_name: &str, site: Site) -> Result<Account> {
+        let session = self.sharepoint_session()?;
+        // Prove access before saving anything.
+        GraphClient::new(session.cred.clone(), connect::drive_set(Some(&site.id))).list_roots().await?;
+
+        let site_name = non_empty(site.display_name).unwrap_or_else(|| "SharePoint".to_string());
+        let account = Account {
+            id: new_account_id(),
+            display_name: self.name_or(display_name, &site_name),
+            provider: Provider::SharePoint,
+            account_name: site_name,
+            blob_endpoint: site.web_url.clone().unwrap_or_else(|| "https://graph.microsoft.com/".to_string()),
+            auth: AuthConfig::Graph {
+                tenant_id: session.tenant_id,
+                client_id: session.client_id,
+                site_id: Some(site.id),
+                site_url: site.web_url,
+            },
+        };
+        self.persist_new(&account, SecretKind::RefreshToken, &session.cred.refresh_token().await)?;
+        *self.sharepoint.lock().expect("sharepoint session lock") = None;
+        Ok(account)
+    }
+
+    /// Stop waiting for the browser while an account is being added, and
+    /// forget a SharePoint sign-in no site was chosen for.
+    pub fn cancel_sign_in(&self) {
+        self.cancel.notify_waiters();
+        *self.sharepoint.lock().expect("sharepoint session lock") = None;
+    }
+
+    async fn interactive_sign_in(&self, cfg: EntraConfig) -> Result<EntraCredential> {
+        tokio::select! {
+            result = connect::interactive_sign_in(cfg, &self.open_browser) => result,
+            () = self.cancel.notified() => Err(AccountError::sign_in("sign-in cancelled")),
+        }
+    }
+
+    fn sharepoint_session(&self) -> Result<SharePointSession> {
+        let session = self.sharepoint.lock().expect("sharepoint session lock").clone();
+        session.ok_or_else(|| AccountError::sign_in("sign in to SharePoint first"))
+    }
+
+    /// The name the user gave, or else `fallback`, numbered when it is taken.
+    fn name_or(&self, display_name: &str, fallback: &str) -> String {
+        if let Some(name) = non_empty(Some(display_name.to_string())) {
+            return name;
+        }
+        let taken: Vec<_> = self.accounts().into_iter().map(|a| a.display_name).collect();
+        let free = |name: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(name));
+        std::iter::once(fallback.to_string())
+            .chain((2..).map(|n| format!("{fallback} ({n})")))
+            .find(free)
+            .expect("endless names")
     }
 
     /// Re-run interactive sign-in for an existing Entra account.
@@ -402,7 +503,7 @@ mod tests {
         };
         assert_eq!(message(s.add_entra(" ", "acct", "t", "c").await), "display name is required");
         assert!(message(s.add_entra("A", "no_underscores", "t", "c").await).starts_with("storage account name must be"));
-        assert_eq!(message(s.add_graph("A", "t", " ", None).await), "tenant ID and client ID are required");
+        assert!(message(s.add_onedrive("A", " ", "c").await).starts_with("enter the tenant ID"));
         let s3 = |key: &str, endpoint: Option<&str>| NewS3Account {
             display_name: "A".into(),
             access_key_id: key.into(),
@@ -414,7 +515,39 @@ mod tests {
         assert_eq!(message(s.add_s3(s3("", None)).await), "access key ID and secret access key are required");
         assert_eq!(message(s.add_s3(s3("k", Some("ftp://x"))).await), "endpoint must be an http or https address");
         // Valid input gets as far as the browser.
+        assert!(matches!(s.add_onedrive("", "", "").await, Err(AccountError::SignIn(_))));
+        assert!(matches!(s.open_sharepoint("", "", None).await, Err(AccountError::SignIn(_))));
         assert!(matches!(s.add_entra("A", "acct", "t", "c").await, Err(AccountError::SignIn(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_browser_can_be_cancelled() {
+        let (_, dir) = service("cancel");
+        let opened = Arc::new(Notify::new());
+        let tell = opened.clone();
+        let open: BrowserOpener = Arc::new(move |_| {
+            tell.notify_one();
+            Ok(())
+        });
+        let s = AccountService::load(dir.join("accounts.json"), open).unwrap();
+        let (added, ()) = tokio::join!(s.add_onedrive("", "", ""), async {
+            opened.notified().await;
+            s.cancel_sign_in();
+        });
+        assert!(matches!(added, Err(AccountError::SignIn(m)) if m == "sign-in cancelled"));
+        assert!(matches!(s.find_sites("x").await, Err(AccountError::SignIn(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn names_are_filled_in_and_kept_apart() {
+        let (s, dir) = service("names");
+        let (_server, cs) = azure_answering(200).await;
+        assert_eq!(s.name_or(" Mine ", "OneDrive"), "Mine");
+        assert_eq!(s.name_or("", "OneDrive"), "OneDrive");
+        s.add_connection_string("onedrive", &cs).await.unwrap();
+        assert_eq!(s.name_or(" ", "OneDrive"), "OneDrive (2)");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

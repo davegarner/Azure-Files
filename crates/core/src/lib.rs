@@ -38,7 +38,10 @@ pub mod transfers;
 pub mod usage;
 
 pub use auth::conn_string::{ConnStringError, ConnectionString};
-pub use auth::entra::{EntraConfig, EntraCredential, EntraError, RefreshListener, ONEDRIVE_SCOPE, SHAREPOINT_SCOPE};
+pub use auth::entra::{
+    admin_approval_url, EntraConfig, EntraCredential, EntraError, Prompt, RefreshListener, ONEDRIVE_SCOPE, OWN_FILES_SCOPE,
+    SHAREPOINT_SCOPE, SHARED_CLIENT_ID,
+};
 pub use auth::shared_key::SharedKeyPolicy;
 pub use backends::azure::client::{client_from_conn_string, client_from_entra, AccountClient};
 pub use listing::{folder_stats, FolderStats};

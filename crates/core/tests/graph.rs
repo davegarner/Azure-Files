@@ -94,6 +94,26 @@ async fn sharepoint_site_is_resolved_and_its_libraries_listed() {
 }
 
 #[tokio::test]
+async fn followed_and_searched_sites_are_listed() {
+    let (server, c) = setup().await;
+    let site = |id: &str| json!({ "value": [{ "id": id, "displayName": id, "webUrl": format!("https://x.sharepoint.com/sites/{id}") }] });
+    Mock::given(method("GET"))
+        .and(path("/me/followedSites"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(site("mine")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sites"))
+        .and(query_param("search", "R&D team"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(site("rd")))
+        .mount(&server)
+        .await;
+    assert_eq!(c.followed_sites().await.unwrap()[0].id, "mine");
+    let found = c.search_sites(" R&D team ").await.unwrap();
+    assert_eq!(found[0].web_url.as_deref(), Some("https://x.sharepoint.com/sites/rd"));
+}
+
+#[tokio::test]
 async fn folders_list_with_encoded_paths_and_paging() {
     let (server, c) = setup().await;
     let next = format!("{}/drives/d1/items/x/children?$skiptoken=abc", server.uri());

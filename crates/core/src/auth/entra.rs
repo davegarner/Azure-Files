@@ -26,11 +26,17 @@ use tokio::{
 use url::Url;
 
 pub const STORAGE_SCOPE: &str = "https://storage.azure.com/user_impersonation offline_access";
-/// Microsoft Graph: the signed-in user's OneDrive files.
+/// Microsoft Graph: the signed-in user's own files. Unlike [`ONEDRIVE_SCOPE`], Microsoft's
+/// default consent policy does not reserve this one for administrators.
+pub const OWN_FILES_SCOPE: &str = "https://graph.microsoft.com/Files.ReadWrite offline_access";
+/// Microsoft Graph: every file the signed-in user can reach.
 pub const ONEDRIVE_SCOPE: &str = "https://graph.microsoft.com/Files.ReadWrite.All offline_access";
 /// Microsoft Graph: files in SharePoint sites the user can reach, and looking a site up by address.
 pub const SHAREPOINT_SCOPE: &str =
     "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.Read.All offline_access";
+/// This app's own multi-tenant registration ("Azure Blob Client"): a public
+/// client, so the id is no secret. It covers Microsoft Graph only.
+pub const SHARED_CLIENT_ID: &str = "530856c3-958d-46bc-8c27-d3528f8b0c44";
 const AUTHORITY: &str = "https://login.microsoftonline.com";
 /// Refresh this long before the access token expires.
 const REFRESH_MARGIN: Duration = Duration::minutes(5);
@@ -57,6 +63,12 @@ pub enum EntraError {
 }
 
 impl EntraError {
+    /// The browser's existing sign-in was too old to use (AADSTS70008, seen once
+    /// with the account picker): entering credentials gets past it.
+    pub fn is_stale_browser_session(&self) -> bool {
+        matches!(self, EntraError::Token { description, .. } if description.contains("AADSTS70008"))
+    }
+
     /// Entra ID could not be reached: signing in again would not help.
     pub fn is_network(&self) -> bool {
         matches!(self, EntraError::Http(e) if e.is_connect() || e.is_timeout() || e.is_request())
@@ -69,12 +81,32 @@ pub struct EntraConfig {
     pub client_id: String,
     /// What to ask access for: one of the `*_SCOPE` constants.
     pub scope: &'static str,
+    pub prompt: Prompt,
+}
+
+/// What the sign-in page starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prompt {
+    /// Always ask for credentials.
+    Login,
+    /// Offer the accounts the browser is already signed in to.
+    SelectAccount,
+}
+
+/// Page where an administrator approves the shared registration for the whole
+/// organization. `scope` is one of the Microsoft Graph `*_SCOPE` constants.
+pub fn admin_approval_url(scope: &str) -> Url {
+    Url::parse_with_params(
+        &format!("{AUTHORITY}/organizations/v2.0/adminconsent"),
+        [("client_id", SHARED_CLIENT_ID), ("scope", scope), ("redirect_uri", "http://localhost")],
+    )
+    .expect("static authority url")
 }
 
 impl EntraConfig {
     /// Sign-in for Azure Storage.
     pub fn storage(tenant_id: impl Into<String>, client_id: impl Into<String>) -> Self {
-        Self { tenant_id: tenant_id.into(), client_id: client_id.into(), scope: STORAGE_SCOPE }
+        Self { tenant_id: tenant_id.into(), client_id: client_id.into(), scope: STORAGE_SCOPE, prompt: Prompt::Login }
     }
 
     fn endpoint(&self, kind: &str) -> String {
@@ -116,8 +148,13 @@ pub fn authorize_url(cfg: &EntraConfig, redirect_uri: &str, state: &str, challen
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
-        // Force credential entry: silent SSO produced AADSTS70008 in testing.
-        .append_pair("prompt", "login");
+        .append_pair(
+            "prompt",
+            match cfg.prompt {
+                Prompt::Login => "login",
+                Prompt::SelectAccount => "select_account",
+            },
+        );
     url
 }
 
@@ -366,6 +403,21 @@ mod tests {
         assert_eq!(q["state"], "st");
         assert_eq!(q["scope"], STORAGE_SCOPE);
         assert_eq!(q["prompt"], "login");
+    }
+
+    #[test]
+    fn the_account_picker_is_offered_when_asked_for() {
+        let cfg = EntraConfig { prompt: Prompt::SelectAccount, ..EntraConfig::storage("common", "cid") };
+        assert!(authorize_url(&cfg, "http://localhost:1", "st", "ch").as_str().ends_with("&prompt=select_account"));
+    }
+
+    #[test]
+    fn admin_approval_names_the_shared_app_and_scope() {
+        let url = admin_approval_url(OWN_FILES_SCOPE);
+        assert_eq!(url.path(), "/organizations/v2.0/adminconsent");
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!((q["client_id"].as_str(), q["scope"].as_str()), (SHARED_CLIENT_ID, OWN_FILES_SCOPE));
+        assert_eq!(q["redirect_uri"], "http://localhost");
     }
 
     #[test]

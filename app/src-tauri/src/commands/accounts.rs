@@ -1,6 +1,9 @@
 //! Tauri commands for adding, signing in to and removing accounts.
 
-use azure_blob_core::accounts::{Account, AccountService, AuthConfig, NewS3Account};
+use azure_blob_core::{
+    accounts::{connect, Account, AccountService, AuthConfig, NewS3Account, Provider},
+    backends::graph::Site,
+};
 use serde::Serialize;
 use tauri::State;
 
@@ -83,15 +86,52 @@ pub async fn add_s3_account(
 }
 
 #[tauri::command]
-pub async fn add_graph_account(
+pub async fn add_onedrive_account(
     accounts: State<'_, AccountService>,
     display_name: String,
     tenant_id: String,
     client_id: String,
-    site_url: Option<String>,
 ) -> Result<AccountView, CommandError> {
-    let account = accounts.add_graph(&display_name, &tenant_id, &client_id, site_url).await?;
+    let account = accounts.add_onedrive(&display_name, &tenant_id, &client_id).await?;
     Ok(AccountView::from(&account))
+}
+
+/// Sign in to SharePoint, or go on with the sign-in of account `reuse`;
+/// returns the sites the user follows.
+#[tauri::command]
+pub async fn open_sharepoint(
+    accounts: State<'_, AccountService>,
+    tenant_id: String,
+    client_id: String,
+    reuse: Option<String>,
+) -> Result<Vec<Site>, CommandError> {
+    Ok(accounts.open_sharepoint(&tenant_id, &client_id, reuse.as_deref()).await?)
+}
+
+#[tauri::command]
+pub async fn find_sharepoint_sites(accounts: State<'_, AccountService>, query: String) -> Result<Vec<Site>, CommandError> {
+    Ok(accounts.find_sites(&query).await?)
+}
+
+#[tauri::command]
+pub async fn add_sharepoint_account(
+    accounts: State<'_, AccountService>,
+    display_name: String,
+    site: Site,
+) -> Result<AccountView, CommandError> {
+    let account = accounts.add_sharepoint(&display_name, site).await?;
+    Ok(AccountView::from(&account))
+}
+
+#[tauri::command]
+pub fn cancel_sign_in(accounts: State<'_, AccountService>) {
+    accounts.cancel_sign_in();
+}
+
+/// Link an administrator opens to approve the app for their organization.
+#[tauri::command]
+pub fn admin_approval_link(sharepoint: bool) -> String {
+    connect::admin_approval_link(if sharepoint { Provider::SharePoint } else { Provider::OneDrive })
 }
 
 #[tauri::command]
